@@ -4,7 +4,6 @@
 #   curl -fsSL https://raw.githubusercontent.com/overcuriousity/inginx/main/install.sh | sudo bash
 #
 # Environment:
-#   INGINX_CHANNEL=stable|nightly   which release to pull (default: stable, falls back to nightly)
 #   INGINX_VERSION=v0.1.0           pin an exact release tag (overrides channel)
 #   INGINX_NO_SERVICE=1             install the binary only, no systemd unit
 #   INGINX_NO_START=1               install and enable the unit but do not start it
@@ -13,7 +12,6 @@ set -euo pipefail
 
 REPO="overcuriousity/inginx"
 PREFIX="${INGINX_PREFIX:-/usr/local/bin}"
-CHANNEL="${INGINX_CHANNEL:-stable}"
 STATE_DIR="/var/lib/inginx"
 UNIT="/etc/systemd/system/inginx.service"
 
@@ -29,7 +27,8 @@ case "$(uname -s)" in
 esac
 case "$(uname -m)" in
   x86_64|amd64) ASSET="inginx-x86_64-linux" ;;
-  *) die "unsupported architecture: $(uname -m) (prebuilt binaries are x86_64 only; build from source with 'cargo build --release')" ;;
+  aarch64|arm64) ASSET="inginx-aarch64-linux" ;;
+  *) die "unsupported architecture: $(uname -m) (prebuilt binaries are x86_64 and aarch64; build from source with 'cargo build --release')" ;;
 esac
 
 for c in curl install; do
@@ -44,15 +43,8 @@ latest_stable_tag() {
 
 TAG="${INGINX_VERSION:-}"
 if [ -z "$TAG" ]; then
-  if [ "$CHANNEL" = "nightly" ]; then
-    TAG="nightly"
-  else
-    TAG="$(latest_stable_tag || true)"
-    if [ -z "$TAG" ]; then
-      warn "no tagged release found, falling back to the nightly build of main"
-      TAG="nightly"
-    fi
-  fi
+  TAG="$(latest_stable_tag || true)"
+  [ -n "$TAG" ] || die "no release found for $REPO"
 fi
 
 BASE="https://github.com/$REPO/releases/download/$TAG"
