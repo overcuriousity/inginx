@@ -25,9 +25,7 @@ const PREFIX_CHARS: usize = 8;
 
 fn random_key() -> String {
     let mut rng = rand::rng();
-    let body: String = (0..40)
-        .map(|_| BASE62[rng.random_range(0..BASE62.len())] as char)
-        .collect();
+    let body: String = (0..40).map(|_| BASE62[rng.random_range(0..BASE62.len())] as char).collect();
     format!("{KEY_PREFIX}{body}")
 }
 
@@ -92,11 +90,7 @@ pub async fn authenticate(db: &Db, bearer: &str) -> Result<Option<ApiKey>> {
         )?;
         let key = stmt
             .query_row(rusqlite::params![hash, now()], |r| {
-                Ok(ApiKey {
-                    id: r.get(0)?,
-                    name: r.get(1)?,
-                    all_models: r.get::<_, i64>(2)? != 0,
-                })
+                Ok(ApiKey { id: r.get(0)?, name: r.get(1)?, all_models: r.get::<_, i64>(2)? != 0 })
             })
             .map(Some)
             .or_else(|e| match e {
@@ -129,15 +123,11 @@ pub async fn rotate(db: &Db, id: i64) -> Result<String> {
     let prefix: String = plain[..KEY_PREFIX.len() + PREFIX_CHARS].to_string();
     db.call(move |c| {
         let tx = c.transaction()?;
-        let (name, all_models, expires_at): (String, i64, Option<i64>) = tx.query_row(
-            "SELECT name, all_models, expires_at FROM api_keys WHERE id = ?1",
-            [id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        tx.execute(
-            "UPDATE api_keys SET revoked_at = ?1 WHERE id = ?2",
-            rusqlite::params![now(), id],
-        )?;
+        let (name, all_models, expires_at): (String, i64, Option<i64>) =
+            tx.query_row("SELECT name, all_models, expires_at FROM api_keys WHERE id = ?1", [id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?;
+        tx.execute("UPDATE api_keys SET revoked_at = ?1 WHERE id = ?2", rusqlite::params![now(), id])?;
         tx.execute(
             "INSERT INTO api_keys (name, key_hash, key_prefix, all_models, created_at, expires_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -160,8 +150,7 @@ pub async fn rotate(db: &Db, id: i64) -> Result<String> {
 /// its grants are the absence of rows, not a row per model.
 pub async fn model_ids(db: &Db, key_id: i64) -> Result<Vec<i64>> {
     db.call(move |c| {
-        let mut stmt =
-            c.prepare("SELECT model_id FROM key_models WHERE key_id = ?1 ORDER BY model_id")?;
+        let mut stmt = c.prepare("SELECT model_id FROM key_models WHERE key_id = ?1 ORDER BY model_id")?;
         let rows = stmt.query_map([key_id], |r| r.get(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<i64>>>()?)
     })
@@ -174,17 +163,10 @@ pub async fn model_ids(db: &Db, key_id: i64) -> Result<Vec<i64>> {
 /// `all_models` key keeps no rows, so switching back to a selection starts
 /// from nothing rather than from stale grants.
 pub async fn set_models(db: &Db, key_id: i64, all_models: bool, model_ids: &[i64]) -> Result<()> {
-    let model_ids = if all_models {
-        Vec::new()
-    } else {
-        model_ids.to_vec()
-    };
+    let model_ids = if all_models { Vec::new() } else { model_ids.to_vec() };
     db.call(move |c| {
         let tx = c.transaction()?;
-        tx.execute(
-            "UPDATE api_keys SET all_models = ?1 WHERE id = ?2",
-            rusqlite::params![all_models as i64, key_id],
-        )?;
+        tx.execute("UPDATE api_keys SET all_models = ?1 WHERE id = ?2", rusqlite::params![all_models as i64, key_id])?;
         tx.execute("DELETE FROM key_models WHERE key_id = ?1", [key_id])?;
         for mid in &model_ids {
             tx.execute(
@@ -234,10 +216,8 @@ mod tests {
         assert_eq!(plain.len(), KEY_PREFIX.len() + 40);
         // The stored prefix keeps its scheme, so the GUI shows the key the
         // way it was issued.
-        let stored: String = db
-            .call(|c| Ok(c.query_row("SELECT key_prefix FROM api_keys", [], |r| r.get(0))?))
-            .await
-            .unwrap();
+        let stored: String =
+            db.call(|c| Ok(c.query_row("SELECT key_prefix FROM api_keys", [], |r| r.get(0))?)).await.unwrap();
         assert!(plain.starts_with(&stored), "{stored} vs {plain}");
         assert_eq!(display_prefix(&stored), format!("{stored}…"));
         // A key from before the scheme was stored still renders correctly.
@@ -264,9 +244,7 @@ mod tests {
     #[tokio::test]
     async fn set_models_replaces_grants() {
         let db = testdb().await;
-        let b = crate::registry::add_backend(&db, "b", "http://x", None, true)
-            .await
-            .unwrap();
+        let b = crate::registry::add_backend(&db, "b", "http://x", None, true).await.unwrap();
         let m: Vec<i64> = {
             let mut v = Vec::new();
             for n in ["a", "b", "c"] {

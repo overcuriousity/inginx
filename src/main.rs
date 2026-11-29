@@ -7,10 +7,15 @@ async fn shutdown_signal() {
     };
     #[cfg(unix)]
     let terminate = async {
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("install SIGTERM handler")
-            .recv()
-            .await;
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut s) => {
+                s.recv().await;
+            }
+            Err(e) => {
+                tracing::warn!("no SIGTERM handler: {e}");
+                std::future::pending::<()>().await;
+            }
+        }
     };
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
@@ -28,8 +33,7 @@ async fn main() -> Result<()> {
 
     tracing_subscriber::fmt()
         .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| cfg.log_level.clone().into()),
+            tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| cfg.log_level.clone().into()),
         )
         .init();
 
@@ -40,9 +44,7 @@ async fn main() -> Result<()> {
     // A connect timeout so a dead or black-holed backend cannot pin a request
     // task waiting for a TCP handshake that never completes. No total timeout:
     // a streamed completion is meant to stay open for minutes.
-    let http = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(10))
-        .build()?;
+    let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?;
 
     let state = proxy::AppState {
         db: db.clone(),
@@ -99,16 +101,12 @@ async fn main() -> Result<()> {
             // `into_make_service_with_connect_info` is what puts the peer
             // address in each request's extensions, which is how the login
             // throttle knows who to lock out.
-            let public_srv = axum::serve(
-                public_listener,
-                public.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal());
-            let admin_srv = axum::serve(
-                admin_listener,
-                admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal());
+            let public_srv =
+                axum::serve(public_listener, public.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                    .with_graceful_shutdown(shutdown_signal());
+            let admin_srv =
+                axum::serve(admin_listener, admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                    .with_graceful_shutdown(shutdown_signal());
             let (a, b) = tokio::join!(public_srv, admin_srv);
             a?;
             b?;
@@ -116,12 +114,9 @@ async fn main() -> Result<()> {
         None => {
             let app = public.merge(admin_app);
             let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
-            axum::serve(
-                listener,
-                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(shutdown_signal())
-            .await?;
+            axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .with_graceful_shutdown(shutdown_signal())
+                .await?;
         }
     }
     Ok(())

@@ -96,10 +96,7 @@ fn add_missing_columns(conn: &Connection) -> Result<()> {
             // when the model was first seen is unknowable, when inginx learned
             // to record it is not.
             if (*table, *column) == ("models", "created_at") {
-                conn.execute(
-                    "UPDATE models SET created_at = ?1 WHERE created_at = 0",
-                    [now()],
-                )?;
+                conn.execute("UPDATE models SET created_at = ?1 WHERE created_at = 0", [now()])?;
             }
         }
     }
@@ -123,7 +120,7 @@ impl Db {
     {
         let db = self.0.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn = db.lock().unwrap();
+            let mut conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             f(&mut conn)
         })
         .await?
@@ -138,10 +135,7 @@ mod tests {
     async fn open_migrates_and_queries() {
         let dir = tempfile::tempdir().unwrap();
         let db = Db::open(&dir.path().join("t.db")).unwrap();
-        let n: i64 = db
-            .call(|c| Ok(c.query_row("SELECT count(*) FROM api_keys", [], |r| r.get(0))?))
-            .await
-            .unwrap();
+        let n: i64 = db.call(|c| Ok(c.query_row("SELECT count(*) FROM api_keys", [], |r| r.get(0))?)).await.unwrap();
         assert_eq!(n, 0);
         // migrations are idempotent
         let _db2 = Db::open(&dir.path().join("t.db")).unwrap();

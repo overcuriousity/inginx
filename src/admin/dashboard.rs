@@ -29,10 +29,7 @@ impl StatsQuery {
         usage::range(self.range.as_deref())
     }
     pub fn filter(&self) -> usage::Filter {
-        usage::Filter {
-            key_id: self.key_id,
-            model: self.model.clone().filter(|m| !m.is_empty()),
-        }
+        usage::Filter { key_id: self.key_id, model: self.model.clone().filter(|m| !m.is_empty()) }
     }
 }
 
@@ -156,15 +153,9 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
         Ok(t) => t,
         Err(e) => return err500(e),
     };
-    let top_models = usage::breakdown(&st.db, r, &filter, usage::By::Model, 10)
-        .await
-        .unwrap_or_default();
-    let top_keys = usage::breakdown(&st.db, r, &filter, usage::By::Key, 10)
-        .await
-        .unwrap_or_default();
-    let backends = crate::registry::list_backends(&st.db)
-        .await
-        .unwrap_or_default();
+    let top_models = usage::breakdown(&st.db, r, &filter, usage::By::Model, 10).await.unwrap_or_default();
+    let top_keys = usage::breakdown(&st.db, r, &filter, usage::By::Key, 10).await.unwrap_or_default();
+    let backends = crate::registry::list_backends(&st.db).await.unwrap_or_default();
     let mut health = Vec::new();
     for b in &backends {
         health.push(backend_up(&st.http, b).await);
@@ -205,20 +196,13 @@ pub async fn key_stats_page(
         Err(e) => return err500(e),
     };
     let r = q.range();
-    let filter = usage::Filter {
-        key_id: Some(id),
-        model: None,
-    };
+    let filter = usage::Filter { key_id: Some(id), model: None };
     let totals = match usage::totals(&st.db, r, &filter).await {
         Ok(t) => t,
         Err(e) => return err500(e),
     };
-    let per_model = usage::breakdown(&st.db, r, &filter, usage::By::Model, 0)
-        .await
-        .unwrap_or_default();
-    let all_time = usage::totals(&st.db, usage::range(Some("all")), &filter)
-        .await
-        .unwrap_or_default();
+    let per_model = usage::breakdown(&st.db, r, &filter, usage::By::Model, 0).await.unwrap_or_default();
+    let all_time = usage::totals(&st.db, usage::range(Some("all")), &filter).await.unwrap_or_default();
     let models = match crate::registry::list_models(&st.db).await {
         Ok(m) => m,
         Err(e) => return err500(e),
@@ -277,33 +261,22 @@ pub async fn settings_page(State(st): State<AppState>) -> Response {
         .and_then(|v| v.parse::<f64>().ok())
         .map(|b| b / 1e9);
     let (rp_id, rp_origin) = (
-        get_setting(&st.db, "rp_id")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
-        get_setting(&st.db, "rp_origin")
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default(),
+        get_setting(&st.db, "rp_id").await.ok().flatten().unwrap_or_default(),
+        get_setting(&st.db, "rp_origin").await.ok().flatten().unwrap_or_default(),
     );
     let db_bytes: i64 = st
         .db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
-                [],
-                |r| r.get(0),
-            )?)
+            Ok(c.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| {
+                r.get(0)
+            })?)
         })
         .await
         .unwrap_or(0);
     let passkeys: Vec<(i64, i64)> = st
         .db
         .call(|c| {
-            let mut stmt =
-                c.prepare("SELECT id, created_at FROM webauthn_credentials ORDER BY id")?;
+            let mut stmt = c.prepare("SELECT id, created_at FROM webauthn_credentials ORDER BY id")?;
             let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -404,53 +377,21 @@ pub struct RetentionForm {
 }
 
 pub async fn save_retention(State(st): State<AppState>, Form(f): Form<RetentionForm>) -> Response {
-    let age = f
-        .max_age_days
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .parse::<i64>()
-        .ok();
-    let usage_age = f
-        .usage_max_age_days
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .parse::<i64>()
-        .ok();
-    let gb = f
-        .max_db_gb
-        .as_deref()
-        .unwrap_or("")
-        .trim()
-        .parse::<f64>()
-        .ok();
+    let age = f.max_age_days.as_deref().unwrap_or("").trim().parse::<i64>().ok();
+    let usage_age = f.usage_max_age_days.as_deref().unwrap_or("").trim().parse::<i64>().ok();
+    let gb = f.max_db_gb.as_deref().unwrap_or("").trim().parse::<f64>().ok();
     let res: Result<()> = async {
         match age {
-            Some(d) if d > 0 => {
-                set_setting(&st.db, "retention_max_age_secs", &(d * 86_400).to_string()).await?
-            }
+            Some(d) if d > 0 => set_setting(&st.db, "retention_max_age_secs", &(d * 86_400).to_string()).await?,
             _ => clear_setting(&st.db, "retention_max_age_secs").await?,
         }
         match usage_age {
-            Some(d) if d > 0 => {
-                set_setting(
-                    &st.db,
-                    "retention_usage_max_age_secs",
-                    &(d * 86_400).to_string(),
-                )
-                .await?
-            }
+            Some(d) if d > 0 => set_setting(&st.db, "retention_usage_max_age_secs", &(d * 86_400).to_string()).await?,
             _ => clear_setting(&st.db, "retention_usage_max_age_secs").await?,
         }
         match gb {
             Some(g) if g > 0.0 => {
-                set_setting(
-                    &st.db,
-                    "retention_max_db_bytes",
-                    &((g * 1e9) as i64).to_string(),
-                )
-                .await?
+                set_setting(&st.db, "retention_max_db_bytes", &((g * 1e9) as i64).to_string()).await?
             }
             _ => clear_setting(&st.db, "retention_max_db_bytes").await?,
         }
@@ -499,22 +440,11 @@ pub struct PasswordForm {
 
 pub async fn change_password(State(st): State<AppState>, Form(f): Form<PasswordForm>) -> Response {
     if f.new.len() < 12 {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            "password must be at least 12 characters",
-        )
-            .into_response();
+        return (axum::http::StatusCode::BAD_REQUEST, "password must be at least 12 characters").into_response();
     }
     let stored: Option<String> = st
         .db
-        .call(|c| {
-            Ok(c.query_row(
-                "SELECT password_hash FROM admin_credentials WHERE id = 1",
-                [],
-                |r| r.get(0),
-            )
-            .ok())
-        })
+        .call(|c| Ok(c.query_row("SELECT password_hash FROM admin_credentials WHERE id = 1", [], |r| r.get(0)).ok()))
         .await
         .ok()
         .flatten();
@@ -522,11 +452,7 @@ pub async fn change_password(State(st): State<AppState>, Form(f): Form<PasswordF
         return (axum::http::StatusCode::CONFLICT, "no admin account").into_response();
     };
     if !super::auth::verify_password(&f.current, &hash) {
-        return (
-            axum::http::StatusCode::FORBIDDEN,
-            "current password is wrong",
-        )
-            .into_response();
+        return (axum::http::StatusCode::FORBIDDEN, "current password is wrong").into_response();
     }
     let new_hash = match super::auth::hash_password(&f.new) {
         Ok(h) => h,
@@ -535,10 +461,7 @@ pub async fn change_password(State(st): State<AppState>, Form(f): Form<PasswordF
     let res = st
         .db
         .call(move |c| {
-            c.execute(
-                "UPDATE admin_credentials SET password_hash = ?1 WHERE id = 1",
-                [new_hash],
-            )?;
+            c.execute("UPDATE admin_credentials SET password_hash = ?1 WHERE id = 1", [new_hash])?;
             Ok(())
         })
         .await;
@@ -548,10 +471,7 @@ pub async fn change_password(State(st): State<AppState>, Form(f): Form<PasswordF
     }
 }
 
-pub async fn delete_passkey(
-    State(st): State<AppState>,
-    axum::extract::Path(id): axum::extract::Path<i64>,
-) -> Response {
+pub async fn delete_passkey(State(st): State<AppState>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
     let res = st
         .db
         .call(move |c| {
@@ -583,16 +503,8 @@ fn parse_date(s: &Option<String>, end_of_day: bool) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    let date = time::Date::parse(
-        s,
-        &time::macros::format_description!("[year]-[month]-[day]"),
-    )
-    .ok()?;
-    let t = if end_of_day {
-        date.with_hms(23, 59, 59).ok()?
-    } else {
-        date.midnight()
-    };
+    let date = time::Date::parse(s, &time::macros::format_description!("[year]-[month]-[day]")).ok()?;
+    let t = if end_of_day { date.with_hms(23, 59, 59).ok()? } else { date.midnight() };
     Some(t.assume_utc().unix_timestamp())
 }
 
@@ -612,10 +524,7 @@ pub async fn export(State(st): State<AppState>, Query(q): Query<ExportQuery>) ->
         Ok(data) => (
             [
                 (header::CONTENT_TYPE, "application/x-ndjson".to_string()),
-                (
-                    header::CONTENT_DISPOSITION,
-                    format!("attachment; filename=\"inginx-export-{format}.jsonl\""),
-                ),
+                (header::CONTENT_DISPOSITION, format!("attachment; filename=\"inginx-export-{format}.jsonl\"")),
             ],
             data,
         )

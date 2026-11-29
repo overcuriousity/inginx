@@ -3,3 +3,6 @@
 *.db-wal
 *.db-shm
 inginx.toml
+/.claude/
+/.superpowers/
+/docs/superpowers/

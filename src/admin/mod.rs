@@ -12,23 +12,14 @@ use axum::Router;
 
 pub fn router(state: AppState) -> Router {
     let protected = Router::new()
-        .route(
-            "/admin/keys",
-            get(pages::keys_page).post(actions::create_key),
-        )
+        .route("/admin/keys", get(pages::keys_page).post(actions::create_key))
         .route("/admin/keys/{id}", get(dashboard::key_stats_page))
         .route("/admin/keys/{id}/revoke", post(actions::revoke_key))
         .route("/admin/keys/{id}/rotate", post(actions::rotate_key))
         .route("/admin/keys/{id}/models", post(actions::set_key_models))
-        .route(
-            "/admin/backends",
-            get(pages::backends_page).post(actions::add_backend),
-        )
+        .route("/admin/backends", get(pages::backends_page).post(actions::add_backend))
         .route("/admin/backends/{id}/import", post(actions::import_backend))
-        .route(
-            "/admin/backends/{id}/default",
-            post(actions::make_default_backend),
-        )
+        .route("/admin/backends/{id}/default", post(actions::make_default_backend))
         .route("/admin/models/{id}/toggle", post(actions::toggle_model))
         .route("/admin/models/{id}/alias", post(actions::rename_model))
         .route("/admin/models/{id}/voices", post(actions::set_model_voices))
@@ -44,10 +35,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/settings/retention", post(dashboard::save_retention))
         .route("/admin/settings/password", post(dashboard::change_password))
         .route("/admin/settings/rp", post(dashboard::save_rp))
-        .route(
-            "/admin/settings/passkeys/{id}/delete",
-            post(dashboard::delete_passkey),
-        )
+        .route("/admin/settings/passkeys/{id}/delete", post(dashboard::delete_passkey))
         .route("/admin/export", get(dashboard::export))
         .with_state(state.clone());
     Router::new()
@@ -78,30 +66,18 @@ mod tests {
             .method("POST")
             .uri("/admin/setup")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(axum::body::Body::from(format!(
-                "t={token}&username=admin&password=longenoughpw1"
-            )))
+            .body(axum::body::Body::from(format!("t={token}&username=admin&password=longenoughpw1")))
             .unwrap();
         app.clone().oneshot(setup).await.unwrap();
         let login = axum::http::Request::builder()
             .method("POST")
             .uri("/admin/login")
             .header("content-type", "application/x-www-form-urlencoded")
-            .body(axum::body::Body::from(
-                "username=admin&password=longenoughpw1".to_string(),
-            ))
+            .body(axum::body::Body::from("username=admin&password=longenoughpw1".to_string()))
             .unwrap();
         let r = app.clone().oneshot(login).await.unwrap();
-        let cookie = r
-            .headers()
-            .get(header::SET_COOKIE)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .split(';')
-            .next()
-            .unwrap()
-            .to_string();
+        let cookie =
+            r.headers().get(header::SET_COOKIE).unwrap().to_str().unwrap().split(';').next().unwrap().to_string();
         (st, app, cookie)
     }
 
@@ -118,12 +94,7 @@ mod tests {
         (status, String::from_utf8_lossy(&body).into_owned())
     }
 
-    pub(crate) async fn post_form(
-        app: &Router,
-        path: &str,
-        form: &str,
-        cookie: &str,
-    ) -> (StatusCode, String) {
+    pub(crate) async fn post_form(app: &Router, path: &str, form: &str, cookie: &str) -> (StatusCode, String) {
         let req = axum::http::Request::builder()
             .method("POST")
             .uri(path)
@@ -142,18 +113,7 @@ mod tests {
         let resp = serde_json::json!({"choices": [{"message": {"tool_calls": [
             {"id": id, "type": "function", "function": {"name": tool, "arguments": args}}
         ]}}]});
-        log(
-            &st.db,
-            chat_rec(
-                id,
-                crate::db::now() - 5,
-                1,
-                200,
-                serde_json::json!({"messages": []}),
-                resp,
-            ),
-        )
-        .await;
+        log(&st.db, chat_rec(id, crate::db::now() - 5, 1, 200, serde_json::json!({"messages": []}), resp)).await;
     }
 
     #[tokio::test]
@@ -216,10 +176,7 @@ mod tests {
         seed_tool_call(&st, "c1", name, r#"{"path":"x"}"#).await;
         let (_, overview) = get_page(&app, "/admin/tools", &cookie).await;
         let encoded = urlencoding::encode(name).into_owned();
-        assert!(
-            overview.contains(&format!("/admin/tools/{encoded}")),
-            "{overview}"
-        );
+        assert!(overview.contains(&format!("/admin/tools/{encoded}")), "{overview}");
         let (status, body) = get_page(&app, &format!("/admin/tools/{encoded}"), &cookie).await;
         assert_eq!(status, StatusCode::OK);
         assert!(!body.contains("No calls of this tool"), "{body}");
@@ -238,29 +195,17 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Create key"), "{body}");
 
-        let (status, body) =
-            post_form(&app, "/admin/keys", "name=test&all_models=on", &cookie).await;
+        let (status, body) = post_form(&app, "/admin/keys", "name=test&all_models=on", &cookie).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("sk_"), "plaintext key shown once: {body}");
 
-        let id: i64 = st
-            .db
-            .call(|c| Ok(c.query_row("SELECT id FROM api_keys", [], |r| r.get(0))?))
-            .await
-            .unwrap();
-        let (status, body) =
-            post_form(&app, &format!("/admin/keys/{id}/revoke"), "", &cookie).await;
+        let id: i64 = st.db.call(|c| Ok(c.query_row("SELECT id FROM api_keys", [], |r| r.get(0))?)).await.unwrap();
+        let (status, body) = post_form(&app, &format!("/admin/keys/{id}/revoke"), "", &cookie).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("revoked"), "{body}");
         let revoked: Option<i64> = st
             .db
-            .call(move |c| {
-                Ok(
-                    c.query_row("SELECT revoked_at FROM api_keys WHERE id = ?1", [id], |r| {
-                        r.get(0)
-                    })?,
-                )
-            })
+            .call(move |c| Ok(c.query_row("SELECT revoked_at FROM api_keys WHERE id = ?1", [id], |r| r.get(0))?))
             .await
             .unwrap();
         assert!(revoked.is_some());
@@ -272,22 +217,12 @@ mod tests {
     #[tokio::test]
     async fn key_model_scope_is_editable() {
         let (st, app, cookie) = logged_in().await;
-        let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true)
-            .await
-            .unwrap();
-        let m1 = crate::registry::add_model(&st.db, b, "qwen3-8b", "qwen3-8b")
-            .await
-            .unwrap();
-        let m2 = crate::registry::add_model(&st.db, b, "bge-m3", "bge-m3")
-            .await
-            .unwrap();
+        let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true).await.unwrap();
+        let m1 = crate::registry::add_model(&st.db, b, "qwen3-8b", "qwen3-8b").await.unwrap();
+        let m2 = crate::registry::add_model(&st.db, b, "bge-m3", "bge-m3").await.unwrap();
 
         post_form(&app, "/admin/keys", "name=test&all_models=on", &cookie).await;
-        let id: i64 = st
-            .db
-            .call(|c| Ok(c.query_row("SELECT id FROM api_keys", [], |r| r.get(0))?))
-            .await
-            .unwrap();
+        let id: i64 = st.db.call(|c| Ok(c.query_row("SELECT id FROM api_keys", [], |r| r.get(0))?)).await.unwrap();
 
         // The key's page offers the picker.
         let (status, body) = get_page(&app, &format!("/admin/keys/{id}"), &cookie).await;
@@ -296,29 +231,14 @@ mod tests {
         assert!(body.contains("qwen3-8b"), "{body}");
 
         // Narrow an all-models key to one model.
-        let (status, body) = post_form(
-            &app,
-            &format!("/admin/keys/{id}/models"),
-            &format!("model_ids={m1}"),
-            &cookie,
-        )
-        .await;
+        let (status, body) =
+            post_form(&app, &format!("/admin/keys/{id}/models"), &format!("model_ids={m1}"), &cookie).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("Model access"), "swaps the card back: {body}");
-        assert_eq!(
-            crate::keys::model_ids(&st.db, id).await.unwrap(),
-            vec![m1],
-            "grant narrowed"
-        );
+        assert_eq!(crate::keys::model_ids(&st.db, id).await.unwrap(), vec![m1], "grant narrowed");
 
         // Swap one model for another.
-        post_form(
-            &app,
-            &format!("/admin/keys/{id}/models"),
-            &format!("model_ids={m2}"),
-            &cookie,
-        )
-        .await;
+        post_form(&app, &format!("/admin/keys/{id}/models"), &format!("model_ids={m2}"), &cookie).await;
         assert_eq!(crate::keys::model_ids(&st.db, id).await.unwrap(), vec![m2]);
 
         // An empty selection with "All models" unchecked would silently widen
@@ -328,23 +248,11 @@ mod tests {
         assert_eq!(crate::keys::model_ids(&st.db, id).await.unwrap(), vec![m2]);
 
         // Widening back to all models drops the rows.
-        post_form(
-            &app,
-            &format!("/admin/keys/{id}/models"),
-            "all_models=on",
-            &cookie,
-        )
-        .await;
+        post_form(&app, &format!("/admin/keys/{id}/models"), "all_models=on", &cookie).await;
         assert!(crate::keys::model_ids(&st.db, id).await.unwrap().is_empty());
         let all: i64 = st
             .db
-            .call(move |c| {
-                Ok(
-                    c.query_row("SELECT all_models FROM api_keys WHERE id = ?1", [id], |r| {
-                        r.get(0)
-                    })?,
-                )
-            })
+            .call(move |c| Ok(c.query_row("SELECT all_models FROM api_keys WHERE id = ?1", [id], |r| r.get(0))?))
             .await
             .unwrap();
         assert_eq!(all, 1);
@@ -356,19 +264,12 @@ mod tests {
     #[tokio::test]
     async fn rare_model_settings_are_collapsed() {
         let (st, app, cookie) = logged_in().await;
-        let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true)
-            .await
-            .unwrap();
-        crate::registry::add_model(&st.db, b, "kokoro", "kokoro-tts")
-            .await
-            .unwrap();
+        let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true).await.unwrap();
+        crate::registry::add_model(&st.db, b, "kokoro", "kokoro-tts").await.unwrap();
 
         let (status, body) = get_page(&app, "/admin/backends", &cookie).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            !body.contains("<th title=\"Rewrites"),
-            "voice map is no longer a column: {body}"
-        );
+        assert!(!body.contains("<th title=\"Rewrites"), "voice map is no longer a column: {body}");
         assert!(body.contains("<summary>Advanced</summary>"), "{body}");
         // Still reachable and still the same endpoints.
         assert!(body.contains("voice_map"), "{body}");
@@ -390,46 +291,26 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
 
-        let (status, _) = post_form(
-            &app,
-            "/admin/backends",
-            &format!("name=gpu1&base_url=http://{addr}&is_default=on"),
-            &cookie,
-        )
-        .await;
+        let (status, _) =
+            post_form(&app, "/admin/backends", &format!("name=gpu1&base_url=http://{addr}&is_default=on"), &cookie)
+                .await;
         assert_eq!(status, StatusCode::OK);
         let backends = crate::registry::list_backends(&st.db).await.unwrap();
         assert_eq!(backends.len(), 1);
 
-        let (status, body) = post_form(
-            &app,
-            &format!("/admin/backends/{}/import", backends[0].id),
-            "",
-            &cookie,
-        )
-        .await;
+        let (status, body) = post_form(&app, &format!("/admin/backends/{}/import", backends[0].id), "", &cookie).await;
         assert_eq!(status, StatusCode::OK);
-        assert!(
-            body.contains("qwen3-8b") && body.contains("bge-m3"),
-            "{body}"
-        );
+        assert!(body.contains("qwen3-8b") && body.contains("bge-m3"), "{body}");
 
         let models = crate::registry::list_models(&st.db).await.unwrap();
         assert_eq!(models.len(), 2);
         let m = &models[0];
-        let (status, _) =
-            post_form(&app, &format!("/admin/models/{}/toggle", m.id), "", &cookie).await;
+        let (status, _) = post_form(&app, &format!("/admin/models/{}/toggle", m.id), "", &cookie).await;
         assert_eq!(status, StatusCode::OK);
         let models = crate::registry::list_models(&st.db).await.unwrap();
         assert!(!models.iter().find(|x| x.id == m.id).unwrap().enabled);
 
-        let (status, _) = post_form(
-            &app,
-            &format!("/admin/models/{}/alias", m.id),
-            "alias=renamed",
-            &cookie,
-        )
-        .await;
+        let (status, _) = post_form(&app, &format!("/admin/models/{}/alias", m.id), "alias=renamed", &cookie).await;
         assert_eq!(status, StatusCode::OK);
         let models = crate::registry::list_models(&st.db).await.unwrap();
         assert!(models.iter().any(|x| x.alias == "renamed"));
@@ -449,10 +330,7 @@ mod tests {
                 status,
                 latency_ms: 5,
                 ttfb_ms: None,
-                usage: crate::metering::Usage {
-                    prompt_tokens: 1,
-                    completion_tokens: 2,
-                },
+                usage: crate::metering::Usage { prompt_tokens: 1, completion_tokens: 2 },
                 usage_source: "upstream",
                 error: None,
                 req_headers: "{}".into(),
@@ -463,11 +341,8 @@ mod tests {
             st.log.send(rec);
         }
         for _ in 0..100 {
-            let n: i64 = st
-                .db
-                .call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?))
-                .await
-                .unwrap();
+            let n: i64 =
+                st.db.call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?)).await.unwrap();
             if n == 2 {
                 break;
             }
@@ -481,11 +356,8 @@ mod tests {
         let (_, body) = get_page(&app, "/admin/logs?status=5xx", &cookie).await;
         assert!(body.contains("m2") && !body.contains(">m1<"), "{body}");
 
-        let id: String = st
-            .db
-            .call(|c| Ok(c.query_row("SELECT id FROM requests LIMIT 1", [], |r| r.get(0))?))
-            .await
-            .unwrap();
+        let id: String =
+            st.db.call(|c| Ok(c.query_row("SELECT id FROM requests LIMIT 1", [], |r| r.get(0))?)).await.unwrap();
         let (status, body) = get_page(&app, &format!("/admin/logs/{id}"), &cookie).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("seekable-needle"), "{body}");
@@ -516,10 +388,7 @@ mod tests {
             status: 200,
             latency_ms: 5,
             ttfb_ms: None,
-            usage: crate::metering::Usage {
-                prompt_tokens: 1,
-                completion_tokens: 2,
-            },
+            usage: crate::metering::Usage { prompt_tokens: 1, completion_tokens: 2 },
             usage_source: "upstream",
             error: None,
             req_headers: "{}".into(),
@@ -528,11 +397,8 @@ mod tests {
             resp_body: b"{}".to_vec(),
         });
         for _ in 0..100 {
-            let n: i64 = st
-                .db
-                .call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?))
-                .await
-                .unwrap();
+            let n: i64 =
+                st.db.call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?)).await.unwrap();
             if n == 1 {
                 break;
             }
@@ -557,26 +423,14 @@ mod tests {
         assert!(v["buckets"].as_array().unwrap().len() > 24);
 
         // retention persists to settings
-        let (status, _) = post_form(
-            &app,
-            "/admin/settings/retention",
-            "max_age_days=30&max_db_gb=2.0",
-            &cookie,
-        )
-        .await;
+        let (status, _) = post_form(&app, "/admin/settings/retention", "max_age_days=30&max_db_gb=2.0", &cookie).await;
         assert_eq!(status, StatusCode::SEE_OTHER);
         assert_eq!(
-            crate::logstore::get_setting(&st.db, "retention_max_age_secs")
-                .await
-                .unwrap()
-                .unwrap(),
+            crate::logstore::get_setting(&st.db, "retention_max_age_secs").await.unwrap().unwrap(),
             (30i64 * 86_400).to_string()
         );
         assert_eq!(
-            crate::logstore::get_setting(&st.db, "retention_max_db_bytes")
-                .await
-                .unwrap()
-                .unwrap(),
+            crate::logstore::get_setting(&st.db, "retention_max_db_bytes").await.unwrap().unwrap(),
             "2000000000"
         );
 
@@ -588,13 +442,7 @@ mod tests {
             .unwrap();
         let r = app.clone().oneshot(req).await.unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        assert!(r
-            .headers()
-            .get(header::CONTENT_DISPOSITION)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .contains("attachment"));
+        assert!(r.headers().get(header::CONTENT_DISPOSITION).unwrap().to_str().unwrap().contains("attachment"));
         let body = axum::body::to_bytes(r.into_body(), 1 << 22).await.unwrap();
         let text = String::from_utf8_lossy(&body);
         assert_eq!(text.trim().lines().count(), 1, "{text}");
@@ -627,11 +475,7 @@ mod tests {
                 .unwrap();
             let r = app.clone().oneshot(req).await.unwrap();
             assert_eq!(r.status(), StatusCode::OK, "{file}");
-            assert_eq!(
-                r.headers().get(header::CONTENT_TYPE).unwrap(),
-                ctype,
-                "{file}"
-            );
+            assert_eq!(r.headers().get(header::CONTENT_TYPE).unwrap(), ctype, "{file}");
         }
     }
 }

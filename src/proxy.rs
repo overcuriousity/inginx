@@ -88,11 +88,7 @@ pub fn router(state: AppState) -> Router {
 async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
     let ip = client_ip(
         req.headers(),
-        PeerAddr(
-            req.extensions()
-                .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
-                .map(|ci| ci.0),
-        ),
+        PeerAddr(req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|ci| ci.0)),
         st.trust_proxy_headers,
     );
     // A locked-out address is turned away before the hash comparison and
@@ -101,10 +97,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
     if let Some(left) = st.api_throttle.check(ip) {
         return openai_error(
             StatusCode::TOO_MANY_REQUESTS,
-            &format!(
-                "Too many failed authentication attempts. Try again in {}s.",
-                left.as_secs().max(1)
-            ),
+            &format!("Too many failed authentication attempts. Try again in {}s.", left.as_secs().max(1)),
             "rate_limit_exceeded",
         );
     }
@@ -113,11 +106,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
     let Some(token) = bearer(req.headers()) else {
         st.api_throttle.on_failure(ip);
         log_auth_failure(&st, endpoint, req_headers, "missing API key");
-        return openai_error(
-            StatusCode::UNAUTHORIZED,
-            "Missing API key",
-            "invalid_api_key",
-        );
+        return openai_error(StatusCode::UNAUTHORIZED, "Missing API key", "invalid_api_key");
     };
     match keys::authenticate(&st.db, token).await {
         Ok(Some(key)) => {
@@ -128,19 +117,11 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
         Ok(None) => {
             st.api_throttle.on_failure(ip);
             log_auth_failure(&st, endpoint, req_headers, "invalid API key");
-            openai_error(
-                StatusCode::UNAUTHORIZED,
-                "Invalid API key",
-                "invalid_api_key",
-            )
+            openai_error(StatusCode::UNAUTHORIZED, "Invalid API key", "invalid_api_key")
         }
         Err(e) => {
             tracing::error!("auth failure: {e}");
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-                "internal",
-            )
+            openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
         }
     }
 }
@@ -171,11 +152,7 @@ fn log_auth_failure(st: &AppState, endpoint: String, req_headers: String, error:
 }
 
 pub fn openai_error(status: StatusCode, msg: &str, code: &str) -> Response {
-    let err_type = if status.is_client_error() {
-        "invalid_request_error"
-    } else {
-        "api_error"
-    };
+    let err_type = if status.is_client_error() { "invalid_request_error" } else { "api_error" };
     (
         status,
         Json(serde_json::json!({
@@ -186,11 +163,7 @@ pub fn openai_error(status: StatusCode, msg: &str, code: &str) -> Response {
 }
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
-    headers
-        .get(header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .strip_prefix("Bearer ")
+    headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
 }
 
 /// True for a header whose value is a secret we must never write to the log
@@ -204,16 +177,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// headers we have not thought of as well as the ones we have.
 fn is_sensitive_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    const NEEDLES: [&str; 8] = [
-        "authorization",
-        "cookie",
-        "key",
-        "token",
-        "secret",
-        "auth",
-        "session",
-        "password",
-    ];
+    const NEEDLES: [&str; 8] = ["authorization", "cookie", "key", "token", "secret", "auth", "session", "password"];
     NEEDLES.iter().any(|needle| n.contains(needle))
 }
 
@@ -267,11 +231,7 @@ async fn models_handler(State(st): State<AppState>, Extension(key): Extension<Ap
         .into_response(),
         Err(e) => {
             tracing::error!("models query failed: {e}");
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-                "internal",
-            )
+            openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
         }
     }
 }
@@ -283,10 +243,7 @@ fn extract_model(body: &[u8], content_type: &str) -> Option<String> {
         let text = String::from_utf8_lossy(body);
         let idx = text.find("name=\"model\"")?;
         let rest = &text[idx..];
-        let blank = rest
-            .find("\r\n\r\n")
-            .map(|i| i + 4)
-            .or_else(|| rest.find("\n\n").map(|i| i + 2))?;
+        let blank = rest.find("\r\n\r\n").map(|i| i + 4).or_else(|| rest.find("\n\n").map(|i| i + 2))?;
         let val = rest[blank..].lines().next()?.trim().trim_end_matches('\r');
         return (!val.is_empty()).then(|| val.to_string());
     }
@@ -333,10 +290,7 @@ pub(crate) fn apply_voice_map(body: &[u8], map: &str) -> Option<Vec<u8>> {
     if mapped == current {
         return None;
     }
-    v.as_object_mut()?.insert(
-        "voice".into(),
-        serde_json::Value::String(mapped.to_string()),
-    );
+    v.as_object_mut()?.insert("voice".into(), serde_json::Value::String(mapped.to_string()));
     serde_json::to_vec(&v).ok()
 }
 
@@ -349,9 +303,7 @@ pub fn parse_voice_map(input: &str) -> Result<Option<String>, String> {
         if pair.is_empty() {
             continue;
         }
-        let (from, to) = pair
-            .split_once('=')
-            .ok_or_else(|| format!("expected `from=to`, got `{pair}`"))?;
+        let (from, to) = pair.split_once('=').ok_or_else(|| format!("expected `from=to`, got `{pair}`"))?;
         let (from, to) = (from.trim(), to.trim());
         if from.is_empty() || to.is_empty() {
             return Err(format!("expected `from=to`, got `{pair}`"));
@@ -372,10 +324,7 @@ pub fn format_voice_map(map: Option<&str>) -> String {
     let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(raw) else {
         return raw.to_string();
     };
-    obj.iter()
-        .filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}")))
-        .collect::<Vec<_>>()
-        .join(", ")
+    obj.iter().filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}"))).collect::<Vec<_>>().join(", ")
 }
 
 /// Why a request never produced a response. The two cases want different
@@ -421,10 +370,7 @@ async fn send_upstream(
             .await
             .map_err(|_| UpstreamError::Timeout(d.as_secs()))?
             .map_err(|e| UpstreamError::Transport(e.to_string())),
-        None => req
-            .send()
-            .await
-            .map_err(|e| UpstreamError::Transport(e.to_string())),
+        None => req.send().await.map_err(|e| UpstreamError::Transport(e.to_string())),
     }
 }
 
@@ -491,8 +437,7 @@ pub(crate) fn replace_multipart_field(body: &[u8], field: &str, value: &str) -> 
     };
     let start = at + offset + gap;
     // The value runs to the delimiter that opens the next part.
-    let end = start
-        + find_bytes(&body[start..], b"\r\n--").or_else(|| find_bytes(&body[start..], b"\n--"))?;
+    let end = start + find_bytes(&body[start..], b"\r\n--").or_else(|| find_bytes(&body[start..], b"\n--"))?;
     let mut out = Vec::with_capacity(body.len() + value.len());
     out.extend_from_slice(&body[..start]);
     out.extend_from_slice(value.as_bytes());
@@ -604,16 +549,11 @@ pub(crate) fn upstream_suffix(
     override_path: Option<&str>,
     upstream_model: Option<&str>,
 ) -> String {
-    let default = path_and_query
-        .strip_prefix("/v1")
-        .unwrap_or(path_and_query)
-        .to_string();
+    let default = path_and_query.strip_prefix("/v1").unwrap_or(path_and_query).to_string();
     let Some(template) = override_path.map(str::trim).filter(|t| !t.is_empty()) else {
         return default;
     };
-    let rendered = template
-        .replace("{path}", &default)
-        .replace("{model}", upstream_model.unwrap_or_default());
+    let rendered = template.replace("{path}", &default).replace("{model}", upstream_model.unwrap_or_default());
     // A backend URL is `base + suffix`, so the suffix must start with a
     // slash however the operator typed it.
     if rendered.starts_with('/') {
@@ -638,72 +578,44 @@ pub async fn proxy_handler(
     //    the resolved key arrives as an extension.
 
     // 2. Resolve model -> backend
-    let content_type = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let model_alias = extract_model(&body, &content_type);
     let (upstream_model, voice_map, upstream_path, backend, model_alias) = match &model_alias {
-        Some(alias) => {
-            match registry::resolve(&st.db, alias).await {
-                Ok(Some((model, backend))) => {
-                    match keys::key_allows_model(&st.db, &key, model.id).await {
-                    Ok(true) => (
-                        Some(model.upstream_name),
-                        model.voice_map,
-                        model.upstream_path,
-                        backend,
-                        Some(alias.clone()),
-                    ),
-                    Ok(false) => {
-                        return openai_error(
-                            StatusCode::NOT_FOUND,
-                            &format!("The model `{alias}` does not exist or you do not have access to it."),
-                            "model_not_found",
-                        )
-                    }
-                    Err(e) => {
-                        tracing::error!("grant check failed: {e}");
-                        return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
-                    }
+        Some(alias) => match registry::resolve(&st.db, alias).await {
+            Ok(Some((model, backend))) => match keys::key_allows_model(&st.db, &key, model.id).await {
+                Ok(true) => {
+                    (Some(model.upstream_name), model.voice_map, model.upstream_path, backend, Some(alias.clone()))
                 }
-                }
-                Ok(None) => {
+                Ok(false) => {
                     return openai_error(
                         StatusCode::NOT_FOUND,
-                        &format!(
-                            "The model `{alias}` does not exist or you do not have access to it."
-                        ),
+                        &format!("The model `{alias}` does not exist or you do not have access to it."),
                         "model_not_found",
                     )
                 }
                 Err(e) => {
-                    tracing::error!("resolve failed: {e}");
-                    return openai_error(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "internal error",
-                        "internal",
-                    );
+                    tracing::error!("grant check failed: {e}");
+                    return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
                 }
-            }
-        }
-        None => match registry::default_backend(&st.db).await {
-            Ok(Some(b)) => (None, None, None, b, None),
+            },
             Ok(None) => {
                 return openai_error(
-                    StatusCode::BAD_GATEWAY,
-                    "No backend configured",
-                    "no_backend",
+                    StatusCode::NOT_FOUND,
+                    &format!("The model `{alias}` does not exist or you do not have access to it."),
+                    "model_not_found",
                 )
             }
             Err(e) => {
+                tracing::error!("resolve failed: {e}");
+                return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
+            }
+        },
+        None => match registry::default_backend(&st.db).await {
+            Ok(Some(b)) => (None, None, None, b, None),
+            Ok(None) => return openai_error(StatusCode::BAD_GATEWAY, "No backend configured", "no_backend"),
+            Err(e) => {
                 tracing::error!("default backend lookup failed: {e}");
-                return openai_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal error",
-                    "internal",
-                );
+                return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
             }
         },
     };
@@ -716,9 +628,7 @@ pub async fn proxy_handler(
         // JSON. The alias was resolved from it but never rewritten, so the
         // backend was asked for inginx's public name — llama-swap answered
         // "could not find suitable handler for gpgpu/whisper".
-        let rewritten = upstream_model
-            .as_deref()
-            .and_then(|up| replace_multipart_field(&body, "model", up));
+        let rewritten = upstream_model.as_deref().and_then(|up| replace_multipart_field(&body, "model", up));
         (rewritten.unwrap_or_else(|| body.to_vec()), false)
     } else {
         (body.to_vec(), false)
@@ -734,21 +644,11 @@ pub async fn proxy_handler(
         }
     }
 
-    let path_and_query = uri
-        .path_and_query()
-        .map(|pq| pq.as_str())
-        .unwrap_or(&endpoint);
-    let suffix = upstream_suffix(
-        path_and_query,
-        upstream_path.as_deref(),
-        upstream_model.as_deref(),
-    );
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(&endpoint);
+    let suffix = upstream_suffix(path_and_query, upstream_path.as_deref(), upstream_model.as_deref());
     let url = format!("{}{}", backend.base_url, suffix);
 
-    let mut req = st
-        .http
-        .request(method.clone(), &url)
-        .body(upstream_body.clone());
+    let mut req = st.http.request(method.clone(), &url).body(upstream_body.clone());
     // Forward the client's headers except the ones that belong to this hop or
     // that we set ourselves. Only `Content-Type` and `Accept` used to survive,
     // which silently dropped `User-Agent`, `OpenAI-Beta`, `X-Title` and the
@@ -764,14 +664,8 @@ pub async fn proxy_handler(
     }
 
     let req_headers = headers_json(&headers);
-    let log_base = LogBase {
-        key_id: Some(key.id),
-        model: model_alias,
-        endpoint,
-        req_headers,
-        req_body: body.to_vec(),
-        started,
-    };
+    let log_base =
+        LogBase { key_id: Some(key.id), model: model_alias, endpoint, req_headers, req_body: body.to_vec(), started };
 
     // Keep a second copy of the request for the swap-in-progress retry below.
     // `try_clone` returns None for a streaming body; ours is always in memory.
@@ -823,13 +717,7 @@ pub async fn proxy_handler(
             st,
             log_base,
             upstream_resp,
-            StreamCtx {
-                status,
-                resp_headers,
-                resp_content_type,
-                usage_injected,
-                rename,
-            },
+            StreamCtx { status, resp_headers, resp_content_type, usage_injected, rename },
         );
     }
 
@@ -841,10 +729,7 @@ pub async fn proxy_handler(
                 .await
                 .map_err(|_| UpstreamError::Timeout(d.as_secs()))?
                 .map_err(|e| UpstreamError::Transport(e.to_string())),
-            None => upstream_resp
-                .bytes()
-                .await
-                .map_err(|e| UpstreamError::Transport(e.to_string())),
+            None => upstream_resp.bytes().await.map_err(|e| UpstreamError::Transport(e.to_string())),
         }
     };
     let resp_body = match read_body.await {
@@ -864,10 +749,7 @@ pub async fn proxy_handler(
         // through the estimator booked a 50 MB file as twelve million prompt
         // tokens. Nothing is a better number than a made-up one.
         None if is_countable_body(&content_type) => (
-            metering::Usage {
-                prompt_tokens: metering::estimate_body_tokens(&log_base.req_body),
-                completion_tokens: 0,
-            },
+            metering::Usage { prompt_tokens: metering::estimate_body_tokens(&log_base.req_body), completion_tokens: 0 },
             "estimated",
         ),
         None => (metering::Usage::default(), "none"),
@@ -901,9 +783,7 @@ pub async fn proxy_handler(
         // name it asked for.
         match (&upstream_model, &log_base.model) {
             (Some(up), Some(alias)) if resp_content_type.starts_with("application/json") => {
-                rewrite_model_json(&resp_body, up, alias)
-                    .map(Bytes::from)
-                    .unwrap_or(resp_body)
+                rewrite_model_json(&resp_body, up, alias).map(Bytes::from).unwrap_or(resp_body)
             }
             _ => resp_body,
         }
@@ -917,13 +797,7 @@ pub async fn proxy_handler(
     }
     builder
         .body(axum::body::Body::from(client_body))
-        .unwrap_or_else(|_| {
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-                "internal",
-            )
-        })
+        .unwrap_or_else(|_| openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal"))
 }
 
 pub(crate) struct LogBase {
@@ -973,19 +847,8 @@ pub(crate) struct StreamCtx {
     pub rename: Option<(String, String)>,
 }
 
-fn stream_response(
-    st: AppState,
-    base: LogBase,
-    upstream: reqwest::Response,
-    ctx: StreamCtx,
-) -> Response {
-    let StreamCtx {
-        status,
-        resp_headers,
-        resp_content_type,
-        usage_injected,
-        rename,
-    } = ctx;
+fn stream_response(st: AppState, base: LogBase, upstream: reqwest::Response, ctx: StreamCtx) -> Response {
+    let StreamCtx { status, resp_headers, resp_content_type, usage_injected, rename } = ctx;
     use futures_util::StreamExt;
     let idle = st.upstream_stream_idle;
     let tee = StreamTee {
@@ -1007,13 +870,7 @@ fn stream_response(
         .status(status.as_u16())
         .header(header::CONTENT_TYPE, resp_content_type)
         .body(axum::body::Body::from_stream(tee))
-        .unwrap_or_else(|_| {
-            openai_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "internal error",
-                "internal",
-            )
-        })
+        .unwrap_or_else(|_| openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal"))
 }
 
 struct StreamTee {
@@ -1063,11 +920,7 @@ fn is_usage_only_event(event: &[u8]) -> bool {
         }
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) {
             let has_usage = v.get("usage").map(|u| u.is_object()).unwrap_or(false);
-            let choices_empty = v
-                .get("choices")
-                .and_then(|c| c.as_array())
-                .map(|a| a.is_empty())
-                .unwrap_or(true);
+            let choices_empty = v.get("choices").and_then(|c| c.as_array()).map(|a| a.is_empty()).unwrap_or(true);
             return has_usage && choices_empty;
         }
     }
@@ -1237,9 +1090,7 @@ mod tests {
 
     #[test]
     fn voice_map_form_round_trip() {
-        let stored = parse_voice_map(" alloy=af_alloy , nova = af_nova ")
-            .unwrap()
-            .unwrap();
+        let stored = parse_voice_map(" alloy=af_alloy , nova = af_nova ").unwrap().unwrap();
         let v: serde_json::Value = serde_json::from_str(&stored).unwrap();
         assert_eq!(v["alloy"], "af_alloy");
         assert_eq!(v["nova"], "af_nova");
@@ -1252,23 +1103,10 @@ mod tests {
 
     #[test]
     fn hop_by_hop_headers_are_not_forwarded() {
-        for name in [
-            "authorization",
-            "Accept-Encoding",
-            "connection",
-            "content-length",
-            "host",
-            "cookie",
-        ] {
+        for name in ["authorization", "Accept-Encoding", "connection", "content-length", "host", "cookie"] {
             assert!(is_hop_by_hop(name), "{name} should be dropped");
         }
-        for name in [
-            "content-type",
-            "accept",
-            "user-agent",
-            "openai-beta",
-            "x-title",
-        ] {
+        for name in ["content-type", "accept", "user-agent", "openai-beta", "x-title"] {
             assert!(!is_hop_by_hop(name), "{name} should be forwarded");
         }
     }
@@ -1283,12 +1121,8 @@ mod tests {
 
     #[test]
     fn upstream_error_bodies_are_reshaped() {
-        assert!(looks_like_openai_error(
-            br#"{"error":{"message":"nope","type":"invalid_request_error"}}"#
-        ));
-        assert!(!looks_like_openai_error(
-            b"unable to start process: process was already starting"
-        ));
+        assert!(looks_like_openai_error(br#"{"error":{"message":"nope","type":"invalid_request_error"}}"#));
+        assert!(!looks_like_openai_error(b"unable to start process: process was already starting"));
         assert!(!looks_like_openai_error(b"{\"detail\":\"nope\"}"));
     }
 
@@ -1299,27 +1133,16 @@ mod tests {
             b"unable to start process: process was already starting but wound up in state stopped",
         );
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024)
-            .await
-            .unwrap();
+        let body = axum::body::to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "upstream_error");
-        assert!(v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("wound up in state stopped"));
+        assert!(v["error"]["message"].as_str().unwrap().contains("wound up in state stopped"));
     }
 
     #[test]
     fn upstream_path_defaults_to_the_client_path_without_v1() {
-        assert_eq!(
-            upstream_suffix("/v1/chat/completions", None, None),
-            "/chat/completions"
-        );
-        assert_eq!(
-            upstream_suffix("/v1/models?limit=2", None, None),
-            "/models?limit=2"
-        );
+        assert_eq!(upstream_suffix("/v1/chat/completions", None, None), "/chat/completions");
+        assert_eq!(upstream_suffix("/v1/models?limit=2", None, None), "/models?limit=2");
         // An empty override is the same as no override.
         assert_eq!(upstream_suffix("/v1/x", Some("  "), None), "/x");
     }
@@ -1327,21 +1150,11 @@ mod tests {
     #[test]
     fn upstream_path_override_and_placeholders() {
         // A backend that puts the OpenAI body somewhere else entirely.
-        assert_eq!(
-            upstream_suffix("/v1/audio/transcriptions", Some("/inference"), None),
-            "/inference"
-        );
+        assert_eq!(upstream_suffix("/v1/audio/transcriptions", Some("/inference"), None), "/inference");
         // Missing leading slash is the operator's typo, not an error.
+        assert_eq!(upstream_suffix("/v1/x", Some("api/generate"), None), "/api/generate");
         assert_eq!(
-            upstream_suffix("/v1/x", Some("api/generate"), None),
-            "/api/generate"
-        );
-        assert_eq!(
-            upstream_suffix(
-                "/v1/chat/completions",
-                Some("/models/{model}{path}"),
-                Some("qwen3")
-            ),
+            upstream_suffix("/v1/chat/completions", Some("/models/{model}{path}"), Some("qwen3")),
             "/models/qwen3/chat/completions"
         );
     }
@@ -1349,8 +1162,7 @@ mod tests {
     #[test]
     fn response_model_is_mapped_back_to_the_alias() {
         let body = br#"{"model":"unsloth/Qwen3.5-9B-GGUF:q5_k_m","choices":[]}"#;
-        let out =
-            rewrite_model_json(body, "unsloth/Qwen3.5-9B-GGUF:q5_k_m", "gpgpu/qwen3-5").unwrap();
+        let out = rewrite_model_json(body, "unsloth/Qwen3.5-9B-GGUF:q5_k_m", "gpgpu/qwen3-5").unwrap();
         let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["model"], "gpgpu/qwen3-5");
         // An unrelated value is left alone, and so is a body that never
@@ -1370,17 +1182,13 @@ mod tests {
 
     #[test]
     fn sse_events_are_renamed_without_losing_framing() {
-        let event =
-            b"data: {\"model\":\"up-name\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+        let event = b"data: {\"model\":\"up-name\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
         let out = rewrite_model_sse(event, "up-name", "alias").unwrap();
         let text = String::from_utf8(out).unwrap();
         assert!(text.starts_with("data: "), "{text}");
         assert!(text.ends_with("\n\n"), "{text:?}");
         assert!(text.contains("\"model\":\"alias\""), "{text}");
-        assert!(
-            text.contains("\"content\":\"hi\""),
-            "content must survive: {text}"
-        );
+        assert!(text.contains("\"content\":\"hi\""), "content must survive: {text}");
         // The terminator event and anything not naming the model are
         // untouched, so the cheap path stays cheap.
         assert!(rewrite_model_sse(b"data: [DONE]\n\n", "up-name", "alias").is_none());
@@ -1399,10 +1207,7 @@ mod tests {
         // The binary part survives byte for byte.
         assert!(out.windows(6).any(|w| w == b"RIFF\x00\xff"));
         // And the rewritten body still parses as the model we just set.
-        assert_eq!(
-            extract_model(&out, "multipart/form-data; boundary=BOUND"),
-            Some("whisper".into())
-        );
+        assert_eq!(extract_model(&out, "multipart/form-data; boundary=BOUND"), Some("whisper".into()));
     }
 
     #[test]
@@ -1414,10 +1219,7 @@ mod tests {
 
     #[test]
     fn extract_model_from_json() {
-        assert_eq!(
-            extract_model(br#"{"model":"m1"}"#, "application/json"),
-            Some("m1".into())
-        );
+        assert_eq!(extract_model(br#"{"model":"m1"}"#, "application/json"), Some("m1".into()));
         assert_eq!(extract_model(b"junk", "application/json"), None);
     }
 
@@ -1451,11 +1253,7 @@ mod tests {
 
     #[test]
     fn extract_model_from_multipart() {
-        let body =
-            b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--X--\r\n";
-        assert_eq!(
-            extract_model(body, "multipart/form-data; boundary=X"),
-            Some("whisper-1".into())
-        );
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--X--\r\n";
+        assert_eq!(extract_model(body, "multipart/form-data; boundary=X"), Some("whisper-1".into()));
     }
 }

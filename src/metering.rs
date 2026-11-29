@@ -11,21 +11,12 @@ fn usage_from_value(v: &Value) -> Option<Usage> {
     if !u.is_object() {
         return None;
     }
-    let prompt = u
-        .get("prompt_tokens")
-        .or_else(|| u.get("input_tokens"))
-        .and_then(Value::as_u64);
-    let completion = u
-        .get("completion_tokens")
-        .or_else(|| u.get("output_tokens"))
-        .and_then(Value::as_u64);
+    let prompt = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64);
+    let completion = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
     if prompt.is_none() && completion.is_none() {
         return None;
     }
-    Some(Usage {
-        prompt_tokens: prompt.unwrap_or(0) as u32,
-        completion_tokens: completion.unwrap_or(0) as u32,
-    })
+    Some(Usage { prompt_tokens: prompt.unwrap_or(0) as u32, completion_tokens: completion.unwrap_or(0) as u32 })
 }
 
 pub fn extract_usage_json(body: &[u8]) -> Option<Usage> {
@@ -72,11 +63,8 @@ pub fn prepare_upstream_body(body: &[u8], upstream_model: Option<&str>) -> (Vec<
     }
     let mut injected = false;
     if v.get("stream").and_then(Value::as_bool) == Some(true) {
-        let already = v
-            .get("stream_options")
-            .and_then(|o| o.get("include_usage"))
-            .and_then(Value::as_bool)
-            == Some(true);
+        let already =
+            v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool) == Some(true);
         if !already {
             v["stream_options"]["include_usage"] = Value::Bool(true);
             injected = true;
@@ -84,10 +72,7 @@ pub fn prepare_upstream_body(body: &[u8], upstream_model: Option<&str>) -> (Vec<
         }
     }
     if changed {
-        (
-            serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec()),
-            injected,
-        )
+        (serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec()), injected)
     } else {
         (body.to_vec(), injected)
     }

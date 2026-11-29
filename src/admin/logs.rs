@@ -41,16 +41,8 @@ fn parse_date(s: &Option<String>, end_of_day: bool) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    let date = time::Date::parse(
-        s,
-        &time::macros::format_description!("[year]-[month]-[day]"),
-    )
-    .ok()?;
-    let t = if end_of_day {
-        date.with_hms(23, 59, 59).ok()?
-    } else {
-        date.midnight()
-    };
+    let date = time::Date::parse(s, &time::macros::format_description!("[year]-[month]-[day]")).ok()?;
+    let t = if end_of_day { date.with_hms(23, 59, 59).ok()? } else { date.midnight() };
     Some(t.assume_utc().unix_timestamp())
 }
 
@@ -306,11 +298,10 @@ type DetailRow = (
 
 pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> Response {
     let idq = id.clone();
-    let row: Option<DetailRow> =
-        match st
-            .db
-            .call(move |c| {
-                let v = c
+    let row: Option<DetailRow> = match st
+        .db
+        .call(move |c| {
+            let v = c
                 .query_row(
                     "SELECT r.ts, k.name, r.model, r.endpoint, r.status, r.latency_ms, r.ttfb_ms,
                             r.prompt_tokens, r.completion_tokens, r.usage_source, r.error,
@@ -319,8 +310,18 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                     [idq],
                     |r| {
                         Ok((
-                            r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?,
-                            r.get(6)?, r.get(7)?, r.get(8)?, r.get(9)?, r.get(10)?, r.get(11)?,
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                            r.get(7)?,
+                            r.get(8)?,
+                            r.get(9)?,
+                            r.get(10)?,
+                            r.get(11)?,
                             r.get(12)?,
                         ))
                     },
@@ -330,29 +331,14 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                     rusqlite::Error::QueryReturnedNoRows => Ok(None),
                     e => Err(e),
                 })?;
-                Ok(v)
-            })
-            .await
-        {
-            Ok(v) => v,
-            Err(e) => return err500(e),
-        };
-    let Some((
-        ts,
-        key_name,
-        model,
-        endpoint,
-        status,
-        latency,
-        ttfb,
-        pt,
-        ct,
-        src,
-        error,
-        req_h,
-        resp_h,
-    )) = row
-    else {
+            Ok(v)
+        })
+        .await
+    {
+        Ok(v) => v,
+        Err(e) => return err500(e),
+    };
+    let Some((ts, key_name, model, endpoint, status, latency, ttfb, pt, ct, src, error, req_h, resp_h)) = row else {
         return (StatusCode::NOT_FOUND, "no such request").into_response();
     };
     let bodies = match crate::logstore::get_bodies(&st.db, &id).await {
@@ -412,10 +398,7 @@ pub async fn log_download(
     (
         [
             (header::CONTENT_TYPE, "application/octet-stream".to_string()),
-            (
-                header::CONTENT_DISPOSITION,
-                format!("attachment; filename=\"{name}\""),
-            ),
+            (header::CONTENT_DISPOSITION, format!("attachment; filename=\"{name}\"")),
         ],
         data,
     )

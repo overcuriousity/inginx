@@ -48,20 +48,11 @@ pub async fn ensure_setup_token(db: &Db) -> Result<Option<String>> {
 
 pub fn hash_password(password: &str) -> Result<String> {
     // argon2 0.6 draws a fresh random salt from the OS RNG itself.
-    Ok(Argon2::default()
-        .hash_password(password.as_bytes())
-        .map_err(|e| anyhow::anyhow!("{e}"))?
-        .to_string())
+    Ok(Argon2::default().hash_password(password.as_bytes()).map_err(|e| anyhow::anyhow!("{e}"))?.to_string())
 }
 
 pub fn verify_password(password: &str, hash: &str) -> bool {
-    PasswordHash::new(hash)
-        .map(|h| {
-            Argon2::default()
-                .verify_password(password.as_bytes(), &h)
-                .is_ok()
-        })
-        .unwrap_or(false)
+    PasswordHash::new(hash).map(|h| Argon2::default().verify_password(password.as_bytes(), &h).is_ok()).unwrap_or(false)
 }
 
 async fn create_session(db: &Db, full: bool) -> Result<String> {
@@ -96,9 +87,7 @@ fn cookie_value(headers: &HeaderMap) -> Option<String> {
 /// to be.
 fn set_session_cookie(token: &str, secure: bool) -> String {
     let sec = if secure { "; Secure" } else { "" };
-    format!(
-        "{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/admin; Max-Age={SESSION_TTL}{sec}"
-    )
+    format!("{SESSION_COOKIE}={token}; HttpOnly; SameSite=Lax; Path=/admin; Max-Age={SESSION_TTL}{sec}")
 }
 
 /// A cleared cookie carrying the same attributes, so the browser matches and
@@ -238,11 +227,7 @@ async fn setup_submit(State(st): State<AppState>, Form(f): Form<SetupForm>) -> R
         _ => return (StatusCode::FORBIDDEN, "invalid or used setup token").into_response(),
     }
     if f.password.len() < 12 {
-        return (
-            StatusCode::BAD_REQUEST,
-            "password must be at least 12 characters",
-        )
-            .into_response();
+        return (StatusCode::BAD_REQUEST, "password must be at least 12 characters").into_response();
     }
     let hash = match hash_password(&f.password) {
         Ok(h) => h,
@@ -311,7 +296,7 @@ fn login_page(err: Option<&str>) -> Response {
 /// timing oracle that confirmed the account name for free.
 fn dummy_hash() -> &'static str {
     static H: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    H.get_or_init(|| hash_password("inginx-timing-equalizer").expect("hash dummy"))
+    H.get_or_init(|| hash_password("inginx-timing-equalizer").unwrap_or_default())
 }
 
 async fn login_submit(
@@ -351,11 +336,9 @@ async fn login_submit(
         .db
         .call(|c| {
             let v = c
-                .query_row(
-                    "SELECT username, password_hash FROM admin_credentials WHERE id = 1",
-                    [],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
+                .query_row("SELECT username, password_hash FROM admin_credentials WHERE id = 1", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
                 .map(Some)
                 .or_else(|e| match e {
                     rusqlite::Error::QueryReturnedNoRows => Ok(None),
@@ -387,24 +370,14 @@ async fn login_submit(
     let has_passkeys: bool = st
         .db
         .call(|c| {
-            let n: i64 = c.query_row("SELECT count(*) FROM webauthn_credentials", [], |r| {
-                r.get(0)
-            })?;
+            let n: i64 = c.query_row("SELECT count(*) FROM webauthn_credentials", [], |r| r.get(0))?;
             Ok(n > 0)
         })
         .await
         .unwrap_or(false);
-    let (full, target) = if has_passkeys {
-        (false, "/admin/login/2fa")
-    } else {
-        (true, "/admin")
-    };
+    let (full, target) = if has_passkeys { (false, "/admin/login/2fa") } else { (true, "/admin") };
     match create_session(&st.db, full).await {
-        Ok(token) => (
-            [(header::SET_COOKIE, set_session_cookie(&token, secure))],
-            Redirect::to(target),
-        )
-            .into_response(),
+        Ok(token) => ([(header::SET_COOKIE, set_session_cookie(&token, secure))], Redirect::to(target)).into_response(),
         Err(e) => {
             tracing::error!("session creation failed: {e}");
             (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
@@ -423,10 +396,7 @@ async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
             .await;
     }
     (
-        [(
-            header::SET_COOKIE,
-            clear_session_cookie(is_https(&headers, st.trust_proxy_headers)),
-        )],
+        [(header::SET_COOKIE, clear_session_cookie(is_https(&headers, st.trust_proxy_headers)))],
         Redirect::to("/admin/login"),
     )
         .into_response()
@@ -442,7 +412,9 @@ use webauthn_rs::prelude::*;
 fn admin_uuid() -> Uuid {
     use sha2::{Digest, Sha256};
     let d = Sha256::digest(b"inginx-admin");
-    Uuid::from_slice(&d[..16]).expect("16 bytes")
+    let mut b = [0u8; 16];
+    b.copy_from_slice(&d[..16]);
+    Uuid::from_bytes(b)
 }
 
 /// Builds a Webauthn instance from stored rp settings, deriving and
@@ -451,10 +423,7 @@ async fn webauthn_for(db: &Db, headers: &HeaderMap) -> Result<Webauthn> {
     let rp_id = match get_setting(db, "rp_id").await? {
         Some(v) => v,
         None => {
-            let host = headers
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("localhost");
+            let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
             let rp = host.split(':').next().unwrap_or("localhost").to_string();
             set_setting(db, "rp_id", &rp).await?;
             rp
@@ -463,23 +432,15 @@ async fn webauthn_for(db: &Db, headers: &HeaderMap) -> Result<Webauthn> {
     let rp_origin = match get_setting(db, "rp_origin").await? {
         Some(v) => v,
         None => {
-            let proto = headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("http");
-            let host = headers
-                .get(header::HOST)
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("localhost");
+            let proto = headers.get("x-forwarded-proto").and_then(|v| v.to_str().ok()).unwrap_or("http");
+            let host = headers.get(header::HOST).and_then(|v| v.to_str().ok()).unwrap_or("localhost");
             let origin = format!("{proto}://{host}");
             set_setting(db, "rp_origin", &origin).await?;
             origin
         }
     };
     let url = Url::parse(&rp_origin)?;
-    Ok(WebauthnBuilder::new(&rp_id, &url)?
-        .rp_name("inginx")
-        .build()?)
+    Ok(WebauthnBuilder::new(&rp_id, &url)?.rp_name("inginx").build()?)
 }
 
 async fn stored_passkeys(db: &Db) -> Result<Vec<Passkey>> {
@@ -490,33 +451,21 @@ async fn stored_passkeys(db: &Db) -> Result<Vec<Passkey>> {
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
-    Ok(rows
-        .iter()
-        .filter_map(|j| serde_json::from_str(j).ok())
-        .collect())
+    Ok(rows.iter().filter_map(|j| serde_json::from_str(j).ok()).collect())
 }
 
 async fn register_start(State(st): State<AppState>, headers: HeaderMap) -> Response {
     // full session enforced by middleware wrapper in router()
     let result: Result<_> = async {
         let webauthn = webauthn_for(&st.db, &headers).await?;
-        let exclude: Vec<CredentialID> = stored_passkeys(&st.db)
-            .await?
-            .iter()
-            .map(|p| p.cred_id().clone())
-            .collect();
+        let exclude: Vec<CredentialID> = stored_passkeys(&st.db).await?.iter().map(|p| p.cred_id().clone()).collect();
         let (ccr, reg_state) = webauthn.start_passkey_registration(
             admin_uuid(),
             "admin",
             "inginx admin",
             (!exclude.is_empty()).then_some(exclude),
         )?;
-        set_setting(
-            &st.db,
-            "webauthn_reg_state",
-            &serde_json::to_string(&reg_state)?,
-        )
-        .await?;
+        set_setting(&st.db, "webauthn_reg_state", &serde_json::to_string(&reg_state)?).await?;
         Ok(axum::Json(ccr))
     }
     .await;
@@ -529,11 +478,7 @@ async fn register_start(State(st): State<AppState>, headers: HeaderMap) -> Respo
     }
 }
 
-async fn register_finish(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
+async fn register_finish(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let result: Result<()> = async {
         let webauthn = webauthn_for(&st.db, &headers).await?;
         let reg: RegisterPublicKeyCredential = serde_json::from_slice(&body)?;
@@ -576,12 +521,7 @@ async fn auth_start(State(st): State<AppState>, headers: HeaderMap) -> Response 
             anyhow::bail!("no passkeys enrolled");
         }
         let (rcr, auth_state) = webauthn.start_passkey_authentication(&passkeys)?;
-        set_setting(
-            &st.db,
-            "webauthn_auth_state",
-            &serde_json::to_string(&auth_state)?,
-        )
-        .await?;
+        set_setting(&st.db, "webauthn_auth_state", &serde_json::to_string(&auth_state)?).await?;
         Ok(axum::Json(rcr))
     }
     .await;
@@ -594,11 +534,7 @@ async fn auth_start(State(st): State<AppState>, headers: HeaderMap) -> Response 
     }
 }
 
-async fn auth_finish(
-    State(st): State<AppState>,
-    headers: HeaderMap,
-    body: axum::body::Bytes,
-) -> Response {
+async fn auth_finish(State(st): State<AppState>, headers: HeaderMap, body: axum::body::Bytes) -> Response {
     let Some((token, _)) = session_state(&st.db, &headers).await else {
         return (StatusCode::UNAUTHORIZED, "no session").into_response();
     };
@@ -627,10 +563,7 @@ async fn auth_finish(
     .await;
     match result {
         Ok(new_token) => (
-            [(
-                header::SET_COOKIE,
-                set_session_cookie(&new_token, is_https(&headers, st.trust_proxy_headers)),
-            )],
+            [(header::SET_COOKIE, set_session_cookie(&new_token, is_https(&headers, st.trust_proxy_headers)))],
             axum::Json(serde_json::json!({"ok": true})),
         )
             .into_response(),
@@ -698,9 +631,7 @@ mod tests {
     fn full_router(st: AppState) -> Router {
         let protected = protect(
             st.clone(),
-            Router::new()
-                .route("/admin/keys", get(|| async { "keys page" }))
-                .with_state(st.clone()),
+            Router::new().route("/admin/keys", get(|| async { "keys page" })).with_state(st.clone()),
         );
         router(st).merge(protected)
     }
@@ -719,9 +650,7 @@ mod tests {
         if let Some(c) = cookie {
             b = b.header("cookie", format!("{SESSION_COOKIE}={c}"));
         }
-        let request = b
-            .body(axum::body::Body::from(body.unwrap_or("").to_string()))
-            .unwrap();
+        let request = b.body(axum::body::Body::from(body.unwrap_or("").to_string())).unwrap();
         app.clone().oneshot(request).await.unwrap()
     }
 
@@ -738,38 +667,19 @@ mod tests {
         // correct token -> form, then create account
         let r = req(&app, "GET", &format!("/admin/setup?t={token}"), None, None).await;
         assert_eq!(r.status(), StatusCode::OK);
-        let r = req(
-            &app,
-            "POST",
-            "/admin/setup",
-            Some(&format!("t={token}&username=admin&password=longenoughpw1")),
-            None,
-        )
-        .await;
+        let r =
+            req(&app, "POST", "/admin/setup", Some(&format!("t={token}&username=admin&password=longenoughpw1")), None)
+                .await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         // token consumed
         assert!(ensure_setup_token(&st.db).await.unwrap().is_none());
 
         // bad password -> 200 with error page, no cookie
-        let r = req(
-            &app,
-            "POST",
-            "/admin/login",
-            Some("username=admin&password=nope"),
-            None,
-        )
-        .await;
+        let r = req(&app, "POST", "/admin/login", Some("username=admin&password=nope"), None).await;
         assert!(r.headers().get(header::SET_COOKIE).is_none());
 
         // good login -> cookie + redirect to /admin (no passkeys yet)
-        let r = req(
-            &app,
-            "POST",
-            "/admin/login",
-            Some("username=admin&password=longenoughpw1"),
-            None,
-        )
-        .await;
+        let r = req(&app, "POST", "/admin/login", Some("username=admin&password=longenoughpw1"), None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert_eq!(r.headers().get(header::LOCATION).unwrap(), "/admin");
         let cookie = r
@@ -796,22 +706,8 @@ mod tests {
 
     async fn setup_admin(st: &AppState, app: &Router) -> String {
         let token = ensure_setup_token(&st.db).await.unwrap().unwrap();
-        req(
-            app,
-            "POST",
-            "/admin/setup",
-            Some(&format!("t={token}&username=admin&password=longenoughpw1")),
-            None,
-        )
-        .await;
-        let r = req(
-            app,
-            "POST",
-            "/admin/login",
-            Some("username=admin&password=longenoughpw1"),
-            None,
-        )
-        .await;
+        req(app, "POST", "/admin/setup", Some(&format!("t={token}&username=admin&password=longenoughpw1")), None).await;
+        let r = req(app, "POST", "/admin/login", Some("username=admin&password=longenoughpw1"), None).await;
         r.headers()
             .get(header::SET_COOKIE)
             .unwrap()
@@ -831,14 +727,7 @@ mod tests {
         let st = state().await;
         let app = full_router(st.clone());
         let cookie = setup_admin(&st, &app).await;
-        let r = req(
-            &app,
-            "POST",
-            "/admin/webauthn/register/start",
-            None,
-            Some(&cookie),
-        )
-        .await;
+        let r = req(&app, "POST", "/admin/webauthn/register/start", None, Some(&cookie)).await;
         assert_eq!(r.status(), StatusCode::OK);
         let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -856,14 +745,7 @@ mod tests {
             .uri("/admin/webauthn/auth/finish")
             .header("content-type", "application/json");
         b = b.header("cookie", format!("{SESSION_COOKIE}={cookie}"));
-        let r = app
-            .clone()
-            .oneshot(
-                b.body(axum::body::Body::from("{\"garbage\":true}"))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
+        let r = app.clone().oneshot(b.body(axum::body::Body::from("{\"garbage\":true}")).unwrap()).await.unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         // and with no session at all
         let r = req(&app, "POST", "/admin/webauthn/auth/finish", None, None).await;
@@ -892,28 +774,14 @@ mod tests {
         // unknown address — one bucket, which is what we want to watch fill.
         // `for_test` sets the threshold to 5.
         for _ in 0..5 {
-            let r = req(
-                &app,
-                "POST",
-                "/admin/login",
-                Some("username=admin&password=wrong"),
-                None,
-            )
-            .await;
+            let r = req(&app, "POST", "/admin/login", Some("username=admin&password=wrong"), None).await;
             // Each failure re-renders the form; none is a lockout yet.
             assert_eq!(r.status(), StatusCode::OK);
         }
 
         // The next attempt is refused before the password is even checked —
         // and the *correct* password does not get through while locked.
-        let r = req(
-            &app,
-            "POST",
-            "/admin/login",
-            Some("username=admin&password=longenoughpw1"),
-            None,
-        )
-        .await;
+        let r = req(&app, "POST", "/admin/login", Some("username=admin&password=longenoughpw1"), None).await;
         assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
         assert!(r.headers().get(header::RETRY_AFTER).is_some());
         assert!(r.headers().get(header::SET_COOKIE).is_none());
@@ -927,24 +795,15 @@ mod tests {
         h.insert("x-real-ip", "198.51.100.7".parse().unwrap());
 
         // Off: the forwarded headers are ignored, we key on the real peer.
-        assert_eq!(
-            client_ip(&h, peer(), false),
-            "203.0.113.9".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(client_ip(&h, peer(), false), "203.0.113.9".parse::<IpAddr>().unwrap());
         // On: the proxy's client address wins.
-        assert_eq!(
-            client_ip(&h, peer(), true),
-            "198.51.100.7".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(client_ip(&h, peer(), true), "198.51.100.7".parse::<IpAddr>().unwrap());
 
         // A client-supplied prefix cannot displace the address the proxy
         // appended: with only XFF present, the rightmost entry is used.
         let mut xff = HeaderMap::new();
         xff.insert("x-forwarded-for", "1.1.1.1, 198.51.100.7".parse().unwrap());
-        assert_eq!(
-            client_ip(&xff, peer(), true),
-            "198.51.100.7".parse::<IpAddr>().unwrap()
-        );
+        assert_eq!(client_ip(&xff, peer(), true), "198.51.100.7".parse::<IpAddr>().unwrap());
     }
 
     #[test]
@@ -964,23 +823,9 @@ mod tests {
         // A few misses, then the right password — under the threshold, the
         // good login still goes through and clears the counter.
         for _ in 0..3 {
-            req(
-                &app,
-                "POST",
-                "/admin/login",
-                Some("username=admin&password=wrong"),
-                None,
-            )
-            .await;
+            req(&app, "POST", "/admin/login", Some("username=admin&password=wrong"), None).await;
         }
-        let r = req(
-            &app,
-            "POST",
-            "/admin/login",
-            Some("username=admin&password=longenoughpw1"),
-            None,
-        )
-        .await;
+        let r = req(&app, "POST", "/admin/login", Some("username=admin&password=longenoughpw1"), None).await;
         assert_eq!(r.status(), StatusCode::SEE_OTHER);
         assert!(r.headers().get(header::SET_COOKIE).is_some());
     }

@@ -154,12 +154,7 @@ pub async fn otel_jsonl(db: &Db, filter: &Filter) -> Result<String> {
         let (trace_id, span_id) = trace_span_ids(&r.id);
         let start_ns = r.ts as i128 * 1_000_000_000;
         let end_ns = start_ns + r.latency_ms as i128 * 1_000_000;
-        let verb = r
-            .endpoint
-            .rsplit('/')
-            .next()
-            .unwrap_or("request")
-            .to_string();
+        let verb = r.endpoint.rsplit('/').next().unwrap_or("request").to_string();
         let name = match &r.model {
             Some(m) => format!("{verb} {m}"),
             None => verb.clone(),
@@ -238,10 +233,7 @@ mod tests {
             status: 200,
             latency_ms: 42,
             ttfb_ms: Some(7),
-            usage: Usage {
-                prompt_tokens: 5,
-                completion_tokens: 9,
-            },
+            usage: Usage { prompt_tokens: 5, completion_tokens: 9 },
             usage_source: "upstream",
             error: None,
             req_headers: "{}".into(),
@@ -252,10 +244,8 @@ mod tests {
         let w = crate::logstore::spawn_writer(db.clone());
         w.send(rec);
         for _ in 0..100 {
-            let n: i64 = db
-                .call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?))
-                .await
-                .unwrap();
+            let n: i64 =
+                db.call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?)).await.unwrap();
             if n > 0 {
                 break;
             }
@@ -268,16 +258,7 @@ mod tests {
         let db = testdb().await;
         seed(&db, 1000, "in-filter").await;
         seed(&db, 999_999, "out-of-filter").await;
-        let out = native_jsonl(
-            &db,
-            &Filter {
-                from: Some(0),
-                to: Some(2000),
-                ..Default::default()
-            },
-        )
-        .await
-        .unwrap();
+        let out = native_jsonl(&db, &Filter { from: Some(0), to: Some(2000), ..Default::default() }).await.unwrap();
         let lines: Vec<&str> = out.trim().lines().collect();
         assert_eq!(lines.len(), 1);
         let v: Value = serde_json::from_str(lines[0]).unwrap();
@@ -295,14 +276,9 @@ mod tests {
         let span = &v["resourceSpans"][0]["scopeSpans"][0]["spans"][0];
         let trace_id = span["traceId"].as_str().unwrap();
         assert_eq!(trace_id.len(), 32);
-        assert!(trace_id
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(trace_id.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         let attrs = span["attributes"].as_array().unwrap();
-        let input = attrs
-            .iter()
-            .find(|a| a["key"] == "gen_ai.usage.input_tokens")
-            .unwrap();
+        let input = attrs.iter().find(|a| a["key"] == "gen_ai.usage.input_tokens").unwrap();
         assert_eq!(input["value"]["intValue"], "5");
         assert_eq!(span["events"].as_array().unwrap().len(), 2);
         assert_eq!(span["startTimeUnixNano"], "1000000000000");

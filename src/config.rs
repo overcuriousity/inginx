@@ -63,7 +63,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            listen: "0.0.0.0:8080".parse().unwrap(),
+            listen: std::net::SocketAddr::from(([0, 0, 0, 0], 8080)),
             admin_listen: None,
             db_path: PathBuf::from("inginx.db"),
             log_level: "info".into(),

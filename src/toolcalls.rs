@@ -50,29 +50,14 @@ pub fn calls_from_response(resp_body: &[u8], request_id: &str) -> Vec<Call> {
                 entry.tool = name.to_string();
             }
         }
-        if let Some(args) = function
-            .and_then(|f| f.get("arguments"))
-            .and_then(Value::as_str)
-        {
+        if let Some(args) = function.and_then(|f| f.get("arguments")).and_then(Value::as_str) {
             entry.arguments.push_str(args);
         }
     };
     let mut visit = |v: &Value, field: &str| {
-        for (ci, choice) in v
-            .get("choices")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .enumerate()
-        {
-            let choice_index = choice
-                .get("index")
-                .and_then(Value::as_u64)
-                .unwrap_or(ci as u64);
-            let calls = choice
-                .get(field)
-                .and_then(|m| m.get("tool_calls"))
-                .and_then(Value::as_array);
+        for (ci, choice) in v.get("choices").and_then(Value::as_array).into_iter().flatten().enumerate() {
+            let choice_index = choice.get("index").and_then(Value::as_u64).unwrap_or(ci as u64);
+            let calls = choice.get(field).and_then(|m| m.get("tool_calls")).and_then(Value::as_array);
             for (ti, tc) in calls.into_iter().flatten().enumerate() {
                 let tc_index = tc.get("index").and_then(Value::as_u64).unwrap_or(ti as u64);
                 absorb(choice_index, tc_index, tc);
@@ -125,24 +110,13 @@ pub fn results_from_request(req_body: &[u8]) -> Vec<ToolResult> {
     let Some(messages) = v.get("messages").and_then(Value::as_array) else {
         return Vec::new();
     };
-    let Some(last) = messages
-        .iter()
-        .rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant"))
-    else {
+    let Some(last) = messages.iter().rposition(|m| m.get("role").and_then(Value::as_str) == Some("assistant")) else {
         return Vec::new();
     };
     let mut issued: HashMap<&str, &str> = HashMap::new();
-    for tc in messages[last]
-        .get("tool_calls")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
+    for tc in messages[last].get("tool_calls").and_then(Value::as_array).into_iter().flatten() {
         let id = tc.get("id").and_then(Value::as_str);
-        let name = tc
-            .get("function")
-            .and_then(|f| f.get("name"))
-            .and_then(Value::as_str);
+        let name = tc.get("function").and_then(|f| f.get("name")).and_then(Value::as_str);
         if let (Some(id), Some(name)) = (id, name) {
             issued.insert(id, name);
         }
@@ -158,11 +132,7 @@ pub fn results_from_request(req_body: &[u8]) -> Vec<ToolResult> {
                 None | Some(Value::Null) => String::new(),
                 Some(other) => other.to_string(),
             };
-            Some(ToolResult {
-                call_id: id.to_string(),
-                tool: tool.to_string(),
-                content,
-            })
+            Some(ToolResult { call_id: id.to_string(), tool: tool.to_string(), content })
         })
         .collect()
 }
@@ -192,12 +162,7 @@ pub fn store(c: &rusqlite::Connection, rec: &LogRecord, x: &Extracted) -> anyhow
             "INSERT INTO tool_usage_hourly (key_id, model, tool, hour, n_calls)
              VALUES (?1, ?2, ?3, ?4, 1)
              ON CONFLICT(key_id, model, tool, hour) DO UPDATE SET n_calls = n_calls + 1",
-            rusqlite::params![
-                rec.key_id.unwrap_or(-1),
-                rec.model.as_deref().unwrap_or(""),
-                call.tool,
-                hour,
-            ],
+            rusqlite::params![rec.key_id.unwrap_or(-1), rec.model.as_deref().unwrap_or(""), call.tool, hour,],
         )?;
     }
     for result in &x.results {
@@ -230,15 +195,9 @@ pub fn extract(rec: &LogRecord) -> Extracted {
     if !rec.endpoint.ends_with("/chat/completions") {
         return Extracted::default();
     }
-    let calls = if (200..300).contains(&rec.status) {
-        calls_from_response(&rec.resp_body, &rec.id)
-    } else {
-        Vec::new()
-    };
-    Extracted {
-        calls,
-        results: results_from_request(&rec.req_body),
-    }
+    let calls =
+        if (200..300).contains(&rec.status) { calls_from_response(&rec.resp_body, &rec.id) } else { Vec::new() };
+    Extracted { calls, results: results_from_request(&rec.req_body) }
 }
 
 #[cfg(test)]
@@ -248,11 +207,7 @@ mod tests {
     use serde_json::json;
 
     fn call(id: &str, tool: &str, args: &str) -> Call {
-        Call {
-            call_id: id.into(),
-            tool: tool.into(),
-            arguments: args.into(),
-        }
+        Call { call_id: id.into(), tool: tool.into(), arguments: args.into() }
     }
 
     fn sse(events: &[serde_json::Value]) -> Vec<u8> {
@@ -273,10 +228,7 @@ mod tests {
     #[test]
     fn buffered_single_call() {
         let body = br#"{"choices":[{"message":{"tool_calls":[{"id":"c1","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"Bonn\"}"}}]}}]}"#;
-        assert_eq!(
-            calls_from_response(body, "R"),
-            vec![call("c1", "get_weather", r#"{"city":"Bonn"}"#)]
-        );
+        assert_eq!(calls_from_response(body, "R"), vec![call("c1", "get_weather", r#"{"city":"Bonn"}"#)]);
     }
 
     #[test]
@@ -295,24 +247,15 @@ mod tests {
     #[test]
     fn stream_parallel_interleaved() {
         let body = sse(&[
-            delta(
-                0,
-                json!({"id":"a","function":{"name":"read","arguments":""}}),
-            ),
-            delta(
-                1,
-                json!({"id":"b","function":{"name":"write","arguments":"{\"p"}}),
-            ),
+            delta(0, json!({"id":"a","function":{"name":"read","arguments":""}})),
+            delta(1, json!({"id":"b","function":{"name":"write","arguments":"{\"p"}})),
             delta(0, json!({"function":{"arguments":"{\"f\":1"}})),
             delta(1, json!({"function":{"arguments":"\":2}"}})),
             delta(0, json!({"function":{"arguments":"}"}})),
         ]);
         assert_eq!(
             calls_from_response(&body, "R"),
-            vec![
-                call("a", "read", r#"{"f":1}"#),
-                call("b", "write", r#"{"p":2}"#)
-            ]
+            vec![call("a", "read", r#"{"f":1}"#), call("b", "write", r#"{"p":2}"#)]
         );
     }
 
@@ -322,10 +265,7 @@ mod tests {
             {"id":"a","function":{"name":"t","arguments":"{oops"}}
         ]}}]})
         .to_string();
-        assert_eq!(
-            calls_from_response(body.as_bytes(), "R")[0].arguments,
-            "{oops"
-        );
+        assert_eq!(calls_from_response(body.as_bytes(), "R")[0].arguments, "{oops");
     }
 
     #[test]
@@ -336,10 +276,7 @@ mod tests {
             {"id":"x","function":{"name":"t","arguments":"{}"}}
         ]}}]})
         .to_string();
-        let ids: Vec<String> = calls_from_response(body.as_bytes(), "R")
-            .into_iter()
-            .map(|c| c.call_id)
-            .collect();
+        let ids: Vec<String> = calls_from_response(body.as_bytes(), "R").into_iter().map(|c| c.call_id).collect();
         assert_eq!(ids, vec!["inginx-R-0", "x", "inginx-R-2"]);
     }
 
@@ -356,18 +293,12 @@ mod tests {
     #[test]
     fn stream_survives_cut_and_comments() {
         let mut body = b": keep-alive\n\n".to_vec();
-        body.extend(sse(&[delta(
-            0,
-            json!({"id":"a","function":{"name":"read","arguments":"{}"}}),
-        )]));
+        body.extend(sse(&[delta(0, json!({"id":"a","function":{"name":"read","arguments":"{}"}}))]));
         body.truncate(body.len() - "data: [DONE]\n\n".len());
         // The capture ends mid-way through a multibyte character.
         body.extend_from_slice("data: {\"choices\":[{\"delta\":{\"content\":\"ü".as_bytes());
         body.pop();
-        assert_eq!(
-            calls_from_response(&body, "R"),
-            vec![call("a", "read", "{}")]
-        );
+        assert_eq!(calls_from_response(&body, "R"), vec![call("a", "read", "{}")]);
     }
 
     #[test]
@@ -381,11 +312,7 @@ mod tests {
         .to_string();
         assert_eq!(
             results_from_request(body.as_bytes()),
-            vec![ToolResult {
-                call_id: "new".into(),
-                tool: "u".into(),
-                content: "fresh".into()
-            }]
+            vec![ToolResult { call_id: "new".into(), tool: "u".into(), content: "fresh".into() }]
         );
     }
 
@@ -400,11 +327,7 @@ mod tests {
         .to_string();
         assert_eq!(
             results_from_request(body.as_bytes()),
-            vec![ToolResult {
-                call_id: "c1".into(),
-                tool: "t".into(),
-                content: "ok".into()
-            }]
+            vec![ToolResult { call_id: "c1".into(), tool: "t".into(), content: "ok".into() }]
         );
     }
 

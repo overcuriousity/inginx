@@ -28,42 +28,12 @@ pub struct Range {
 /// rather than by day because 365 points of daily data is a smear at chart
 /// width, and by month would put an unequal number of days in each column.
 pub const RANGES: [Range; 6] = [
-    Range {
-        key: "24h",
-        label: "24 hours",
-        span_secs: Some(86_400),
-        bucket_secs: 3600,
-    },
-    Range {
-        key: "7d",
-        label: "7 days",
-        span_secs: Some(7 * 86_400),
-        bucket_secs: 3600,
-    },
-    Range {
-        key: "30d",
-        label: "30 days",
-        span_secs: Some(30 * 86_400),
-        bucket_secs: 86_400,
-    },
-    Range {
-        key: "90d",
-        label: "90 days",
-        span_secs: Some(90 * 86_400),
-        bucket_secs: 86_400,
-    },
-    Range {
-        key: "1y",
-        label: "1 year",
-        span_secs: Some(365 * 86_400),
-        bucket_secs: 7 * 86_400,
-    },
-    Range {
-        key: "all",
-        label: "All time",
-        span_secs: None,
-        bucket_secs: 7 * 86_400,
-    },
+    Range { key: "24h", label: "24 hours", span_secs: Some(86_400), bucket_secs: 3600 },
+    Range { key: "7d", label: "7 days", span_secs: Some(7 * 86_400), bucket_secs: 3600 },
+    Range { key: "30d", label: "30 days", span_secs: Some(30 * 86_400), bucket_secs: 86_400 },
+    Range { key: "90d", label: "90 days", span_secs: Some(90 * 86_400), bucket_secs: 86_400 },
+    Range { key: "1y", label: "1 year", span_secs: Some(365 * 86_400), bucket_secs: 7 * 86_400 },
+    Range { key: "all", label: "All time", span_secs: None, bucket_secs: 7 * 86_400 },
 ];
 
 /// The default window: long enough to show a working week, short enough to
@@ -72,11 +42,7 @@ pub const DEFAULT_RANGE: &str = "7d";
 
 pub fn range(key: Option<&str>) -> Range {
     let key = key.unwrap_or(DEFAULT_RANGE);
-    RANGES
-        .iter()
-        .find(|r| r.key == key)
-        .copied()
-        .unwrap_or(RANGES[1])
+    RANGES.iter().find(|r| r.key == key).copied().unwrap_or(RANGES[1])
 }
 
 impl Range {
@@ -87,11 +53,8 @@ impl Range {
         let start = match self.span_secs {
             Some(span) => now() - span,
             None => {
-                let oldest: Option<i64> = db
-                    .call(|c| {
-                        Ok(c.query_row("SELECT MIN(hour) FROM usage_hourly", [], |r| r.get(0))?)
-                    })
-                    .await?;
+                let oldest: Option<i64> =
+                    db.call(|c| Ok(c.query_row("SELECT MIN(hour) FROM usage_hourly", [], |r| r.get(0))?)).await?;
                 match oldest {
                     Some(h) => h,
                     None => now(),
@@ -128,8 +91,7 @@ impl Filter {
     /// The named parameters matching `sql()`. Owned and `Send`, because they
     /// are carried into the blocking database closure.
     pub(crate) fn bind(&self, since: i64) -> Vec<(&'static str, Box<dyn rusqlite::ToSql + Send>)> {
-        let mut v: Vec<(&'static str, Box<dyn rusqlite::ToSql + Send>)> =
-            vec![(":since", Box::new(since))];
+        let mut v: Vec<(&'static str, Box<dyn rusqlite::ToSql + Send>)> = vec![(":since", Box::new(since))];
         if let Some(k) = self.key_id {
             v.push((":key_id", Box::new(k)));
         }
@@ -174,21 +136,15 @@ pub async fn series(db: &Db, r: Range, filter: &Filter) -> Result<Series> {
             for (name, value) in binds.iter() {
                 params.push((name, value.as_ref()));
             }
-            let rows = stmt.query_map(params.as_slice(), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?;
+            let rows =
+                stmt.query_map(params.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
 
-    let map: std::collections::HashMap<i64, (i64, i64, i64, i64)> = rows
-        .into_iter()
-        .map(|(b, r, p, c, e)| (b, (r, p, c, e)))
-        .collect();
-    let mut s = Series {
-        bucket_secs: bucket,
-        ..Default::default()
-    };
+    let map: std::collections::HashMap<i64, (i64, i64, i64, i64)> =
+        rows.into_iter().map(|(b, r, p, c, e)| (b, (r, p, c, e))).collect();
+    let mut s = Series { bucket_secs: bucket, ..Default::default() };
     let end = now();
     let mut b = since;
     while b <= end {
@@ -263,14 +219,8 @@ pub async fn breakdown(db: &Db, r: Range, filter: &Filter, by: By, limit: i64) -
         By::Model => "hour",
         By::Key => "u.hour",
     };
-    let limit_clause = if limit > 0 {
-        format!(" LIMIT {limit}")
-    } else {
-        String::new()
-    };
-    let sql = format!(
-        "{select} WHERE {hour_col} >= :since{where_extra} {group} ORDER BY 3 DESC{limit_clause}"
-    );
+    let limit_clause = if limit > 0 { format!(" LIMIT {limit}") } else { String::new() };
+    let sql = format!("{select} WHERE {hour_col} >= :since{where_extra} {group} ORDER BY 3 DESC{limit_clause}");
     db.call(move |c| {
         let mut stmt = c.prepare(&sql)?;
         let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::new();
@@ -410,9 +360,7 @@ mod tests {
     async fn series_fills_empty_buckets() {
         let db = testdb().await;
         seed(&db, 1, "m", this_hour(), 10, 5).await;
-        let s = series(&db, range(Some("24h")), &Filter::default())
-            .await
-            .unwrap();
+        let s = series(&db, range(Some("24h")), &Filter::default()).await.unwrap();
         assert_eq!(s.bucket_secs, 3600);
         // 24 hours of hourly buckets, whether or not anything happened in them.
         assert!(s.buckets.len() >= 24, "got {}", s.buckets.len());
@@ -427,9 +375,7 @@ mod tests {
         let h = this_hour();
         seed(&db, 1, "m", h, 10, 0).await;
         seed(&db, 1, "m", h - 3600, 7, 0).await;
-        let s = series(&db, range(Some("30d")), &Filter::default())
-            .await
-            .unwrap();
+        let s = series(&db, range(Some("30d")), &Filter::default()).await.unwrap();
         assert_eq!(s.bucket_secs, 86_400);
         assert_eq!(s.prompt_tokens.iter().sum::<i64>(), 17);
     }
@@ -442,20 +388,12 @@ mod tests {
         seed(&db, 2, "a", h, 100, 1).await;
         seed(&db, 1, "b", h, 1000, 1).await;
 
-        let only_key = Filter {
-            key_id: Some(1),
-            model: None,
-        };
+        let only_key = Filter { key_id: Some(1), model: None };
         let t = totals(&db, range(Some("24h")), &only_key).await.unwrap();
         assert_eq!(t.prompt_tokens, 1010);
 
-        let key_and_model = Filter {
-            key_id: Some(1),
-            model: Some("a".into()),
-        };
-        let t = totals(&db, range(Some("24h")), &key_and_model)
-            .await
-            .unwrap();
+        let key_and_model = Filter { key_id: Some(1), model: Some("a".into()) };
+        let t = totals(&db, range(Some("24h")), &key_and_model).await.unwrap();
         assert_eq!(t.prompt_tokens, 10);
     }
 
@@ -467,25 +405,13 @@ mod tests {
         seed(&db, 1, "a", h, 10, 1).await;
         seed(&db, 1, "b", h, 1, 1).await;
 
-        let rows = breakdown(&db, range(Some("24h")), &Filter::default(), By::Model, 0)
-            .await
-            .unwrap();
+        let rows = breakdown(&db, range(Some("24h")), &Filter::default(), By::Model, 0).await.unwrap();
         assert_eq!(rows[0].name, "a");
         assert_eq!(rows[0].requests, 2);
         assert_eq!(rows[0].total_tokens(), 22);
 
-        let per_key = breakdown(
-            &db,
-            range(Some("24h")),
-            &Filter {
-                key_id: Some(1),
-                model: None,
-            },
-            By::Key,
-            0,
-        )
-        .await
-        .unwrap();
+        let per_key =
+            breakdown(&db, range(Some("24h")), &Filter { key_id: Some(1), model: None }, By::Key, 0).await.unwrap();
         assert_eq!(per_key.len(), 1);
         assert_eq!(per_key[0].requests, 3);
     }

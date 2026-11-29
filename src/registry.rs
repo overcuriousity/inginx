@@ -63,8 +63,7 @@ fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
     })
 }
 
-const MODEL_COLS: &str =
-    "id, backend_id, upstream_name, alias, enabled, voice_map, created_at, upstream_path";
+const MODEL_COLS: &str = "id, backend_id, upstream_name, alias, enabled, voice_map, created_at, upstream_path";
 
 pub async fn add_backend(
     db: &Db,
@@ -217,11 +216,9 @@ pub async fn models_for_key(db: &Db, key: &ApiKey) -> Result<Vec<Model>> {
         };
         let mut stmt = c.prepare(&sql)?;
         let rows = if all {
-            stmt.query_map([], model_from_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            stmt.query_map([], model_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
         } else {
-            stmt.query_map([key_id], model_from_row)?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            stmt.query_map([key_id], model_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
         };
         Ok(rows)
     })
@@ -230,10 +227,7 @@ pub async fn models_for_key(db: &Db, key: &ApiKey) -> Result<Vec<Model>> {
 
 pub async fn set_model_enabled(db: &Db, model_id: i64, enabled: bool) -> Result<()> {
     db.call(move |c| {
-        c.execute(
-            "UPDATE models SET enabled = ?1 WHERE id = ?2",
-            rusqlite::params![enabled as i64, model_id],
-        )?;
+        c.execute("UPDATE models SET enabled = ?1 WHERE id = ?2", rusqlite::params![enabled as i64, model_id])?;
         Ok(())
     })
     .await
@@ -242,10 +236,7 @@ pub async fn set_model_enabled(db: &Db, model_id: i64, enabled: bool) -> Result<
 pub async fn set_model_alias(db: &Db, model_id: i64, alias: &str) -> Result<()> {
     let alias = alias.to_string();
     db.call(move |c| {
-        c.execute(
-            "UPDATE models SET alias = ?1 WHERE id = ?2",
-            rusqlite::params![alias, model_id],
-        )?;
+        c.execute("UPDATE models SET alias = ?1 WHERE id = ?2", rusqlite::params![alias, model_id])?;
         Ok(())
     })
     .await
@@ -256,10 +247,7 @@ pub async fn set_model_alias(db: &Db, model_id: i64, alias: &str) -> Result<()> 
 /// turns the admin form's `alloy=af_alloy, nova=af_nova` into one.
 pub async fn set_model_voice_map(db: &Db, model_id: i64, map: Option<String>) -> Result<()> {
     db.call(move |c| {
-        c.execute(
-            "UPDATE models SET voice_map = ?1 WHERE id = ?2",
-            rusqlite::params![map, model_id],
-        )?;
+        c.execute("UPDATE models SET voice_map = ?1 WHERE id = ?2", rusqlite::params![map, model_id])?;
         Ok(())
     })
     .await
@@ -268,10 +256,7 @@ pub async fn set_model_voice_map(db: &Db, model_id: i64, map: Option<String>) ->
 /// Sets (or clears) a model's upstream path override.
 pub async fn set_model_upstream_path(db: &Db, model_id: i64, path: Option<String>) -> Result<()> {
     db.call(move |c| {
-        c.execute(
-            "UPDATE models SET upstream_path = ?1 WHERE id = ?2",
-            rusqlite::params![path, model_id],
-        )?;
+        c.execute("UPDATE models SET upstream_path = ?1 WHERE id = ?2", rusqlite::params![path, model_id])?;
         Ok(())
     })
     .await
@@ -281,10 +266,7 @@ pub async fn make_default(db: &Db, backend_id: i64) -> Result<()> {
     db.call(move |c| {
         let tx = c.transaction()?;
         tx.execute("UPDATE backends SET is_default = 0", [])?;
-        tx.execute(
-            "UPDATE backends SET is_default = 1 WHERE id = ?1",
-            [backend_id],
-        )?;
+        tx.execute("UPDATE backends SET is_default = 1 WHERE id = ?1", [backend_id])?;
         tx.commit()?;
         Ok(())
     })
@@ -343,9 +325,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_alias() {
         let db = testdb().await;
-        let b = add_backend(&db, "gpu1", "http://127.0.0.1:9999", None, true)
-            .await
-            .unwrap();
+        let b = add_backend(&db, "gpu1", "http://127.0.0.1:9999", None, true).await.unwrap();
         add_model(&db, b, "qwen3-8b-q4", "qwen3-8b").await.unwrap();
         let (m, be) = resolve(&db, "qwen3-8b").await.unwrap().unwrap();
         assert_eq!(m.upstream_name, "qwen3-8b-q4");
@@ -356,9 +336,7 @@ mod tests {
     #[tokio::test]
     async fn disabled_model_does_not_resolve() {
         let db = testdb().await;
-        let b = add_backend(&db, "gpu1", "http://x", None, true)
-            .await
-            .unwrap();
+        let b = add_backend(&db, "gpu1", "http://x", None, true).await.unwrap();
         let mid = add_model(&db, b, "m", "m").await.unwrap();
         db.call(move |c| {
             c.execute("UPDATE models SET enabled = 0 WHERE id = ?1", [mid])?;
@@ -372,25 +350,13 @@ mod tests {
     #[tokio::test]
     async fn models_for_key_respects_grants() {
         let db = testdb().await;
-        let b = add_backend(&db, "gpu1", "http://x", None, true)
-            .await
-            .unwrap();
+        let b = add_backend(&db, "gpu1", "http://x", None, true).await.unwrap();
         let a_id = add_model(&db, b, "a", "a").await.unwrap();
         add_model(&db, b, "b", "b").await.unwrap();
-        let plain_all = crate::keys::create(&db, "all", true, &[], None)
-            .await
-            .unwrap();
-        let plain_one = crate::keys::create(&db, "one", false, &[a_id], None)
-            .await
-            .unwrap();
-        let k_all = crate::keys::authenticate(&db, &plain_all)
-            .await
-            .unwrap()
-            .unwrap();
-        let k_one = crate::keys::authenticate(&db, &plain_one)
-            .await
-            .unwrap()
-            .unwrap();
+        let plain_all = crate::keys::create(&db, "all", true, &[], None).await.unwrap();
+        let plain_one = crate::keys::create(&db, "one", false, &[a_id], None).await.unwrap();
+        let k_all = crate::keys::authenticate(&db, &plain_all).await.unwrap().unwrap();
+        let k_one = crate::keys::authenticate(&db, &plain_one).await.unwrap().unwrap();
         assert_eq!(models_for_key(&db, &k_all).await.unwrap().len(), 2);
         let one = models_for_key(&db, &k_one).await.unwrap();
         assert_eq!(one.len(), 1);
@@ -411,9 +377,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-        let b = add_backend(&db, "gpu1", &format!("http://{addr}"), None, true)
-            .await
-            .unwrap();
+        let b = add_backend(&db, "gpu1", &format!("http://{addr}"), None, true).await.unwrap();
         let mut added = import_models(&db, b).await.unwrap();
         added.sort();
         assert_eq!(added, vec!["bge-m3".to_string(), "qwen3-8b".to_string()]);

@@ -62,13 +62,9 @@ pub async fn overview(db: &Db, r: Range, f: &Filter) -> Result<Vec<ToolRow>> {
     let cells: Vec<(String, String, String, i64)> = db
         .call(move |c| {
             let mut stmt = c.prepare(&sql)?;
-            let params: Vec<(&str, &dyn rusqlite::ToSql)> = binds
-                .iter()
-                .map(|(n, v)| (*n, v.as_ref() as &dyn rusqlite::ToSql))
-                .collect();
-            let rows = stmt.query_map(params.as_slice(), |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
-            })?;
+            let params: Vec<(&str, &dyn rusqlite::ToSql)> =
+                binds.iter().map(|(n, v)| (*n, v.as_ref() as &dyn rusqlite::ToSql)).collect();
+            let rows = stmt.query_map(params.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
@@ -126,10 +122,8 @@ pub async fn calls(db: &Db, tool: &str, r: Range, f: &Filter, page: i64) -> Resu
     );
     db.call(move |c| {
         let mut stmt = c.prepare(&sql)?;
-        let params: Vec<(&str, &dyn rusqlite::ToSql)> = binds
-            .iter()
-            .map(|(n, v)| (*n, v.as_ref() as &dyn rusqlite::ToSql))
-            .collect();
+        let params: Vec<(&str, &dyn rusqlite::ToSql)> =
+            binds.iter().map(|(n, v)| (*n, v.as_ref() as &dyn rusqlite::ToSql)).collect();
         let rows = stmt.query_map(params.as_slice(), |r| {
             Ok(CallRow {
                 request_id: r.get(0)?,
@@ -160,10 +154,7 @@ pub struct ToolsQuery {
 
 impl ToolsQuery {
     fn filter(&self) -> Filter {
-        Filter {
-            key_id: self.key,
-            model: self.model.clone().filter(|m| !m.is_empty()),
-        }
+        Filter { key_id: self.key, model: self.model.clone().filter(|m| !m.is_empty()) }
     }
 
     /// The query string for the same filters at another page.
@@ -386,14 +377,7 @@ mod tests {
     use serde_json::json;
 
     async fn seed_call(db: &Db, id: &str, ts: i64, key: i64, model: &str, tool: &str) {
-        let mut r = chat_rec(
-            id,
-            ts,
-            key,
-            200,
-            json!({"messages": []}),
-            emits(&[(id, tool)]),
-        );
+        let mut r = chat_rec(id, ts, key, 200, json!({"messages": []}), emits(&[(id, tool)]));
         r.model = Some(model.into());
         log(db, r).await;
     }
@@ -406,16 +390,11 @@ mod tests {
         seed_call(&db, "2", t, 1, "m1", "a").await;
         seed_call(&db, "3", t, 2, "m2", "a").await;
         seed_call(&db, "4", t, 1, "m1", "b").await;
-        let rows = overview(&db, range(Some("24h")), &Filter::default())
-            .await
-            .unwrap();
+        let rows = overview(&db, range(Some("24h")), &Filter::default()).await.unwrap();
         let summary: Vec<(&str, i64)> = rows.iter().map(|r| (r.tool.as_str(), r.calls)).collect();
         assert_eq!(summary, vec![("a", 3), ("b", 1)]);
         assert_eq!(rows[0].by_key.iter().map(|(_, n)| n).sum::<i64>(), 3);
-        assert_eq!(
-            rows[0].by_model,
-            vec![("m1".to_string(), 2), ("m2".to_string(), 1)]
-        );
+        assert_eq!(rows[0].by_model, vec![("m1".to_string(), 2), ("m2".to_string(), 1)]);
     }
 
     #[tokio::test]
@@ -425,10 +404,7 @@ mod tests {
         seed_call(&db, "1", t, 1, "m1", "a").await;
         seed_call(&db, "2", t, 1, "m1", "b").await;
         seed_call(&db, "3", t, 2, "m2", "a").await;
-        let f = Filter {
-            key_id: Some(2),
-            model: None,
-        };
+        let f = Filter { key_id: Some(2), model: None };
         let rows = overview(&db, range(Some("24h")), &f).await.unwrap();
         let summary: Vec<(&str, i64)> = rows.iter().map(|r| (r.tool.as_str(), r.calls)).collect();
         assert_eq!(summary, vec![("a", 1)]);
@@ -440,21 +416,8 @@ mod tests {
         let t = now();
         seed_call(&db, "old", t - 10, 1, "m1", "a").await;
         seed_call(&db, "new", t - 5, 1, "m1", "a").await;
-        log(
-            &db,
-            chat_rec(
-                "ans",
-                t,
-                1,
-                200,
-                answers(&[("old", "a")], &[("old", "fine")]),
-                json!({}),
-            ),
-        )
-        .await;
-        let rows = calls(&db, "a", range(Some("24h")), &Filter::default(), 0)
-            .await
-            .unwrap();
+        log(&db, chat_rec("ans", t, 1, 200, answers(&[("old", "a")], &[("old", "fine")]), json!({}))).await;
+        let rows = calls(&db, "a", range(Some("24h")), &Filter::default(), 0).await.unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.request_id.as_str()).collect();
         assert_eq!(ids, vec!["new", "old"]);
         assert_eq!(rows[0].result, None);
@@ -472,19 +435,7 @@ mod tests {
             seed_call(&db, &format!("r{i}"), t - i, 1, "m1", "a").await;
         }
         let r = range(Some("24h"));
-        assert_eq!(
-            calls(&db, "a", r, &Filter::default(), 0)
-                .await
-                .unwrap()
-                .len(),
-            50
-        );
-        assert_eq!(
-            calls(&db, "a", r, &Filter::default(), 1)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        assert_eq!(calls(&db, "a", r, &Filter::default(), 0).await.unwrap().len(), 50);
+        assert_eq!(calls(&db, "a", r, &Filter::default(), 1).await.unwrap().len(), 1);
     }
 }

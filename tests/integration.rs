@@ -1,3 +1,5 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
 use inginx::{db::Db, keys, logstore, proxy, registry};
 use std::net::SocketAddr;
 
@@ -29,10 +31,7 @@ async fn mock_chat(axum::Json(body): axum::Json<serde_json::Value>) -> axum::res
         format!("data: {{\"model\":\"{model}\",\"choices\":[{{\"delta\":{{\"content\":\"!\"}}}}]}}\n\n"),
     ];
     if include_usage {
-        events.push(
-            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3}}\n\n"
-                .into(),
-        );
+        events.push("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":11,\"completion_tokens\":3}}\n\n".into());
     }
     events.push("data: [DONE]\n\n".into());
     use futures_util::StreamExt;
@@ -56,9 +55,7 @@ async fn mock_hang() -> axum::response::Response {
 /// 502 with a plain-text body the first time, 200 after that: a model swapper
 /// reporting a swap in progress and then succeeding.
 async fn mock_flaky(
-    axum::extract::State(hits): axum::extract::State<
-        std::sync::Arc<std::sync::atomic::AtomicUsize>,
-    >,
+    axum::extract::State(hits): axum::extract::State<std::sync::Arc<std::sync::atomic::AtomicUsize>>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     let n = hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -109,10 +106,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
                     .unwrap()
             }),
         )
-        .route(
-            "/flaky",
-            post(mock_flaky).with_state(flaky_hits),
-        )
+        .route("/flaky", post(mock_flaky).with_state(flaky_hits))
         .route(
             "/broken",
             post(|| async {
@@ -156,12 +150,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
             post(|headers: axum::http::HeaderMap| async move {
                 let m: serde_json::Map<String, serde_json::Value> = headers
                     .iter()
-                    .map(|(k, v)| {
-                        (
-                            k.to_string(),
-                            serde_json::Value::String(v.to_str().unwrap_or("").to_string()),
-                        )
-                    })
+                    .map(|(k, v)| (k.to_string(), serde_json::Value::String(v.to_str().unwrap_or("").to_string())))
                     .collect();
                 Json(serde_json::Value::Object(m))
             }),
@@ -188,10 +177,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
                 }))
             }),
         )
-        .route(
-            "/models",
-            get(|| async { Json(serde_json::json!({"data":[{"id":"m-upstream"}]})) }),
-        )
+        .route("/models", get(|| async { Json(serde_json::json!({"data":[{"id":"m-upstream"}]})) }))
         .route(
             "/audio/speech",
             post(|| async {
@@ -201,10 +187,7 @@ async fn spawn_mock_upstream() -> SocketAddr {
                     .unwrap()
             }),
         )
-        .route(
-            "/echo",
-            post(|body: String| async move { format!("echoed:{body}") }),
-        );
+        .route("/echo", post(|body: String| async move { format!("echoed:{body}") }));
     spawn_app(app).await
 }
 
@@ -226,18 +209,10 @@ async fn setup_with(tweak: impl FnOnce(&mut proxy::AppState)) -> Ctx {
     let db = Db::open(&dir.path().join("t.db")).unwrap();
     std::mem::forget(dir);
     let upstream = spawn_mock_upstream().await;
-    let b = registry::add_backend(&db, "mock", &format!("http://{upstream}"), None, true)
-        .await
-        .unwrap();
-    registry::add_model(&db, b, "m-upstream", "m")
-        .await
-        .unwrap();
+    let b = registry::add_backend(&db, "mock", &format!("http://{upstream}"), None, true).await.unwrap();
+    registry::add_model(&db, b, "m-upstream", "m").await.unwrap();
     let key = keys::create(&db, "test", true, &[], None).await.unwrap();
-    let mut state = proxy::AppState::for_test(
-        db.clone(),
-        logstore::spawn_writer(db.clone()),
-        reqwest::Client::new(),
-    );
+    let mut state = proxy::AppState::for_test(db.clone(), logstore::spawn_writer(db.clone()), reqwest::Client::new());
     tweak(&mut state);
     let inginx = spawn_app(proxy::router(state)).await;
     Ctx { db, inginx, key }
@@ -245,10 +220,8 @@ async fn setup_with(tweak: impl FnOnce(&mut proxy::AppState)) -> Ctx {
 
 async fn wait_for_rows(db: &Db, n: i64) {
     for _ in 0..200 {
-        let count: i64 = db
-            .call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?))
-            .await
-            .unwrap();
+        let count: i64 =
+            db.call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?)).await.unwrap();
         if count >= n {
             return;
         }
@@ -274,11 +247,9 @@ async fn chat_roundtrip_metered_and_logged() {
     let (pt, ct, src, model): (i64, i64, String, String) = ctx
         .db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT prompt_tokens, completion_tokens, usage_source, model FROM requests",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?)
+            Ok(c.query_row("SELECT prompt_tokens, completion_tokens, usage_source, model FROM requests", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?)
         })
         .await
         .unwrap();
@@ -300,23 +271,15 @@ async fn stream_passthrough_suppresses_injected_usage() {
     assert_eq!(resp.status(), 200);
     let body = resp.text().await.unwrap();
     assert!(body.contains("data: [DONE]"), "body: {body}");
-    assert!(
-        body.contains("\"He\"") && body.contains("\"llo\""),
-        "chunks must be forwarded: {body}"
-    );
-    assert!(
-        !body.contains("\"usage\""),
-        "injected usage chunk must be suppressed: {body}"
-    );
+    assert!(body.contains("\"He\"") && body.contains("\"llo\""), "chunks must be forwarded: {body}");
+    assert!(!body.contains("\"usage\""), "injected usage chunk must be suppressed: {body}");
     wait_for_rows(&ctx.db, 1).await;
     let (pt, ct, src): (i64, i64, String) = ctx
         .db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT prompt_tokens, completion_tokens, usage_source FROM requests",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
+            Ok(c.query_row("SELECT prompt_tokens, completion_tokens, usage_source FROM requests", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
         })
         .await
         .unwrap();
@@ -361,12 +324,7 @@ async fn client_disconnect_still_logs() {
     for _ in 0..300 {
         let err: Option<String> = ctx
             .db
-            .call(|c| {
-                Ok(
-                    c.query_row("SELECT error FROM requests LIMIT 1", [], |r| r.get(0))
-                        .ok(),
-                )
-            })
+            .call(|c| Ok(c.query_row("SELECT error FROM requests LIMIT 1", [], |r| r.get(0)).ok()))
             .await
             .unwrap();
         if err.as_deref() == Some("client_disconnected") {
@@ -427,11 +385,9 @@ async fn tts_binary_response_estimated_usage() {
     let (pt, ct, src): (i64, i64, String) = ctx
         .db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT prompt_tokens, completion_tokens, usage_source FROM requests",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
+            Ok(c.query_row("SELECT prompt_tokens, completion_tokens, usage_source FROM requests", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
         })
         .await
         .unwrap();
@@ -453,11 +409,8 @@ async fn unknown_path_passthrough_to_default_backend() {
     assert_eq!(resp.status(), 200);
     assert_eq!(resp.text().await.unwrap(), "echoed:ping");
     wait_for_rows(&ctx.db, 1).await;
-    let endpoint: String = ctx
-        .db
-        .call(|c| Ok(c.query_row("SELECT endpoint FROM requests", [], |r| r.get(0))?))
-        .await
-        .unwrap();
+    let endpoint: String =
+        ctx.db.call(|c| Ok(c.query_row("SELECT endpoint FROM requests", [], |r| r.get(0))?)).await.unwrap();
     assert_eq!(endpoint, "/v1/echo");
 }
 
@@ -471,18 +424,10 @@ async fn unreachable_backend_502_openai_shape() {
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         l.local_addr().unwrap()
     };
-    let b = registry::add_backend(&db, "dead", &format!("http://{dead_addr}"), None, true)
-        .await
-        .unwrap();
-    registry::add_model(&db, b, "dead-m", "dead-m")
-        .await
-        .unwrap();
+    let b = registry::add_backend(&db, "dead", &format!("http://{dead_addr}"), None, true).await.unwrap();
+    registry::add_model(&db, b, "dead-m", "dead-m").await.unwrap();
     let key = keys::create(&db, "k", true, &[], None).await.unwrap();
-    let state = proxy::AppState::for_test(
-        db.clone(),
-        logstore::spawn_writer(db.clone()),
-        reqwest::Client::new(),
-    );
+    let state = proxy::AppState::for_test(db.clone(), logstore::spawn_writer(db.clone()), reqwest::Client::new());
     let inginx = spawn_app(proxy::router(state)).await;
 
     let resp = reqwest::Client::new()
@@ -496,10 +441,8 @@ async fn unreachable_backend_502_openai_shape() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["error"]["code"], "upstream_unreachable");
     wait_for_rows(&db, 1).await;
-    let err: Option<String> = db
-        .call(|c| Ok(c.query_row("SELECT error FROM requests", [], |r| r.get(0))?))
-        .await
-        .unwrap();
+    let err: Option<String> =
+        db.call(|c| Ok(c.query_row("SELECT error FROM requests", [], |r| r.get(0))?)).await.unwrap();
     assert!(err.unwrap().contains("unreachable"));
 }
 
@@ -508,28 +451,16 @@ async fn merged_listener_serves_api_and_admin() {
     let dir = tempfile::tempdir().unwrap();
     let db = Db::open(&dir.path().join("t.db")).unwrap();
     std::mem::forget(dir);
-    let state = proxy::AppState::for_test(
-        db.clone(),
-        logstore::spawn_writer(db.clone()),
-        reqwest::Client::new(),
-    );
+    let state = proxy::AppState::for_test(db.clone(), logstore::spawn_writer(db.clone()), reqwest::Client::new());
     let app = proxy::router(state.clone()).merge(inginx::admin::router(state));
     let addr = spawn_app(app).await;
     let client = reqwest::Client::new();
     // admin login page renders
-    let r = client
-        .get(format!("http://{addr}/admin/login"))
-        .send()
-        .await
-        .unwrap();
+    let r = client.get(format!("http://{addr}/admin/login")).send().await.unwrap();
     assert_eq!(r.status(), 200);
     assert!(r.text().await.unwrap().contains("Sign in"));
     // API answers on the same port (401 without key, OpenAI shape)
-    let r = client
-        .get(format!("http://{addr}/v1/models"))
-        .send()
-        .await
-        .unwrap();
+    let r = client.get(format!("http://{addr}/v1/models")).send().await.unwrap();
     assert_eq!(r.status(), 401);
     let v: serde_json::Value = r.json().await.unwrap();
     assert_eq!(v["error"]["code"], "invalid_api_key");
@@ -540,14 +471,10 @@ async fn models_filtered_per_key() {
     let ctx = setup().await;
     // second model the limited key cannot use
     let backends = registry::list_backends(&ctx.db).await.unwrap();
-    registry::add_model(&ctx.db, backends[0].id, "other-upstream", "other")
-        .await
-        .unwrap();
+    registry::add_model(&ctx.db, backends[0].id, "other-upstream", "other").await.unwrap();
     let models = registry::list_models(&ctx.db).await.unwrap();
     let m_id = models.iter().find(|m| m.alias == "m").unwrap().id;
-    let limited = keys::create(&ctx.db, "limited", false, &[m_id], None)
-        .await
-        .unwrap();
+    let limited = keys::create(&ctx.db, "limited", false, &[m_id], None).await.unwrap();
 
     let v: serde_json::Value = reqwest::Client::new()
         .get(format!("http://{}/v1/models", ctx.inginx))
@@ -558,12 +485,7 @@ async fn models_filtered_per_key() {
         .json()
         .await
         .unwrap();
-    let ids: Vec<&str> = v["data"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["id"].as_str().unwrap())
-        .collect();
+    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
     assert_eq!(ids, vec!["m"]);
 
     let v: serde_json::Value = reqwest::Client::new()
@@ -603,11 +525,7 @@ async fn hung_backend_times_out_and_is_logged() {
     wait_for_rows(&ctx.db, 1).await;
     let (status, error): (i64, String) = ctx
         .db
-        .call(|c| {
-            Ok(c.query_row("SELECT status, error FROM requests", [], |r| {
-                Ok((r.get(0)?, r.get(1)?))
-            })?)
-        })
+        .call(|c| Ok(c.query_row("SELECT status, error FROM requests", [], |r| Ok((r.get(0)?, r.get(1)?)))?))
         .await
         .unwrap();
     assert_eq!(status, 504);
@@ -642,27 +560,19 @@ async fn plain_text_upstream_error_is_reshaped_for_the_client() {
     assert_eq!(resp.status(), 502);
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["error"]["code"], "upstream_error");
-    assert!(v["error"]["message"]
-        .as_str()
-        .unwrap()
-        .contains("wound up in state stopped"));
+    assert!(v["error"]["message"].as_str().unwrap().contains("wound up in state stopped"));
 
     // The log keeps the upstream's own body, not the reshaped one.
     wait_for_rows(&ctx.db, 1).await;
-    let raw: Vec<u8> = ctx
-        .db
-        .call(|c| Ok(c.query_row("SELECT resp_body FROM requests", [], |r| r.get(0))?))
-        .await
-        .unwrap();
+    let raw: Vec<u8> =
+        ctx.db.call(|c| Ok(c.query_row("SELECT resp_body FROM requests", [], |r| r.get(0))?)).await.unwrap();
     assert!(!raw.is_empty());
 }
 
 #[tokio::test]
 async fn voice_map_rewrites_the_forwarded_request() {
     let ctx = setup().await;
-    registry::set_model_voice_map(&ctx.db, 1, Some(r#"{"alloy":"af_alloy"}"#.to_string()))
-        .await
-        .unwrap();
+    registry::set_model_voice_map(&ctx.db, 1, Some(r#"{"alloy":"af_alloy"}"#.to_string())).await.unwrap();
     let resp = reqwest::Client::new()
         .post(format!("http://{}/v1/audio/speech-echo", ctx.inginx))
         .bearer_auth(&ctx.key)
@@ -701,11 +611,7 @@ async fn audio_upload_is_not_token_counted() {
     let (pt, src): (i64, String) = ctx
         .db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT prompt_tokens, usage_source FROM requests",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
+            Ok(c.query_row("SELECT prompt_tokens, usage_source FROM requests", [], |r| Ok((r.get(0)?, r.get(1)?)))?)
         })
         .await
         .unwrap();
@@ -716,10 +622,8 @@ async fn audio_upload_is_not_token_counted() {
 #[tokio::test]
 async fn rejected_requests_are_logged_and_then_throttled() {
     let ctx = setup_with(|st| {
-        st.api_throttle = std::sync::Arc::new(inginx::ratelimit::LoginThrottle::new(
-            2,
-            std::time::Duration::from_secs(60),
-        ));
+        st.api_throttle =
+            std::sync::Arc::new(inginx::ratelimit::LoginThrottle::new(2, std::time::Duration::from_secs(60)));
     })
     .await;
     let client = reqwest::Client::new();
@@ -747,11 +651,9 @@ async fn rejected_requests_are_logged_and_then_throttled() {
     let (id, status, key_id): (String, i64, Option<i64>) = ctx
         .db
         .call(|c| {
-            Ok(
-                c.query_row("SELECT id, status, key_id FROM requests LIMIT 1", [], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-                })?,
-            )
+            Ok(c.query_row("SELECT id, status, key_id FROM requests LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
         })
         .await
         .unwrap();
@@ -821,15 +723,9 @@ async fn stalled_stream_is_abandoned_and_logged() {
     assert!(body.is_ok(), "stalled stream must not hang the client");
 
     wait_for_rows(&ctx.db, 1).await;
-    let error: Option<String> = ctx
-        .db
-        .call(|c| Ok(c.query_row("SELECT error FROM requests", [], |r| r.get(0))?))
-        .await
-        .unwrap();
-    assert!(
-        error.unwrap_or_default().contains("stalled"),
-        "the abandoned stream must say why"
-    );
+    let error: Option<String> =
+        ctx.db.call(|c| Ok(c.query_row("SELECT error FROM requests", [], |r| r.get(0))?)).await.unwrap();
+    assert!(error.unwrap_or_default().contains("stalled"), "the abandoned stream must say why");
 }
 
 #[tokio::test]
@@ -871,10 +767,7 @@ async fn multipart_uploads_reach_the_backend_under_its_own_model_name() {
     let ctx = setup().await;
     let form = reqwest::multipart::Form::new().text("model", "m").part(
         "file",
-        reqwest::multipart::Part::bytes(vec![0u8, 159, 146, 150])
-            .file_name("a.wav")
-            .mime_str("audio/wav")
-            .unwrap(),
+        reqwest::multipart::Part::bytes(vec![0u8, 159, 146, 150]).file_name("a.wav").mime_str("audio/wav").unwrap(),
     );
     let v: serde_json::Value = reqwest::Client::new()
         .post(format!("http://{}/v1/audio/transcriptions", ctx.inginx))
@@ -918,14 +811,8 @@ async fn the_client_never_sees_the_backends_model_name() {
         .unwrap();
     assert!(!body.contains("m-upstream"), "leaked upstream name: {body}");
     assert!(body.contains("\"model\":\"m\""), "{body}");
-    assert!(
-        body.contains("data: [DONE]"),
-        "framing must survive: {body}"
-    );
-    assert!(
-        body.contains("\"content\":\"llo\""),
-        "chunks must survive: {body}"
-    );
+    assert!(body.contains("data: [DONE]"), "framing must survive: {body}");
+    assert!(body.contains("\"content\":\"llo\""), "chunks must survive: {body}");
 
     wait_for_rows(&ctx.db, 2).await;
     let ids: Vec<String> = ctx
@@ -944,19 +831,14 @@ async fn the_client_never_sees_the_backends_model_name() {
             logged_upstream = true;
         }
     }
-    assert!(
-        logged_upstream,
-        "the log is the record of what the backend actually said"
-    );
+    assert!(logged_upstream, "the log is the record of what the backend actually said");
 }
 
 #[tokio::test]
 async fn a_model_can_be_pointed_at_its_own_upstream_path() {
     // whisper.cpp on /inference: OpenAI body, non-OpenAI path.
     let ctx = setup().await;
-    registry::set_model_upstream_path(&ctx.db, 1, Some("/inference".into()))
-        .await
-        .unwrap();
+    registry::set_model_upstream_path(&ctx.db, 1, Some("/inference".into())).await.unwrap();
     let v: serde_json::Value = reqwest::Client::new()
         .post(format!("http://{}/v1/audio/transcriptions", ctx.inginx))
         .bearer_auth(&ctx.key)
@@ -1048,11 +930,9 @@ async fn systemone_without_model_goes_to_default_backend() {
     let (endpoint, pt, src): (String, i64, String) = ctx
         .db
         .call(|c| {
-            Ok(c.query_row(
-                "SELECT endpoint, prompt_tokens, usage_source FROM requests",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?)
+            Ok(c.query_row("SELECT endpoint, prompt_tokens, usage_source FROM requests", [], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?)
         })
         .await
         .unwrap();

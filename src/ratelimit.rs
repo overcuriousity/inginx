@@ -39,12 +39,7 @@ pub struct PeerAddr(pub Option<SocketAddr>);
 impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
     type Rejection = Infallible;
     async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
-        Ok(PeerAddr(
-            parts
-                .extensions
-                .get::<ConnectInfo<SocketAddr>>()
-                .map(|ci| ci.0),
-        ))
+        Ok(PeerAddr(parts.extensions.get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0)))
     }
 }
 
@@ -64,18 +59,12 @@ impl<S: Send + Sync> FromRequestParts<S> for PeerAddr {
 /// (trusted) proxy observed and appended — a client-supplied prefix cannot
 /// displace it.
 pub fn client_ip(headers: &HeaderMap, peer: PeerAddr, trust_proxy: bool) -> IpAddr {
-    let fallback = || {
-        peer.0
-            .map(|a| a.ip())
-            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
-    };
+    let fallback = || peer.0.map(|a| a.ip()).unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
     if !trust_proxy {
         return fallback();
     }
-    if let Some(ip) = headers
-        .get("x-real-ip")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<IpAddr>().ok())
+    if let Some(ip) =
+        headers.get("x-real-ip").and_then(|v| v.to_str().ok()).and_then(|s| s.trim().parse::<IpAddr>().ok())
     {
         return ip;
     }
@@ -123,24 +112,18 @@ impl LoginThrottle {
     /// attempt may proceed. Sweeps expired entries as it goes.
     pub fn check(&self, ip: IpAddr) -> Option<Duration> {
         let now = Instant::now();
-        let mut map = self.inner.lock().unwrap();
+        let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         map.retain(|_, e| e.locked_until.map(|t| t > now).unwrap_or(false) || e.fails > 0);
         let e = map.get(&ip)?;
-        e.locked_until
-            .and_then(|t| t.checked_duration_since(now))
-            .filter(|d| !d.is_zero())
+        e.locked_until.and_then(|t| t.checked_duration_since(now)).filter(|d| !d.is_zero())
     }
 
     /// Records a failed attempt from `ip`, arming or extending its lockout once
     /// the threshold is reached.
     pub fn on_failure(&self, ip: IpAddr) {
         let now = Instant::now();
-        let mut map = self.inner.lock().unwrap();
-        let e = map.entry(ip).or_insert(Entry {
-            fails: 0,
-            next_lockout: self.base_lockout,
-            locked_until: None,
-        });
+        let mut map = self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let e = map.entry(ip).or_insert(Entry { fails: 0, next_lockout: self.base_lockout, locked_until: None });
         e.fails += 1;
         if e.fails >= self.max_failures {
             e.locked_until = Some(now + e.next_lockout);
@@ -151,7 +134,7 @@ impl LoginThrottle {
 
     /// Clears the record for `ip` after a successful login.
     pub fn on_success(&self, ip: IpAddr) {
-        self.inner.lock().unwrap().remove(&ip);
+        self.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&ip);
     }
 }
 
@@ -192,10 +175,7 @@ mod tests {
         }
         t.on_failure(a);
         let second = t.check(a).unwrap();
-        assert!(
-            second > Duration::from_secs(18),
-            "doubled to ~20s: {second:?}"
-        );
+        assert!(second > Duration::from_secs(18), "doubled to ~20s: {second:?}");
     }
 
     #[test]

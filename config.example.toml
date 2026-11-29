@@ -1,0 +1,10 @@
+listen = "0.0.0.0:8080"          # public API + admin GUI
+# admin_listen = "127.0.0.1:8081"  # optional: admin GUI on a separate listener
+db_path = "inginx.db"
+log_level = "info"
+
+upstream_timeout_secs = 300      # wait for upstream response headers (0 = none)
+upstream_stream_idle_secs = 120  # max silence inside a streaming response
+upstream_retry_on_5xx = true     # retry once when the backend answers 502/503
+api_auth_max_failures = 20       # failed /v1 keys from one IP before lockout
+api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing

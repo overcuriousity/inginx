@@ -36,10 +36,7 @@ pub async fn security_headers(req: Request, next: Next) -> Response {
     set(h, header::X_FRAME_OPTIONS, "DENY");
     set(h, header::X_CONTENT_TYPE_OPTIONS, "nosniff");
     set(h, header::REFERRER_POLICY, "no-referrer");
-    h.insert(
-        header::HeaderName::from_static("cross-origin-opener-policy"),
-        HeaderValue::from_static("same-origin"),
-    );
+    h.insert(header::HeaderName::from_static("cross-origin-opener-policy"), HeaderValue::from_static("same-origin"));
     // Only pages get `no-store`; the static assets set their own long
     // `max-age` and must keep it, so an existing Cache-Control is left alone.
     if !h.contains_key(header::CACHE_CONTROL) {
@@ -109,11 +106,7 @@ pub fn layout(title: &str, active: &str, body: Markup) -> Markup {
     // measure; everything else is a table and is as wide as its columns need.
     // Decided here from the page's own key rather than passed in by every
     // caller, because a page that knows its name already knows which it is.
-    let regions = if active == "settings" {
-        "regions regions-focus"
-    } else {
-        "regions regions-table"
-    };
+    let regions = if active == "settings" { "regions regions-focus" } else { "regions regions-table" };
     html! {
         (DOCTYPE)
         html lang="en" {
@@ -158,49 +151,19 @@ pub async fn assets(Path(file): Path<String>) -> Response {
         "app.css" => (include_bytes!("../../assets/app.css"), "text/css"),
         "app.js" => (include_bytes!("../../assets/app.js"), "text/javascript"),
         "boot.js" => (include_bytes!("../../assets/boot.js"), "text/javascript"),
-        "dashboard.js" => (
-            include_bytes!("../../assets/dashboard.js"),
-            "text/javascript",
-        ),
+        "dashboard.js" => (include_bytes!("../../assets/dashboard.js"), "text/javascript"),
         "logo.svg" => (include_bytes!("../../assets/logo.svg"), "image/svg+xml"),
-        "inter-400.woff2" => (
-            include_bytes!("../../assets/fonts/inter-400.woff2"),
-            "font/woff2",
-        ),
-        "inter-500.woff2" => (
-            include_bytes!("../../assets/fonts/inter-500.woff2"),
-            "font/woff2",
-        ),
-        "inter-600.woff2" => (
-            include_bytes!("../../assets/fonts/inter-600.woff2"),
-            "font/woff2",
-        ),
-        "jetbrains-mono-400.woff2" => (
-            include_bytes!("../../assets/fonts/jetbrains-mono-400.woff2"),
-            "font/woff2",
-        ),
-        "htmx.min.js" => (
-            include_bytes!("../../assets/htmx.min.js"),
-            "text/javascript",
-        ),
-        "webauthn.js" => (
-            include_bytes!("../../assets/webauthn.js"),
-            "text/javascript",
-        ),
-        "uplot.iife.min.js" => (
-            include_bytes!("../../assets/uplot.iife.min.js"),
-            "text/javascript",
-        ),
+        "inter-400.woff2" => (include_bytes!("../../assets/fonts/inter-400.woff2"), "font/woff2"),
+        "inter-500.woff2" => (include_bytes!("../../assets/fonts/inter-500.woff2"), "font/woff2"),
+        "inter-600.woff2" => (include_bytes!("../../assets/fonts/inter-600.woff2"), "font/woff2"),
+        "jetbrains-mono-400.woff2" => (include_bytes!("../../assets/fonts/jetbrains-mono-400.woff2"), "font/woff2"),
+        "htmx.min.js" => (include_bytes!("../../assets/htmx.min.js"), "text/javascript"),
+        "webauthn.js" => (include_bytes!("../../assets/webauthn.js"), "text/javascript"),
+        "uplot.iife.min.js" => (include_bytes!("../../assets/uplot.iife.min.js"), "text/javascript"),
         "uplot.min.css" => (include_bytes!("../../assets/uplot.min.css"), "text/css"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
-    (
-        [
-            (header::CONTENT_TYPE, ctype.to_string()),
-            (header::CACHE_CONTROL, "max-age=86400".to_string()),
-        ],
-        bytes,
-    )
+    ([(header::CONTENT_TYPE, ctype.to_string()), (header::CACHE_CONTROL, "max-age=86400".to_string())], bytes)
         .into_response()
 }
 
@@ -249,9 +212,7 @@ fn key_row_from(r: &rusqlite::Row) -> rusqlite::Result<KeyRow> {
 pub async fn key_rows(db: &Db) -> Result<Vec<KeyRow>> {
     let mut rows: Vec<KeyRow> = db
         .call(|c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {KEY_COLS} FROM api_keys k ORDER BY k.created_at DESC"
-            ))?;
+            let mut stmt = c.prepare(&format!("SELECT {KEY_COLS} FROM api_keys k ORDER BY k.created_at DESC"))?;
             let rows = stmt.query_map([], key_row_from)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -271,16 +232,11 @@ pub async fn key_rows(db: &Db) -> Result<Vec<KeyRow>> {
 pub async fn key_row(db: &Db, id: i64) -> Result<Option<KeyRow>> {
     let row: Option<KeyRow> = db
         .call(move |c| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT {KEY_COLS} FROM api_keys k WHERE k.id = ?1"
-            ))?;
-            Ok(stmt
-                .query_row([id], key_row_from)
-                .map(Some)
-                .or_else(|e| match e {
-                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                    e => Err(e),
-                })?)
+            let mut stmt = c.prepare(&format!("SELECT {KEY_COLS} FROM api_keys k WHERE k.id = ?1"))?;
+            Ok(stmt.query_row([id], key_row_from).map(Some).or_else(|e| match e {
+                rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                e => Err(e),
+            })?)
         })
         .await?;
     let Some(mut row) = row else {
@@ -297,12 +253,7 @@ pub async fn key_row(db: &Db, id: i64) -> Result<Option<KeyRow>> {
 pub fn fmt_ts(ts: i64) -> String {
     time::OffsetDateTime::from_unix_timestamp(ts)
         .ok()
-        .and_then(|t| {
-            t.format(&time::macros::format_description!(
-                "[year]-[month]-[day] [hour]:[minute]"
-            ))
-            .ok()
-        })
+        .and_then(|t| t.format(&time::macros::format_description!("[year]-[month]-[day] [hour]:[minute]")).ok())
         .unwrap_or_else(|| ts.to_string())
 }
 
@@ -484,9 +435,7 @@ pub async fn keys_page(State(st): State<AppState>) -> Response {
 
 /// Pings `{base_url}/models` with a short timeout; used for the health dot.
 pub async fn backend_up(http: &reqwest::Client, b: &crate::registry::Backend) -> bool {
-    let mut req = http
-        .get(format!("{}/models", b.base_url))
-        .timeout(std::time::Duration::from_millis(1500));
+    let mut req = http.get(format!("{}/models", b.base_url)).timeout(std::time::Duration::from_millis(1500));
     if let Some(k) = &b.upstream_api_key {
         req = req.bearer_auth(k);
     }

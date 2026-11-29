@@ -23,19 +23,12 @@ fn form_fields(body: &[u8]) -> Vec<(String, String)> {
 
 pub async fn create_key(State(st): State<AppState>, RawForm(body): RawForm) -> Response {
     let fields = form_fields(&body);
-    let name = fields
-        .iter()
-        .find(|(k, _)| k == "name")
-        .map(|(_, v)| v.trim().to_string())
-        .unwrap_or_default();
+    let name = fields.iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     if name.is_empty() {
         return (axum::http::StatusCode::BAD_REQUEST, "name is required").into_response();
     }
-    let model_ids: Vec<i64> = fields
-        .iter()
-        .filter(|(k, _)| k == "model_ids")
-        .filter_map(|(_, v)| v.parse().ok())
-        .collect();
+    let model_ids: Vec<i64> =
+        fields.iter().filter(|(k, _)| k == "model_ids").filter_map(|(_, v)| v.parse().ok()).collect();
     let all_models = fields.iter().any(|(k, _)| k == "all_models") || model_ids.is_empty();
     let expires_at = fields
         .iter()
@@ -51,28 +44,17 @@ pub async fn create_key(State(st): State<AppState>, RawForm(body): RawForm) -> R
 }
 
 /// Rewrites which models an existing key may reach.
-pub async fn set_key_models(
-    State(st): State<AppState>,
-    Path(id): Path<i64>,
-    RawForm(body): RawForm,
-) -> Response {
+pub async fn set_key_models(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
     let fields = form_fields(&body);
-    let model_ids: Vec<i64> = fields
-        .iter()
-        .filter(|(k, _)| k == "model_ids")
-        .filter_map(|(_, v)| v.parse().ok())
-        .collect();
+    let model_ids: Vec<i64> =
+        fields.iter().filter(|(k, _)| k == "model_ids").filter_map(|(_, v)| v.parse().ok()).collect();
     let all_models = fields.iter().any(|(k, _)| k == "all_models");
     // `create_key` reads an empty selection as "all models", which is a
     // reasonable default for a key that does not exist yet. Here the same
     // reading would silently widen a key the operator was trying to narrow,
     // so it is refused instead.
     if !all_models && model_ids.is_empty() {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            "select at least one model, or check All models",
-        )
-            .into_response();
+        return (axum::http::StatusCode::BAD_REQUEST, "select at least one model, or check All models").into_response();
     }
     if let Err(e) = keys::set_models(&st.db, id, all_models, &model_ids).await {
         return err500(e);
@@ -127,31 +109,18 @@ async fn render_backends(st: &AppState, notice: Option<String>) -> Response {
 
 pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> Response {
     let fields = form_fields(&body);
-    let get = |name: &str| {
-        fields
-            .iter()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.trim().to_string())
-            .unwrap_or_default()
-    };
+    let get =
+        |name: &str| fields.iter().find(|(k, _)| k == name).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     let (name, base_url, api_key) = (get("name"), get("base_url"), get("upstream_api_key"));
     if name.is_empty() || base_url.is_empty() {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            "name and base_url are required",
-        )
-            .into_response();
+        return (axum::http::StatusCode::BAD_REQUEST, "name and base_url are required").into_response();
     }
     // A bad URL is the operator mistyping, not the server failing — answer it
     // as the client error it is. `registry::add_backend` re-checks the same
     // rules as a backstop for any other caller.
     let lower = base_url.to_ascii_lowercase();
     if !(lower.starts_with("http://") || lower.starts_with("https://")) {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            "base_url must be an http(s) URL",
-        )
-            .into_response();
+        return (axum::http::StatusCode::BAD_REQUEST, "base_url must be an http(s) URL").into_response();
     }
     let has_userinfo = base_url
         .split_once("//")
@@ -159,11 +128,7 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
         .map(|authority| authority.contains('@'))
         .unwrap_or(false);
     if has_userinfo {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            "base_url must not embed credentials",
-        )
-            .into_response();
+        return (axum::http::StatusCode::BAD_REQUEST, "base_url must not embed credentials").into_response();
     }
     let is_default = fields.iter().any(|(k, _)| k == "is_default");
     let key = (!api_key.is_empty()).then_some(api_key);
@@ -175,20 +140,8 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
 
 pub async fn import_backend(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
     match registry::import_models(&st.db, id).await {
-        Ok(added) if added.is_empty() => {
-            render_backends(&st, Some("No new models found.".into())).await
-        }
-        Ok(added) => {
-            render_backends(
-                &st,
-                Some(format!(
-                    "Imported {} models: {}",
-                    added.len(),
-                    added.join(", ")
-                )),
-            )
-            .await
-        }
+        Ok(added) if added.is_empty() => render_backends(&st, Some("No new models found.".into())).await,
+        Ok(added) => render_backends(&st, Some(format!("Imported {} models: {}", added.len(), added.join(", ")))).await,
         Err(e) => render_backends(&st, Some(format!("Import failed: {e}"))).await,
     }
 }
@@ -204,12 +157,7 @@ pub async fn toggle_model(State(st): State<AppState>, Path(id): Path<i64>) -> Re
     let enabled: Option<bool> = st
         .db
         .call(move |c| {
-            Ok(
-                c.query_row("SELECT enabled FROM models WHERE id = ?1", [id], |r| {
-                    Ok(r.get::<_, i64>(0)? != 0)
-                })
-                .ok(),
-            )
+            Ok(c.query_row("SELECT enabled FROM models WHERE id = ?1", [id], |r| Ok(r.get::<_, i64>(0)? != 0)).ok())
         })
         .await
         .ok()
@@ -223,17 +171,9 @@ pub async fn toggle_model(State(st): State<AppState>, Path(id): Path<i64>) -> Re
     }
 }
 
-pub async fn rename_model(
-    State(st): State<AppState>,
-    Path(id): Path<i64>,
-    RawForm(body): RawForm,
-) -> Response {
+pub async fn rename_model(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
     let fields = form_fields(&body);
-    let alias = fields
-        .iter()
-        .find(|(k, _)| k == "alias")
-        .map(|(_, v)| v.trim().to_string())
-        .unwrap_or_default();
+    let alias = fields.iter().find(|(k, _)| k == "alias").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     if alias.is_empty() {
         return (axum::http::StatusCode::BAD_REQUEST, "alias is required").into_response();
     }
@@ -245,17 +185,9 @@ pub async fn rename_model(
 
 /// Sets a model's voice map from the `from=to, from=to` form field. An empty
 /// field clears it.
-pub async fn set_model_voices(
-    State(st): State<AppState>,
-    Path(id): Path<i64>,
-    RawForm(body): RawForm,
-) -> Response {
+pub async fn set_model_voices(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
     let fields = form_fields(&body);
-    let raw = fields
-        .iter()
-        .find(|(k, _)| k == "voice_map")
-        .map(|(_, v)| v.trim().to_string())
-        .unwrap_or_default();
+    let raw = fields.iter().find(|(k, _)| k == "voice_map").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     let map = match crate::proxy::parse_voice_map(&raw) {
         Ok(m) => m,
         Err(e) => return render_backends(&st, Some(format!("Voice map rejected: {e}"))).await,
@@ -267,17 +199,9 @@ pub async fn set_model_voices(
 }
 
 /// Sets a model's upstream path override; an empty field clears it.
-pub async fn set_model_path(
-    State(st): State<AppState>,
-    Path(id): Path<i64>,
-    RawForm(body): RawForm,
-) -> Response {
+pub async fn set_model_path(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
     let fields = form_fields(&body);
-    let raw = fields
-        .iter()
-        .find(|(k, _)| k == "upstream_path")
-        .map(|(_, v)| v.trim().to_string())
-        .unwrap_or_default();
+    let raw = fields.iter().find(|(k, _)| k == "upstream_path").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
     let path = (!raw.is_empty()).then_some(raw);
     match registry::set_model_upstream_path(&st.db, id, path).await {
         Ok(()) => render_backends(&st, None).await,
