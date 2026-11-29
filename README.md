@@ -41,17 +41,17 @@ systemd service:
 $ curl -fsSL https://raw.githubusercontent.com/overcuriousity/inginx/main/install.sh | sudo bash
 ```
 
-It downloads the latest tagged release (falling back to the rolling `nightly`
-build of `main`), verifies its SHA-256, writes
+It downloads the latest release (x86_64 or aarch64), verifies its SHA-256, writes
 `/etc/systemd/system/inginx.service`, and runs `systemctl enable --now inginx`.
 Knobs:
 
 ```console
-$ curl -fsSL .../install.sh | sudo INGINX_CHANNEL=nightly bash   # track main
-$ curl -fsSL .../install.sh | sudo INGINX_VERSION=v0.1.0 bash    # pin a tag
+$ curl -fsSL .../install.sh | sudo INGINX_VERSION=v2026.11.0 bash # pin a tag
 $ curl -fsSL .../install.sh | sudo INGINX_NO_SERVICE=1 bash      # binary only
 $ curl -fsSL .../install.sh | sudo INGINX_PREFIX=/opt/bin bash   # other prefix
 ```
+
+For a machine without network, see `AIRGAP.md`.
 
 Read the script before piping it into a root shell:
 <https://github.com/overcuriousity/inginx/blob/main/install.sh>.
@@ -205,11 +205,11 @@ Licensed under either of [Apache License 2.0](LICENSE-APACHE) or
 ## systemd
 
 The install script writes the unit for you. To do it by hand, see
-`examples/inginx.service`:
+`deploy/inginx.service`:
 
 ```console
 $ sudo cp target/release/inginx /usr/local/bin/
-$ sudo cp examples/inginx.service /etc/systemd/system/
+$ sudo cp deploy/inginx.service /etc/systemd/system/
 $ sudo systemctl enable --now inginx
 $ journalctl -u inginx | grep setup    # first-run setup URL
 ```
