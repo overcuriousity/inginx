@@ -160,8 +160,7 @@ impl Queues {
     fn schedule(self: &Arc<Self>, inner: &mut Inner, backend_id: i64) -> Vec<Slot> {
         let mut undelivered = Vec::new();
         let now = self.now_ms();
-        loop {
-            let Some(b) = inner.backends.get_mut(&backend_id) else { break };
+        while let Some(b) = inner.backends.get_mut(&backend_id) {
             let usage = b.ledger.usage(now, self.cfg.fairness_window.as_millis() as u64);
             let chosen = pick(&Snapshot {
                 waiting: &b.waiting,
