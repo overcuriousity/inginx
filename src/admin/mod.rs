@@ -23,8 +23,6 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/backends/{id}/limit", post(actions::set_backend_limit))
         .route("/admin/models/{id}/toggle", post(actions::toggle_model))
         .route("/admin/models/{id}/alias", post(actions::rename_model))
-        .route("/admin/models/{id}/voices", post(actions::set_model_voices))
-        .route("/admin/models/{id}/path", post(actions::set_model_path))
         .route("/admin/logs", get(logs::logs_page))
         .route("/admin/logs/{id}", get(logs::log_detail))
         .route("/admin/logs/{id}/download", get(logs::log_download))
@@ -285,24 +283,6 @@ mod tests {
         // One model to all models: model-less requests now go to the default backend.
         let (_, body) = post_form(&app, &format!("/admin/keys/{id}/models"), "all_models=on", &cookie).await;
         assert!(body.contains("were sent to bge-m3"), "{body}");
-    }
-
-    /// Voice maps and upstream paths are set once and then forgotten, so they
-    /// sit behind a per-row disclosure instead of taking two wide columns from
-    /// every model.
-    #[tokio::test]
-    async fn rare_model_settings_are_collapsed() {
-        let (st, app, cookie) = logged_in().await;
-        let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true).await.unwrap();
-        crate::registry::add_model(&st.db, b, "kokoro", "kokoro-tts").await.unwrap();
-
-        let (status, body) = get_page(&app, "/admin/backends", &cookie).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(!body.contains("<th title=\"Rewrites"), "voice map is no longer a column: {body}");
-        assert!(body.contains("<summary>Advanced</summary>"), "{body}");
-        // Still reachable and still the same endpoints.
-        assert!(body.contains("voice_map"), "{body}");
-        assert!(body.contains("upstream_path"), "{body}");
     }
 
     #[tokio::test]

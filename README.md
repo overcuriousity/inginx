@@ -166,35 +166,6 @@ the database.
 - Failed `/v1` authentications are logged and rate-limited per source IP, on
   the same doubling lockout as the admin login.
 
-### Upstream paths
-
-By default a request to `/v1/foo` is forwarded to `{base_url}/foo`, which is
-what an OpenAI-compatible backend expects. A model can override the path it
-is sent to, in *Backends* beside its alias — enough to attach a backend that
-speaks the OpenAI **body** at a path of its own:
-
-```
-/inference                 # whisper.cpp with --inference-path ""
-/api/v2/chat               # a service behind its own prefix
-/models/{model}{path}      # {model} = upstream name, {path} = the default
-```
-
-Leave it empty for the default. This covers path differences only; a backend
-whose request or response *schema* differs is not yet supported.
-
-### Voice maps
-
-Backends name TTS voices their own way — Kokoro wants `af_alloy`, Piper wants
-a language code — while every stock OpenAI client sends `alloy`. Each model
-carries an optional voice map, edited in *Backends* beside its alias:
-
-```
-alloy=af_alloy, echo=am_echo, fable=bm_fable, onyx=am_onyx, nova=af_nova, shimmer=af_sky
-```
-
-The `voice` field of a JSON request to that model is rewritten before it is
-forwarded. A voice with no entry is passed through untouched.
-
 ## Usage statistics
 
 Every request updates an hourly rollup keyed by (key, model, hour), which is
@@ -229,6 +200,8 @@ admin session required) produces:
 
 ## Notes
 
+- Voice maps and upstream paths were removed; recreate an upstream path as a
+  route mapping row.
 - STT/TTS and other binary payloads are logged verbatim; retention keeps
   growth in check.
 - A request body of up to 512 MB is accepted (audio uploads).

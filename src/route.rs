@@ -17,8 +17,6 @@ pub struct Target {
     /// request, which goes to the default backend.
     pub alias: Option<String>,
     pub upstream_model: Option<String>,
-    pub voice_map: Option<String>,
-    pub upstream_path: Option<String>,
     pub backend: registry::Backend,
     /// The exact bytes to forward.
     pub body: Bytes,
@@ -125,15 +123,7 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &Bytes) -> a
                 }
                 _ => (body.clone(), false),
             };
-            return Ok(Ok(Target {
-                alias: None,
-                upstream_model: None,
-                voice_map: None,
-                upstream_path: None,
-                backend,
-                body,
-                usage_injected,
-            }));
+            return Ok(Ok(Target { alias: None, upstream_model: None, backend, body, usage_injected }));
         }
         None => {
             match kind {
@@ -178,8 +168,6 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &Bytes) -> a
     Ok(Ok(Target {
         alias: Some(model.alias),
         upstream_model: Some(model.upstream_name),
-        voice_map: model.voice_map,
-        upstream_path: model.upstream_path,
         backend,
         body,
         usage_injected,

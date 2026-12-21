@@ -305,57 +305,6 @@ fn is_hop_by_hop(name: &str) -> bool {
     DENY.contains(&n.as_str())
 }
 
-/// Rewrites the `voice` field of an audio request through a model's map.
-/// `map` is a JSON object of `client name -> backend name`; anything else
-/// (a malformed map, a body that is not an object, a voice with no entry) is
-/// left alone, so a bad map degrades to today's behaviour rather than breaking
-/// every request.
-pub(crate) fn apply_voice_map(body: &[u8], map: &str) -> Option<Vec<u8>> {
-    let table = serde_json::from_str::<serde_json::Value>(map).ok()?;
-    let table = table.as_object()?;
-    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let current = v.get("voice")?.as_str()?.to_string();
-    let mapped = table.get(&current)?.as_str()?;
-    if mapped == current {
-        return None;
-    }
-    v.as_object_mut()?.insert("voice".into(), serde_json::Value::String(mapped.to_string()));
-    serde_json::to_vec(&v).ok()
-}
-
-/// Parses the admin form's `alloy=af_alloy, nova=af_nova` into the JSON object
-/// stored on the model. An empty input clears the map.
-pub fn parse_voice_map(input: &str) -> Result<Option<String>, String> {
-    let mut map = serde_json::Map::new();
-    for pair in input.split([',', '\n']) {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        let (from, to) = pair.split_once('=').ok_or_else(|| format!("expected `from=to`, got `{pair}`"))?;
-        let (from, to) = (from.trim(), to.trim());
-        if from.is_empty() || to.is_empty() {
-            return Err(format!("expected `from=to`, got `{pair}`"));
-        }
-        map.insert(from.to_string(), serde_json::Value::String(to.to_string()));
-    }
-    if map.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::Value::Object(map).to_string()))
-}
-
-/// Renders a stored voice map back into the form's `from=to, from=to` shape.
-pub fn format_voice_map(map: Option<&str>) -> String {
-    let Some(raw) = map else {
-        return String::new();
-    };
-    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return raw.to_string();
-    };
-    obj.iter().filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}"))).collect::<Vec<_>>().join(", ")
-}
-
 /// Why a request never produced a response. The two cases want different
 /// status codes: a backend we could not reach is a 502, a backend that took
 /// the request and went quiet is a 504 — and telling them apart in the log is
@@ -535,33 +484,10 @@ pub(crate) fn rewrite_model_sse(event: &[u8], upstream: &str, alias: &str) -> Op
     changed.then(|| out.into_bytes())
 }
 
-/// Where a request is sent under the backend's base URL.
-///
-/// By default that is the client's own path with its `/v1` prefix removed,
-/// which is what an OpenAI-compatible backend expects. A model may override
-/// it, which is how a backend that speaks the OpenAI *body* at a path of its
-/// own choosing — whisper.cpp on `/inference`, a service behind `/api/v2/chat`
-/// — is reached without any translation. Two placeholders are substituted:
-/// `{model}` (the upstream model name) and `{path}` (the default suffix,
-/// query string included), so an override can extend the default rather than
-/// replace it.
-pub(crate) fn upstream_suffix(
-    path_and_query: &str,
-    override_path: Option<&str>,
-    upstream_model: Option<&str>,
-) -> String {
-    let default = path_and_query.strip_prefix("/v1").unwrap_or(path_and_query).to_string();
-    let Some(template) = override_path.map(str::trim).filter(|t| !t.is_empty()) else {
-        return default;
-    };
-    let rendered = template.replace("{path}", &default).replace("{model}", upstream_model.unwrap_or_default());
-    // A backend URL is `base + suffix`, so the suffix must start with a
-    // slash however the operator typed it.
-    if rendered.starts_with('/') {
-        rendered
-    } else {
-        format!("/{rendered}")
-    }
+/// Where a request is sent under the backend's base URL: the client's own path
+/// with its `/v1` prefix removed.
+pub(crate) fn upstream_suffix(path_and_query: &str) -> &str {
+    path_and_query.strip_prefix("/v1").unwrap_or(path_and_query)
 }
 
 /// False for a path that would not stay where it was put when joined onto a
@@ -607,30 +533,11 @@ pub async fn proxy_handler(
             return lookup_failed(&e);
         }
     };
-    let route::Target {
-        alias: model_alias,
-        upstream_model,
-        voice_map,
-        upstream_path,
-        backend,
-        body: mut upstream_body,
-        usage_injected,
-    } = target;
+    let route::Target { alias: model_alias, upstream_model, backend, body: upstream_body, usage_injected } = target;
 
     // 3. Forward
-    // Voice names are backend vocabulary, not protocol: Kokoro answers to
-    // `af_alloy`, Piper to a language code, while every stock OpenAI client
-    // asks for `alloy` and gets a 400. The per-model map is the translation.
-    if let Some(map) = voice_map.as_deref() {
-        if content_type.starts_with("application/json") {
-            if let Some(rewritten) = apply_voice_map(&upstream_body, map) {
-                upstream_body = Bytes::from(rewritten);
-            }
-        }
-    }
-
     let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(&endpoint);
-    let suffix = upstream_suffix(path_and_query, upstream_path.as_deref(), upstream_model.as_deref());
+    let suffix = upstream_suffix(path_and_query);
     let url = format!("{}{}", backend.base_url, suffix);
 
     let mut req = st.http.request(method.clone(), &url).body(upstream_body.clone());
@@ -1110,33 +1017,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_map_rewrites_known_voice_only() {
-        let map = r#"{"alloy":"af_alloy","nova":"af_nova"}"#;
-        let out = apply_voice_map(br#"{"model":"tts-1","voice":"alloy"}"#, map).unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["voice"], "af_alloy");
-        assert_eq!(v["model"], "tts-1");
-        // A voice with no entry, a body that is not an object, and a broken
-        // map all leave the request exactly as the client sent it.
-        assert!(apply_voice_map(br#"{"voice":"af_heart"}"#, map).is_none());
-        assert!(apply_voice_map(br#"{"input":"hi"}"#, map).is_none());
-        assert!(apply_voice_map(br#"{"voice":"alloy"}"#, "not json").is_none());
-    }
-
-    #[test]
-    fn voice_map_form_round_trip() {
-        let stored = parse_voice_map(" alloy=af_alloy , nova = af_nova ").unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(v["alloy"], "af_alloy");
-        assert_eq!(v["nova"], "af_nova");
-        let rendered = format_voice_map(Some(&stored));
-        assert!(rendered.contains("alloy=af_alloy"), "{rendered}");
-        assert!(parse_voice_map("   ").unwrap().is_none());
-        assert!(parse_voice_map("alloy").is_err());
-        assert!(parse_voice_map("alloy=").is_err());
-    }
-
-    #[test]
     fn dot_segments_and_encoded_slashes_are_unsafe() {
         for p in ["/v1/../x", "/v1/./x", "/v1/%2e%2e/x", "/v1/.%2E/x", "/v1/a%2Fb", "/v1/a%5cb", "/v1/a\\b"] {
             assert!(!path_is_safe(p), "{p}");
@@ -1185,23 +1065,9 @@ mod tests {
     }
 
     #[test]
-    fn upstream_path_defaults_to_the_client_path_without_v1() {
-        assert_eq!(upstream_suffix("/v1/chat/completions", None, None), "/chat/completions");
-        assert_eq!(upstream_suffix("/v1/models?limit=2", None, None), "/models?limit=2");
-        // An empty override is the same as no override.
-        assert_eq!(upstream_suffix("/v1/x", Some("  "), None), "/x");
-    }
-
-    #[test]
-    fn upstream_path_override_and_placeholders() {
-        // A backend that puts the OpenAI body somewhere else entirely.
-        assert_eq!(upstream_suffix("/v1/audio/transcriptions", Some("/inference"), None), "/inference");
-        // Missing leading slash is the operator's typo, not an error.
-        assert_eq!(upstream_suffix("/v1/x", Some("api/generate"), None), "/api/generate");
-        assert_eq!(
-            upstream_suffix("/v1/chat/completions", Some("/models/{model}{path}"), Some("qwen3")),
-            "/models/qwen3/chat/completions"
-        );
+    fn suffix_is_the_client_path_without_v1() {
+        assert_eq!(upstream_suffix("/v1/chat/completions"), "/chat/completions");
+        assert_eq!(upstream_suffix("/v1/models?limit=2"), "/models?limit=2");
     }
 
     #[test]

@@ -98,14 +98,6 @@ async fn spawn_mock_upstream() -> SocketAddr {
                 move || async move { hits.load(std::sync::atomic::Ordering::SeqCst).to_string() }
             }),
         )
-        // A backend that speaks the OpenAI body at a path of its own.
-        .route(
-            "/inference",
-            post(|body: axum::body::Bytes| async move {
-                let seen = String::from_utf8_lossy(&body).contains("m-upstream");
-                Json(serde_json::json!({"text":"custom path", "model_rewritten": seen}))
-            }),
-        )
         // One chunk, then silence: a stream that stalls mid-flight.
         .route(
             "/stall",
@@ -133,18 +125,6 @@ async fn spawn_mock_upstream() -> SocketAddr {
                     axum::http::StatusCode::BAD_GATEWAY,
                     "unable to start process: process was already starting but wound up in state stopped",
                 )
-            }),
-        )
-        // Echoes the body back so a test can see what inginx forwarded.
-        // Echoes what it received. The model is reported under a second name
-        // as well, because the response's own `model` is mapped back to the
-        // alias on the way out.
-        .route(
-            "/audio/speech-echo",
-            post(|axum::Json(b): axum::Json<serde_json::Value>| async move {
-                let mut out = b.clone();
-                out["model_seen"] = b["model"].clone();
-                Json(out)
             }),
         )
         // Reports the model it was asked for, the way llama-swap would fail
@@ -589,26 +569,6 @@ async fn plain_text_upstream_error_is_reshaped_for_the_client() {
 }
 
 #[tokio::test]
-async fn voice_map_rewrites_the_forwarded_request() {
-    let ctx = setup().await;
-    registry::set_model_voice_map(&ctx.db, 1, Some(r#"{"alloy":"af_alloy"}"#.to_string())).await.unwrap();
-    let resp = reqwest::Client::new()
-        .post(format!("http://{}/v1/audio/speech-echo", ctx.inginx))
-        .bearer_auth(&ctx.key)
-        .json(&serde_json::json!({"model":"m","input":"hi","voice":"alloy"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let echoed: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(echoed["voice"], "af_alloy");
-    // The backend was asked for its own model name...
-    assert_eq!(echoed["model_seen"], "m-upstream");
-    // ...and the client is answered with the alias it used.
-    assert_eq!(echoed["model"], "m");
-}
-
-#[tokio::test]
 async fn audio_upload_is_not_token_counted() {
     let ctx = setup().await;
     let form = reqwest::multipart::Form::new().text("model", "m").part(
@@ -851,25 +811,6 @@ async fn the_client_never_sees_the_backends_model_name() {
         }
     }
     assert!(logged_upstream, "the log is the record of what the backend actually said");
-}
-
-#[tokio::test]
-async fn a_model_can_be_pointed_at_its_own_upstream_path() {
-    // whisper.cpp on /inference: OpenAI body, non-OpenAI path.
-    let ctx = setup().await;
-    registry::set_model_upstream_path(&ctx.db, 1, Some("/inference".into())).await.unwrap();
-    let v: serde_json::Value = reqwest::Client::new()
-        .post(format!("http://{}/v1/audio/transcriptions", ctx.inginx))
-        .bearer_auth(&ctx.key)
-        .json(&serde_json::json!({"model":"m"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(v["text"], "custom path");
-    assert_eq!(v["model_rewritten"], true, "the alias is still translated");
 }
 
 /// OpenAI Decisions format: routed by `model` alias like any OpenAI body,
