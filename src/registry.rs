@@ -26,22 +26,9 @@ pub struct Model {
     pub upstream_name: String,
     pub alias: String,
     pub enabled: bool,
-    /// Optional JSON object rewriting the `voice` field of an audio request
-    /// before it is forwarded — `{"alloy": "af_alloy"}`. Backends name their
-    /// voices whatever they like (Kokoro's `af_*`, Piper's language codes),
-    /// while every stock OpenAI client sends `alloy`; this is where the two
-    /// are reconciled. See `proxy::apply_voice_map`.
-    pub voice_map: Option<String>,
     /// Unix seconds. Reported as `created` on `/v1/models`, which some clients
     /// require to be present. Rows written before this column existed carry 0.
     pub created_at: i64,
-    /// Optional override for the path this model's requests are sent to,
-    /// replacing the default "the client's path, minus `/v1`". A backend that
-    /// speaks the OpenAI *body* but puts it somewhere else — whisper.cpp on
-    /// `/inference`, a service behind `/api/v2/chat` — is reachable with this
-    /// alone. `{model}` and `{path}` are substituted; see
-    /// `proxy::upstream_suffix`.
-    pub upstream_path: Option<String>,
 }
 
 pub(crate) fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
@@ -68,14 +55,11 @@ pub(crate) fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
         upstream_name: r.get(2)?,
         alias: r.get(3)?,
         enabled: r.get::<_, i64>(4)? != 0,
-        voice_map: r.get(5)?,
-        created_at: r.get(6)?,
-        upstream_path: r.get(7)?,
+        created_at: r.get(5)?,
     })
 }
 
-pub(crate) const MODEL_COLS: &str =
-    "id, backend_id, upstream_name, alias, enabled, voice_map, created_at, upstream_path";
+pub(crate) const MODEL_COLS: &str = "id, backend_id, upstream_name, alias, enabled, created_at";
 
 pub async fn add_backend(
     db: &Db,
@@ -174,26 +158,6 @@ pub async fn set_model_alias(db: &Db, model_id: i64, alias: &str) -> Result<()> 
     let alias = alias.to_string();
     db.call(move |c| {
         c.execute("UPDATE models SET alias = ?1 WHERE id = ?2", rusqlite::params![alias, model_id])?;
-        Ok(())
-    })
-    .await
-}
-
-/// Stores (or clears, with `None`) the voice rewrite map for one model. The
-/// caller is responsible for handing over a JSON object; `parse_voice_map`
-/// turns the admin form's `alloy=af_alloy, nova=af_nova` into one.
-pub async fn set_model_voice_map(db: &Db, model_id: i64, map: Option<String>) -> Result<()> {
-    db.call(move |c| {
-        c.execute("UPDATE models SET voice_map = ?1 WHERE id = ?2", rusqlite::params![map, model_id])?;
-        Ok(())
-    })
-    .await
-}
-
-/// Sets (or clears) a model's upstream path override.
-pub async fn set_model_upstream_path(db: &Db, model_id: i64, path: Option<String>) -> Result<()> {
-    db.call(move |c| {
-        c.execute("UPDATE models SET upstream_path = ?1 WHERE id = ?2", rusqlite::params![path, model_id])?;
         Ok(())
     })
     .await

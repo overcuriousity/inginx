@@ -293,8 +293,6 @@ table.grid td:last-child:has(button), table.grid td:last-child:has(form) { width
    so, which reads as "my edit did not save". */
 .cell-form { display: flex; align-items: center; gap: 0.375rem; }
 .cell-form > button { margin-top: 0; }
-/* The voice map is a list, not a name — it needs the room. */
-.voice-input { max-width: 260px; font-family: var(--font-mono); font-size: var(--text-xs); }
 
 /* Shown once and never again, so it is drawn as something to copy rather than
    as another line of the page: the dashed accent border is the only one in the
@@ -356,8 +354,8 @@ form:has([data-all-models]:checked) .model-picker {
   opacity: 0.45; pointer-events: none;
 }
 
-/* Voice map and upstream path, folded into one cell. Native `<details>`, so
-   the row stays narrow and the fields still work with app.js missing. */
+/* Rarely used settings behind a native `<details>`, so they work without
+   app.js. */
 .advanced > summary {
   cursor: pointer; color: var(--color-fg-muted);
   font-size: var(--text-sm); padding: 0.15rem 0; user-select: none;
