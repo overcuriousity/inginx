@@ -65,6 +65,8 @@ struct BackendQueue {
     waiting: Vec<Waiting>,
     waiters: HashMap<u64, Waiter>,
     ledger: Ledger,
+    /// When each model last lost the GPU to another; see `pick`.
+    lost_at: HashMap<String, u64>,
 }
 
 #[derive(Default)]
@@ -169,23 +171,36 @@ impl Queues {
                 running: b.running,
                 limit: b.limit,
                 usage_ms: &usage,
+                lost_at_ms: &b.lost_at,
                 now_ms: now,
                 deadline_ms: self.cfg.switch_deadline.as_millis() as u64,
             });
             let Some(seq) = chosen else { break };
-            let Some(pos) = b.waiting.iter().position(|w| w.seq == seq) else { break };
-            let w = b.waiting.remove(pos);
-            let Some(waiter) = b.waiters.remove(&seq) else { break };
-            b.running += 1;
-            b.running_model = Some(w.model.clone());
-            b.hot = Some(w.model);
-            inner.waiting_bytes -= waiter.bytes;
-            let slot = Slot { queues: self.clone(), backend_id, key_id: w.key_id, started: Instant::now() };
-            if let Err(slot) = waiter.tx.send(slot) {
-                undelivered.push(slot);
+            match self.dispatch(inner, backend_id, seq, now) {
+                Some(Err(slot)) => undelivered.push(slot),
+                Some(Ok(())) => {}
+                None => break,
             }
         }
         undelivered
+    }
+
+    /// Hands waiter `seq` its slot. `Some(Err(slot))` when its client is
+    /// gone; the caller drops that slot once the lock is released.
+    fn dispatch(self: &Arc<Self>, inner: &mut Inner, backend_id: i64, seq: u64, now: u64) -> Option<Result<(), Slot>> {
+        let b = inner.backends.get_mut(&backend_id)?;
+        let pos = b.waiting.iter().position(|w| w.seq == seq)?;
+        let w = b.waiting.remove(pos);
+        let waiter = b.waiters.remove(&seq)?;
+        b.running += 1;
+        b.running_model = Some(w.model.clone());
+        if let Some(prev) = b.hot.take().filter(|h| *h != w.model) {
+            b.lost_at.insert(prev, now);
+        }
+        b.hot = Some(w.model);
+        inner.waiting_bytes -= waiter.bytes;
+        let slot = Slot { queues: self.clone(), backend_id, key_id: w.key_id, started: Instant::now() };
+        Some(waiter.tx.send(slot))
     }
 
     /// Waits for a slot on `backend_id`, which allows `limit` requests at
@@ -239,6 +254,32 @@ impl Queues {
         };
         drop(guard);
         res
+    }
+
+    /// Applies a changed limit to the requests already waiting. `None` means
+    /// no queue: every waiter goes now, whatever its model.
+    pub fn set_limit(self: &Arc<Self>, backend_id: i64, limit: Option<u32>) {
+        let undelivered = {
+            let mut inner = self.lock();
+            let Some(b) = inner.backends.get_mut(&backend_id) else { return };
+            match limit {
+                Some(n) => {
+                    b.limit = (n as usize).max(1);
+                    self.schedule(&mut inner, backend_id)
+                }
+                None => {
+                    b.limit = usize::MAX;
+                    let mut seqs: Vec<(u64, u64)> = b.waiting.iter().map(|w| (w.arrived_ms, w.seq)).collect();
+                    seqs.sort_unstable();
+                    let now = self.now_ms();
+                    seqs.into_iter()
+                        .filter_map(|(_, seq)| self.dispatch(&mut inner, backend_id, seq, now))
+                        .filter_map(Result::err)
+                        .collect()
+                }
+            }
+        };
+        drop(undelivered);
     }
 
     pub fn loads(&self) -> Vec<BackendLoad> {
@@ -462,5 +503,38 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap(), "light");
         r2.send(()).unwrap();
         r1.send(()).ok();
+    }
+
+    #[tokio::test]
+    async fn cleared_limit_releases_every_waiter() {
+        let q = queues(|_| {});
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_r1, _h1) = waiter(&q, 1, 1, "A", "w1", tx.clone());
+        settle().await;
+        let (_r2, _h2) = waiter(&q, 1, 2, "A", "w2", tx.clone());
+        let (_r3, _h3) = waiter(&q, 1, 3, "B", "w3", tx.clone());
+        settle().await;
+        assert_eq!(rx.try_recv().unwrap(), "w1");
+        q.set_limit(1, None);
+        settle().await;
+        let mut got = vec![rx.try_recv().unwrap(), rx.try_recv().unwrap()];
+        got.sort();
+        assert_eq!(got, ["w2", "w3"]);
+        assert_eq!(q.loads()[0].waiting, 0);
+    }
+
+    #[tokio::test]
+    async fn raised_limit_applies_at_once() {
+        let q = queues(|_| {});
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (_r1, _h1) = waiter(&q, 1, 1, "A", "w1", tx.clone());
+        settle().await;
+        let (_r2, _h2) = waiter(&q, 1, 2, "A", "w2", tx.clone());
+        settle().await;
+        assert_eq!(rx.try_recv().unwrap(), "w1");
+        assert!(rx.try_recv().is_err());
+        q.set_limit(1, Some(2));
+        settle().await;
+        assert_eq!(rx.try_recv().unwrap(), "w2");
     }
 }

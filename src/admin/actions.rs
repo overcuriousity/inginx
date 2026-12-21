@@ -210,7 +210,11 @@ pub async fn set_backend_limit(State(st): State<AppState>, Path(id): Path<i64>, 
         }
     };
     match registry::set_backend_limit(&st.db, id, limit).await {
-        Ok(()) => render_backends(&st, None).await,
+        Ok(()) => {
+            // Requests already waiting follow the new limit now.
+            st.queues.set_limit(id, limit);
+            render_backends(&st, None).await
+        }
         Err(e) => err500(e),
     }
 }

@@ -22,6 +22,8 @@ pub struct Snapshot<'a> {
     pub limit: usize,
     /// Compute time per key over the fairness window.
     pub usage_ms: &'a HashMap<i64, u64>,
+    /// When each model last lost the GPU to another.
+    pub lost_at_ms: &'a HashMap<String, u64>,
     pub now_ms: u64,
     /// How long a model's oldest request may wait before it forces a switch,
     /// and how long any request may wait before age beats usage.
@@ -30,17 +32,24 @@ pub struct Snapshot<'a> {
 
 /// The request to dispatch now, or `None` to keep waiting.
 ///
-/// Stays on the hot model while it has work, unless another model's oldest
-/// request is overdue; then switches to the model waiting longest, but only
-/// once the running requests have finished, so two models never share the
-/// GPU. Within a model, overdue requests go first, then the key with the
-/// least recent compute time.
+/// Stays on the hot model while it has work, unless another model is overdue:
+/// its oldest request has waited a deadline, counted from when it last lost
+/// the GPU if that is later. Then switches to the model waiting longest, but
+/// only once the running requests have finished, so two models never share
+/// the GPU. Within a model, the key with the least recent compute time goes
+/// first.
 pub fn pick(s: &Snapshot) -> Option<u64> {
     if s.running >= s.limit {
         return None;
     }
     let current = if s.running > 0 { s.running_model } else { s.hot };
-    let overdue = |w: &Waiting| s.now_ms.saturating_sub(w.arrived_ms) > s.deadline_ms;
+    // A model's switch clock starts at its oldest request, or when it last
+    // lost the GPU if that is later: a model that just took over keeps it for
+    // a deadline, so two backlogs never swap models on every request.
+    let overdue = |w: &Waiting| {
+        let since = w.arrived_ms.max(s.lost_at_ms.get(&w.model).copied().unwrap_or(0));
+        s.now_ms.saturating_sub(since) > s.deadline_ms
+    };
 
     // Each model's oldest waiting request.
     let mut oldest: HashMap<&str, &Waiting> = HashMap::new();
@@ -61,12 +70,15 @@ pub fn pick(s: &Snapshot) -> Option<u64> {
         return None;
     }
 
-    let candidates = s.waiting.iter().filter(|w| w.model == target);
-    let late = candidates.clone().filter(|w| overdue(w)).min_by_key(|w| (w.arrived_ms, w.seq));
-    let chosen = late.or_else(|| {
-        candidates.min_by_key(|w| (s.usage_ms.get(&w.key_id).copied().unwrap_or(0), w.arrived_ms, w.seq))
-    })?;
-    Some(chosen.seq)
+    // Within the model, the key with the least recent compute time, then
+    // arrival order. Age does not override this: under overload every request
+    // is old, and a key with a backlog would take the GPU. A heavy key is not
+    // starved either: its usage ages out of the window.
+    s.waiting
+        .iter()
+        .filter(|w| w.model == target)
+        .min_by_key(|w| (s.usage_ms.get(&w.key_id).copied().unwrap_or(0), w.arrived_ms, w.seq))
+        .map(|w| w.seq)
 }
 
 #[cfg(test)]
@@ -85,12 +97,22 @@ mod tests {
         running: usize,
         limit: usize,
         usage: HashMap<i64, u64>,
+        lost_at: HashMap<String, u64>,
         now: u64,
     }
 
     impl S {
         fn new(waiting: Vec<Waiting>, hot: Option<&'static str>, now: u64) -> S {
-            S { waiting, hot, running_model: None, running: 0, limit: 1, usage: HashMap::new(), now }
+            S {
+                waiting,
+                hot,
+                running_model: None,
+                running: 0,
+                limit: 1,
+                usage: HashMap::new(),
+                lost_at: HashMap::new(),
+                now,
+            }
         }
         fn pick(&self) -> Option<u64> {
             pick(&Snapshot {
@@ -100,6 +122,7 @@ mod tests {
                 running: self.running,
                 limit: self.limit,
                 usage_ms: &self.usage,
+                lost_at_ms: &self.lost_at,
                 now_ms: self.now,
                 deadline_ms: 30_000,
             })
@@ -118,9 +141,11 @@ mod tests {
 
     #[test]
     fn first_in_line_is_the_oldest_not_the_fairest() {
-        let mut s = S::new(vec![w(1, 1, "B", 0), w(2, 2, "B", 39_000), w(3, 3, "A", 39_500)], Some("A"), 31_000);
+        // B's oldest request (key 1) makes B overdue, though key 2's request
+        // for B is recent; within B, the fairer key then goes first.
+        let mut s = S::new(vec![w(1, 1, "B", 0), w(2, 2, "B", 20_000), w(3, 3, "A", 25_000)], Some("A"), 31_000);
         s.usage.insert(1, 9_000);
-        assert_eq!(s.pick(), Some(1));
+        assert_eq!(s.pick(), Some(2));
     }
 
     #[test]
@@ -137,10 +162,23 @@ mod tests {
     }
 
     #[test]
-    fn age_beats_usage() {
-        let mut s = S::new(vec![w(1, 1, "A", 0), w(2, 2, "A", 31_000)], Some("A"), 31_001);
+    fn heavy_backlog_does_not_starve_a_light_key() {
+        // Everything is long overdue: key 1 queued a backlog, key 2 one request.
+        let mut waiting: Vec<Waiting> = (0..50).map(|i| w(i, 1, "A", i)).collect();
+        waiting.push(w(100, 2, "A", 1_000));
+        let mut s = S::new(waiting, Some("A"), 120_000);
         s.usage.insert(1, 10_000);
-        assert_eq!(s.pick(), Some(1));
+        assert_eq!(s.pick(), Some(100));
+    }
+
+    #[test]
+    fn a_new_hot_model_keeps_the_gpu_for_a_deadline() {
+        // Both backlogs are overdue; B just took over from A at 100 s.
+        let mut s = S::new(vec![w(1, 1, "A", 0), w(2, 1, "B", 10)], Some("B"), 110_000);
+        s.lost_at.insert("A".into(), 100_000);
+        assert_eq!(s.pick(), Some(2), "B keeps the GPU");
+        s.now = 131_000;
+        assert_eq!(s.pick(), Some(1), "A gets it back after the deadline");
     }
 
     #[test]

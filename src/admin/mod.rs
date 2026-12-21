@@ -649,4 +649,18 @@ mod tests {
         let (_, page) = get_page(&app, &format!("/admin/logs/{id}"), &cookie).await;
         assert!(page.contains("Queued 1234 ms"), "{page}");
     }
+
+    #[tokio::test]
+    async fn clearing_a_limit_releases_waiting_requests() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
+        crate::registry::set_backend_limit(&st.db, b, Some(1)).await.unwrap();
+        let _held = st.queues.acquire(b, 1, 1, "m", 0).await.unwrap();
+        let q = st.queues.clone();
+        let waiting = tokio::spawn(async move { q.acquire(b, 1, 2, "m", 0).await.is_ok() });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=", &cookie).await;
+        let served = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;
+        assert!(served.expect("the waiter was released").unwrap());
+    }
 }
