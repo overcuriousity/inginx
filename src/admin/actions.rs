@@ -8,7 +8,7 @@ use axum::{
 };
 
 /// Form parser that tolerates repeated fields (`model_ids` multi-select).
-fn form_fields(body: &[u8]) -> Vec<(String, String)> {
+pub(super) fn form_fields(body: &[u8]) -> Vec<(String, String)> {
     body.split(|&b| b == b'&')
         .filter_map(|pair| {
             let s = std::str::from_utf8(pair).ok()?;
@@ -225,36 +225,6 @@ pub async fn make_default_backend(State(st): State<AppState>, Path(id): Path<i64
     match registry::make_default(&st.db, id).await {
         Ok(()) => render_backends(&st, None).await,
         Err(e) => err500(e),
-    }
-}
-
-pub async fn toggle_model(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    let enabled: Option<bool> = st
-        .db
-        .call(move |c| {
-            Ok(c.query_row("SELECT enabled FROM models WHERE id = ?1", [id], |r| Ok(r.get::<_, i64>(0)? != 0)).ok())
-        })
-        .await
-        .ok()
-        .flatten();
-    let Some(enabled) = enabled else {
-        return (axum::http::StatusCode::NOT_FOUND, "no such model").into_response();
-    };
-    match registry::set_model_enabled(&st.db, id, !enabled).await {
-        Ok(()) => render_backends(&st, None).await,
-        Err(e) => err500(e),
-    }
-}
-
-pub async fn rename_model(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
-    let fields = form_fields(&body);
-    let alias = fields.iter().find(|(k, _)| k == "alias").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
-    if alias.is_empty() {
-        return (axum::http::StatusCode::BAD_REQUEST, "alias is required").into_response();
-    }
-    match registry::set_model_alias(&st.db, id, &alias).await {
-        Ok(()) => render_backends(&st, None).await,
-        Err(e) => render_backends(&st, Some(format!("Rename failed: {e}"))).await,
     }
 }
 

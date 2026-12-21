@@ -3,6 +3,7 @@ pub mod auth;
 pub mod dashboard;
 pub mod logs;
 pub mod pages;
+pub mod routes;
 pub mod tools;
 pub mod usage;
 
@@ -21,8 +22,17 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/backends/{id}/import", post(actions::import_backend))
         .route("/admin/backends/{id}/default", post(actions::make_default_backend))
         .route("/admin/backends/{id}/limit", post(actions::set_backend_limit))
-        .route("/admin/models/{id}/toggle", post(actions::toggle_model))
-        .route("/admin/models/{id}/alias", post(actions::rename_model))
+        .route("/admin/routes", get(routes::routes_page))
+        .route("/admin/models", post(routes::add_model))
+        .route("/admin/models/{id}/alias", post(routes::rename_model))
+        .route("/admin/models/{id}/toggle", post(routes::toggle_model))
+        .route("/admin/models/{id}/route-map", post(routes::set_model_route_map))
+        .route("/admin/models/{id}/delete", post(routes::delete_model))
+        .route("/admin/route-maps", post(routes::create_map))
+        .route("/admin/route-maps/{id}/rename", post(routes::rename_map))
+        .route("/admin/route-maps/{id}/delete", post(routes::delete_map))
+        .route("/admin/route-maps/{id}/rows", post(routes::add_row))
+        .route("/admin/route-rows/{id}/delete", post(routes::delete_row))
         .route("/admin/logs", get(logs::logs_page))
         .route("/admin/logs/{id}", get(logs::log_detail))
         .route("/admin/logs/{id}/download", get(logs::log_download))
