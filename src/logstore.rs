@@ -54,6 +54,8 @@ struct Shared {
     lean_alarm: AtomicBool,
     rejected_dropped: AtomicU64,
     last_drop_warn: AtomicI64,
+    /// Records accepted and not yet written or given up.
+    queued: AtomicUsize,
 }
 
 impl Shared {
@@ -64,9 +66,7 @@ impl Shared {
     /// Reserves `bytes` of the body budget, if they fit.
     fn reserve(&self, bytes: usize) -> bool {
         self.reserved
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
-                cur.checked_add(bytes).filter(|n| *n <= self.budget)
-            })
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| cur.checked_add(bytes).filter(|n| *n <= self.budget))
             .is_ok()
     }
 }
@@ -82,7 +82,10 @@ impl LogWriter {
         let bytes = rec.req_body.len() + rec.resp_body.len();
         if sh.reserve(bytes) {
             match tx.full.send((rec, bytes)) {
-                Ok(()) => return,
+                Ok(()) => {
+                    sh.queued.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
                 Err(e) => {
                     sh.release(bytes);
                     rec = e.0 .0;
@@ -95,7 +98,9 @@ impl LogWriter {
         if n > LEAN_ALARM && !sh.lean_alarm.swap(true, Ordering::SeqCst) {
             tracing::error!("log writer is {n} records behind; bodies are being dropped, usage is kept");
         }
-        if tx.lean.send(rec).is_err() {
+        if tx.lean.send(rec).is_ok() {
+            sh.queued.fetch_add(1, Ordering::SeqCst);
+        } else {
             sh.lean_len.fetch_sub(1, Ordering::SeqCst);
             tracing::error!("log writer stopped, a usage record was lost");
         }
@@ -107,7 +112,9 @@ impl LogWriter {
         let sh = &self.0;
         let guard = sh.senders.read().unwrap_or_else(std::sync::PoisonError::into_inner);
         let Some(tx) = guard.as_ref() else { return };
-        if tx.rejected.try_send(rec).is_err() {
+        if tx.rejected.try_send(rec).is_ok() {
+            sh.queued.fetch_add(1, Ordering::SeqCst);
+        } else {
             let n = sh.rejected_dropped.fetch_add(1, Ordering::SeqCst) + 1;
             let t = now();
             let last = sh.last_drop_warn.load(Ordering::SeqCst);
@@ -118,16 +125,31 @@ impl LogWriter {
         }
     }
 
+    /// Stops accepting records. The writer finishes what is queued and exits;
+    /// `LogDrain::finish` waits for that.
+    pub fn close(&self) {
+        self.0.senders.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
     /// How many rejected-request records were dropped because their queue was full.
     pub fn rejected_dropped(&self) -> u64 {
         self.0.rejected_dropped.load(Ordering::SeqCst)
     }
 }
 
-/// The writer task. Task 5 drains it on shutdown.
+/// The writer task, for waiting on it at shutdown.
 pub struct LogDrain {
-    #[allow(dead_code)]
     handle: tokio::task::JoinHandle<()>,
+    shared: Arc<Shared>,
+}
+
+impl LogDrain {
+    /// Waits up to `timeout` for the writer to write everything queued, after
+    /// `LogWriter::close`. Returns how many records were left unwritten.
+    pub async fn finish(self, timeout: std::time::Duration) -> usize {
+        let _ = tokio::time::timeout(timeout, self.handle).await;
+        self.shared.queued.load(Ordering::SeqCst)
+    }
 }
 
 pub(crate) fn compress(data: &[u8]) -> Vec<u8> {
@@ -337,6 +359,7 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
         lean_alarm: AtomicBool::new(false),
         rejected_dropped: AtomicU64::new(0),
         last_drop_warn: AtomicI64::new(0),
+        queued: AtomicUsize::new(0),
     });
     let sh = shared.clone();
     let mut rx = Receivers { full, lean, rejected };
@@ -348,6 +371,7 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
         loop {
             if pending.is_empty() {
                 let Some(items) = rx.next_batch(&sh).await else { break };
+                let n_items = items.len();
                 // Compressed and parsed before the connection is taken.
                 match tokio::task::spawn_blocking(move || {
                     items.into_iter().map(|(r, dropped, n)| (prepare(r, dropped), n)).collect::<Vec<_>>()
@@ -357,6 +381,7 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
                     Ok(p) => pending = p,
                     Err(e) => {
                         tracing::error!("log preparation failed: {e}");
+                        sh.queued.fetch_sub(n_items, Ordering::SeqCst);
                         continue;
                     }
                 }
@@ -374,13 +399,17 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
                     // The blocking task itself failed; its records are gone.
                     tracing::error!("log writer failed: {e}");
                     reserved.iter().for_each(|n| sh.release(*n));
+                    sh.queued.fetch_sub(reserved.len(), Ordering::SeqCst);
                     continue;
                 }
             };
             for ((p, n), o) in batch.into_iter().zip(reserved).zip(outcomes) {
                 match o {
                     WriteOutcome::Retry => pending.push((p, n)),
-                    WriteOutcome::Written | WriteOutcome::Discarded => sh.release(n),
+                    WriteOutcome::Written | WriteOutcome::Discarded => {
+                        sh.release(n);
+                        sh.queued.fetch_sub(1, Ordering::SeqCst);
+                    }
                 }
             }
             if pending.is_empty() {
@@ -392,7 +421,7 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
             }
         }
     });
-    (LogWriter(shared), LogDrain { handle })
+    (LogWriter(shared.clone()), LogDrain { handle, shared })
 }
 
 /// Deletes request rows older than `max_age_secs`, then oldest-first until the
@@ -950,6 +979,64 @@ pub(crate) mod tests {
         assert!(w.rejected_dropped() >= 1);
         assert!(scalar(&db, "SELECT count(*) FROM requests WHERE status = 401").await <= 10_000 + 64);
         assert_eq!(scalar(&db, "SELECT count(*) FROM requests WHERE id = 'KEYED'").await, 1);
+    }
+
+    /// Holds the log connection until the returned sender fires or drops.
+    async fn hold_log(db: &Db) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = db.clone();
+        let h = tokio::spawn(async move {
+            holder
+                .call_log(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_rx.await.unwrap();
+        (tx, h)
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_the_queues() {
+        let db = testdb().await;
+        let (w, drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        let (release, h) = hold_log(&db).await;
+        for _ in 0..100 {
+            w.send(rec(now()));
+        }
+        w.close();
+        release.send(()).unwrap();
+        h.await.unwrap();
+        assert_eq!(drain.finish(std::time::Duration::from_secs(5)).await, 0);
+        assert_eq!(count(&db).await, 100);
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_an_empty_queue_is_immediate() {
+        let db = testdb().await;
+        let (w, drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        w.close();
+        let t = std::time::Instant::now();
+        assert_eq!(drain.finish(std::time::Duration::from_secs(30)).await, 0);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_what_it_could_not_write() {
+        let db = testdb().await;
+        let (w, drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        let (release, h) = hold_log(&db).await;
+        for _ in 0..10 {
+            w.send(rec(now()));
+        }
+        w.close();
+        assert!(drain.finish(std::time::Duration::from_millis(200)).await > 0);
+        release.send(()).unwrap();
+        h.await.unwrap();
     }
 
     #[tokio::test]
