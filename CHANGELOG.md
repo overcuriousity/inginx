@@ -15,6 +15,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A streaming request whose `stream_options` is not an object no longer drops the connection with a panic; it is forwarded untouched and its usage estimated.
 
 ### Added
+- Every `/v1` response carries `x-request-id`, the id of its log row (`/admin/logs/<id>`), including 401s and errors. The backend receives the same id in place of any the client sent.
 - `log_queue_max_bytes` (default 256 MiB): bodies waiting to be logged. Rows past it are logged without bodies, shown as "Bodies dropped under load" and exported with `bodies_dropped`.
 - A key that reaches exactly one model may leave `model` out; its requests go to that model. A scoped key with several models gets `400 missing_model`, as with OpenAI.
 
