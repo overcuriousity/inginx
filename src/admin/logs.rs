@@ -279,7 +279,7 @@ pub fn render_payload(body: &[u8], download_url: &str) -> Markup {
 }
 
 /// (ts, key_name, model, endpoint, status, latency, ttfb, prompt_tokens,
-/// completion_tokens, usage_source, error, req_headers, resp_headers)
+/// completion_tokens, usage_source, error, req_headers, resp_headers, queue_ms)
 type DetailRow = (
     i64,
     Option<String>,
@@ -294,6 +294,7 @@ type DetailRow = (
     Option<String>,
     String,
     String,
+    Option<u32>,
 );
 
 pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> Response {
@@ -305,7 +306,7 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                 .query_row(
                     "SELECT r.ts, k.name, r.model, r.endpoint, r.status, r.latency_ms, r.ttfb_ms,
                             r.prompt_tokens, r.completion_tokens, r.usage_source, r.error,
-                            COALESCE(r.req_headers, '{}'), COALESCE(r.resp_headers, '{}')
+                            COALESCE(r.req_headers, '{}'), COALESCE(r.resp_headers, '{}'), r.queue_ms
                      FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id WHERE r.id = ?1",
                     [idq],
                     |r| {
@@ -323,6 +324,7 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                             r.get(10)?,
                             r.get(11)?,
                             r.get(12)?,
+                            r.get(13)?,
                         ))
                     },
                 )
@@ -338,7 +340,8 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
         Ok(v) => v,
         Err(e) => return err500(e),
     };
-    let Some((ts, key_name, model, endpoint, status, latency, ttfb, pt, ct, src, error, req_h, resp_h)) = row else {
+    let Some((ts, key_name, model, endpoint, status, latency, ttfb, pt, ct, src, error, req_h, resp_h, queue_ms)) = row
+    else {
         return (StatusCode::NOT_FOUND, "no such request").into_response();
     };
     let bodies = match crate::logstore::get_bodies(&st.db, &id).await {
@@ -354,7 +357,8 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
         div class="measures" {
             div class="measure" { div class="measure-figure" { (status_badge(status)) } div class="measure-sub" { "status" } }
             div class="measure" { div class="measure-figure" { (latency) " ms" } div class="measure-sub" {
-                "latency" @if let Some(t) = ttfb { " (TTFB " (t) " ms)" } } }
+                "latency" @if let Some(t) = ttfb { " (TTFB " (t) " ms)" }
+                @if let Some(q) = queue_ms { " · Queued " (q) " ms" } } }
             div class="measure" { div class="measure-figure" { (pt) " / " (ct) } div class="measure-sub" { "tokens (" (src) ")" } }
             div class="measure" { div class="measure-figure" { (model.clone().unwrap_or_else(|| "—".into())) }
                 div class="measure-sub" { (key_name.clone().unwrap_or_else(|| "—".into())) " · " (fmt_ts(ts)) } }

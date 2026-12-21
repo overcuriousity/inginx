@@ -454,6 +454,20 @@ fn ago(ts: i64) -> String {
     }
 }
 
+/// `Running r of n · Waiting w · Hot model m` for a backend with a
+/// concurrency limit; empty for one without.
+pub(crate) fn queue_load(st: &AppState, b: &crate::registry::Backend) -> Markup {
+    let Some(limit) = b.max_concurrent else { return html! {} };
+    let load = st.queues.loads().into_iter().find(|l| l.backend_id == b.id);
+    let (running, waiting, hot) = load.map_or((0, 0, None), |l| (l.running, l.waiting, l.hot));
+    html! {
+        p class="hint" {
+            "Running " (running) " of " (limit) " · Waiting " (waiting) " · Hot model "
+            (hot.filter(|h| !h.is_empty()).unwrap_or_else(|| "—".into()))
+        }
+    }
+}
+
 pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Result<Markup> {
     let backends = crate::registry::list_backends(&st.db).await?;
     let models = crate::registry::list_models(&st.db).await?;
@@ -500,6 +514,7 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                             value=[b.max_concurrent];
                         button type="submit" class="ghost btn-sm" { "Save" }
                     }
+                    (queue_load(st, b))
                     p class="hint" { "Maximum concurrent requests to this backend; further requests are queued. Empty: unlimited, no queue. Backends sharing one server are scheduled independently." }
                     table class="grid" {
                         thead { tr {

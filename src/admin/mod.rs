@@ -601,4 +601,52 @@ mod tests {
         let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
         assert!(page.contains("Concurrency limit"), "{page}");
     }
+
+    #[tokio::test]
+    async fn backends_page_shows_queue_load() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
+        crate::registry::set_backend_limit(&st.db, b, Some(1)).await.unwrap();
+        let _slot = st.queues.acquire(b, 1, 1, "m-upstream", 0).await.unwrap();
+        let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
+        assert!(page.contains("Running 1 of 1"), "{page}");
+        assert!(page.contains("Waiting 0"), "{page}");
+        assert!(page.contains("m-upstream"), "{page}");
+        let (_, dash) = get_page(&app, "/admin", &cookie).await;
+        assert!(dash.contains("Running 1 of 1"), "{dash}");
+    }
+
+    #[tokio::test]
+    async fn log_detail_shows_queue_time() {
+        let (st, app, cookie) = logged_in().await;
+        let id = ulid::Ulid::generate().to_string();
+        st.log.send(crate::logstore::LogRecord {
+            queue_ms: Some(1234),
+            id: id.clone(),
+            ts: crate::db::now(),
+            key_id: None,
+            model: Some("m".into()),
+            endpoint: "/v1/chat/completions".into(),
+            status: 200,
+            latency_ms: 2000,
+            ttfb_ms: None,
+            usage: crate::metering::Usage::default(),
+            usage_source: "none",
+            error: None,
+            req_headers: "{}".into(),
+            resp_headers: "{}".into(),
+            req_body: Default::default(),
+            resp_body: Default::default(),
+        });
+        for _ in 0..100 {
+            let n: i64 =
+                st.db.call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?)).await.unwrap();
+            if n == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (_, page) = get_page(&app, &format!("/admin/logs/{id}"), &cookie).await;
+        assert!(page.contains("Queued 1234 ms"), "{page}");
+    }
 }

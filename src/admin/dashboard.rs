@@ -174,6 +174,9 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
     let body = html! {
         (range_picker("/admin", r))
         (measures(&totals, Some(health_measure)))
+        @for b in backends.iter().filter(|b| b.max_concurrent.is_some()) {
+            div { strong { (b.name) } " " (super::pages::queue_load(&st, b)) }
+        }
         (charts(&format!("/admin/api/stats?range={}", r.key), r.bucket_secs))
         div class="pair" {
             (breakdown_table("Top models", &top_models, None))
