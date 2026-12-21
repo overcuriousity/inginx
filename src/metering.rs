@@ -280,4 +280,39 @@ mod tests {
         assert_eq!(out, b.to_vec());
         assert!(!injected);
     }
+
+    fn counts(u: Option<Usage>) -> Option<(u32, u32)> {
+        u.map(|u| (u.prompt_tokens, u.completion_tokens))
+    }
+
+    #[test]
+    fn usage_from_native_completion() {
+        let b = br#"{"content":"x","tokens_evaluated":12,"tokens_predicted":5}"#;
+        assert_eq!(counts(extract_usage_json(b)), Some((12, 5)));
+    }
+
+    #[test]
+    fn usage_from_native_timings() {
+        let b = br#"{"timings":{"prompt_n":7,"predicted_n":3}}"#;
+        assert_eq!(counts(extract_usage_json(b)), Some((7, 3)));
+    }
+
+    #[test]
+    fn usage_object_wins_over_native() {
+        let b = br#"{"usage":{"prompt_tokens":1,"completion_tokens":2},"tokens_evaluated":12,"tokens_predicted":5}"#;
+        assert_eq!(counts(extract_usage_json(b)), Some((1, 2)));
+    }
+
+    #[test]
+    fn native_usage_from_last_sse_event() {
+        let raw =
+            b"data: {\"content\":\"a\"}\n\ndata: {\"stop\":true,\"tokens_evaluated\":4,\"tokens_predicted\":9}\n\n";
+        assert_eq!(counts(extract_usage_sse(raw)), Some((4, 9)));
+    }
+
+    #[test]
+    fn earlier_sse_usage_wins_over_later_native_counts() {
+        let raw = b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: {\"tokens_evaluated\":4,\"tokens_predicted\":9}\n\ndata: [DONE]\n\n";
+        assert_eq!(counts(extract_usage_sse(raw)), Some((1, 2)));
+    }
 }

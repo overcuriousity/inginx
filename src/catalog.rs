@@ -136,7 +136,7 @@ impl Catalog {
 mod tests {
     use super::*;
     use crate::db::now;
-    use crate::{keys, registry};
+    use crate::{keys, registry, routes};
 
     #[tokio::test]
     async fn expired_key_is_refused_without_a_rebuild() {
@@ -161,5 +161,49 @@ mod tests {
         assert!(cat.resolve("a").is_none());
         assert!(cat.models_for_key(&key).is_empty());
         assert!(cat.default_backend().is_none());
+    }
+
+    #[tokio::test]
+    async fn suspended_model_is_hidden() {
+        let db = keys::testdb().await;
+        let b = registry::add_backend(&db, "b", "http://x", None, true).await.unwrap();
+        let m = registry::add_model(&db, b, "up", "a").await.unwrap();
+        db.call(move |c| Ok(c.execute("UPDATE models SET suspended = 'x' WHERE id = ?1", [m])?)).await.unwrap();
+        let plain = keys::create(&db, "k", false, &[m], None).await.unwrap();
+        let cat = db.catalog().unwrap();
+        let key = cat.authenticate(&keys::hash_key(&plain), now()).unwrap();
+        assert!(cat.resolve("a").is_none());
+        assert!(cat.models_for_key(&key).is_empty());
+    }
+
+    #[tokio::test]
+    async fn exposed_paths_and_rows() {
+        let db = keys::testdb().await;
+        let id = routes::create_map(&db, "m").await.unwrap();
+        routes::add_row(&db, id, "/v1/systemone", "/systemone").await.unwrap();
+        let cat = db.catalog().unwrap();
+        assert!(cat.is_exposed("/v1/systemone"));
+        assert!(!cat.is_exposed("/v1/other"));
+        assert_eq!(cat.route_rows(id).map(<[_]>::len), Some(1));
+        assert!(cat.route_rows(id + 1).is_none());
+    }
+
+    #[tokio::test]
+    async fn split_alias_takes_slashes_encoding_and_grants() {
+        let db = keys::testdb().await;
+        let b = registry::add_backend(&db, "b", "http://x", None, true).await.unwrap();
+        registry::add_model(&db, b, "u1", "org").await.unwrap();
+        let slash = registry::add_model(&db, b, "u2", "org/whisper").await.unwrap();
+        let colon = registry::add_model(&db, b, "u3", "llama:8b").await.unwrap();
+        let plain = keys::create(&db, "k", false, &[slash, colon], None).await.unwrap();
+        let cat = db.catalog().unwrap();
+        let key = cat.authenticate(&keys::hash_key(&plain), now()).unwrap();
+
+        // `org` is shorter but not granted.
+        assert_eq!(cat.split_alias(&key, "org/whisper/props"), Some(("org/whisper", "props")));
+        assert_eq!(cat.split_alias(&key, "org/whisper"), Some(("org/whisper", "")));
+        assert_eq!(cat.split_alias(&key, "llama%3A8b/a%20b/c"), Some(("llama:8b", "a%20b/c")));
+        assert_eq!(cat.split_alias(&key, "org/props"), None);
+        assert_eq!(cat.split_alias(&key, "org/whisperx"), None);
     }
 }

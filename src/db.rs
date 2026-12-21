@@ -355,4 +355,27 @@ mod tests {
         assert!(db.reload_catalog().await.is_err());
         assert!(db.catalog().is_ok());
     }
+
+    #[tokio::test]
+    async fn old_database_gets_route_and_suspension_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE backends (id INTEGER PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
+                   upstream_api_key TEXT, enabled INTEGER NOT NULL DEFAULT 1, is_default INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE models (id INTEGER PRIMARY KEY, backend_id INTEGER NOT NULL,
+                   upstream_name TEXT NOT NULL, alias TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1);
+                 INSERT INTO backends (name, base_url) VALUES ('b', 'http://x');
+                 INSERT INTO models (backend_id, upstream_name, alias) VALUES (1, 'up', 'a');",
+            )
+            .unwrap();
+        let db = Db::open(&path).unwrap();
+        let m = &crate::registry::list_models(&db).await.unwrap()[0];
+        assert!(!m.manual && m.route_map_id.is_none() && m.suspended.is_none());
+        assert!(crate::registry::list_backends(&db).await.unwrap()[0].listed_models.is_empty());
+        assert!(crate::routes::list_maps(&db).await.unwrap().is_empty());
+        assert!(db.catalog().unwrap().resolve("a").is_some());
+    }
 }

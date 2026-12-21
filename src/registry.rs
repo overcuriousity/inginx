@@ -524,12 +524,23 @@ mod tests {
 
     /// Serves `/models` from a list the test can change between imports.
     async fn mock_upstream(ids: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (url, list, _) = counting_upstream(ids).await;
+        (url, list)
+    }
+
+    /// `mock_upstream` that also counts the requests.
+    async fn counting_upstream(
+        ids: &[&str],
+    ) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
         let list = std::sync::Arc::new(std::sync::Mutex::new(ids.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
         let served = list.clone();
         let app = axum::Router::new().route(
             "/models",
             axum::routing::get(move || {
                 let served = served.clone();
+                counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 async move {
                     let data: Vec<_> =
                         served.lock().unwrap().iter().map(|id| serde_json::json!({ "id": id })).collect();
@@ -540,7 +551,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        (format!("http://{addr}"), list)
+        (format!("http://{addr}"), list, hits)
     }
 
     #[tokio::test]
@@ -674,5 +685,214 @@ mod tests {
         let models = list_models(&db).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].backend_id, on);
+    }
+
+    async fn model(db: &Db, id: i64) -> Model {
+        list_models(db).await.unwrap().into_iter().find(|m| m.id == id).expect("model row")
+    }
+
+    async fn set_base_url(db: &Db, backend_id: i64, url: &str) {
+        let url = url.to_string();
+        db.call(move |c| Ok(c.execute("UPDATE backends SET base_url = ?1 WHERE id = ?2", (url, backend_id))?))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn gone_model_is_suspended_not_deleted() {
+        let db = testdb().await;
+        let (url, list) = mock_upstream(&["a", "b"]).await;
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        sync_models(&db, be).await.unwrap();
+        let b = list_models(&db).await.unwrap()[1].id;
+        let plain = crate::keys::create(&db, "k", false, &[b], None).await.unwrap();
+        let key = crate::keys::authenticate(&db, &plain).await.unwrap().unwrap();
+
+        *list.lock().unwrap() = vec!["a".into()];
+        sync_models(&db, be).await.unwrap();
+        assert_eq!(model(&db, b).await.suspended.as_deref(), Some("backend no longer lists `b`"));
+        assert_eq!(crate::keys::model_ids(&db, key.id).await.unwrap(), vec![b]);
+        assert!(resolve(&db, "b").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_sync_suspends_and_recovery_keeps_grants() {
+        let db = testdb().await;
+        let (url, _) = mock_upstream(&["a"]).await;
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        sync_models(&db, be).await.unwrap();
+        let id = list_models(&db).await.unwrap()[0].id;
+        let map = crate::routes::create_map(&db, "tts").await.unwrap();
+        set_model_route_map(&db, id, Some(map)).await.unwrap();
+        let plain = crate::keys::create(&db, "k", false, &[id], None).await.unwrap();
+        let key = crate::keys::authenticate(&db, &plain).await.unwrap().unwrap();
+
+        set_base_url(&db, be, "http://127.0.0.1:1").await;
+        assert!(sync_models(&db, be).await.is_err());
+        assert!(model(&db, id).await.suspended.unwrap().starts_with("backend unreachable: "));
+
+        set_base_url(&db, be, &url).await;
+        let sync = sync_models(&db, be).await.unwrap();
+        assert_eq!(sync.resumed, vec!["a".to_string()]);
+        let m = model(&db, id).await;
+        assert_eq!((m.suspended, m.route_map_id, m.alias.as_str()), (None, Some(map), "a"));
+        assert_eq!(crate::keys::model_ids(&db, key.id).await.unwrap(), vec![id]);
+        assert!(resolve(&db, "a").await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn manual_rows_survive_and_follow_the_list() {
+        let db = testdb().await;
+        let (url, list) = mock_upstream(&["a"]).await;
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        sync_models(&db, be).await.unwrap();
+        let map = crate::routes::create_map(&db, "tts").await.unwrap();
+        let id = add_manual_model(&db, be, "a", "a-tts", Some(map)).await.unwrap();
+        let other = add_manual_model(&db, be, "a", "a-two", None).await.unwrap();
+        let plain = crate::keys::create(&db, "k", false, &[id], None).await.unwrap();
+        let key = crate::keys::authenticate(&db, &plain).await.unwrap().unwrap();
+
+        // Manual rows are no duplicates, of the synced row or of each other.
+        let sync = sync_models(&db, be).await.unwrap();
+        assert!(sync.is_noop(), "{sync:?}");
+        assert_eq!(list_models(&db).await.unwrap().len(), 3);
+
+        list.lock().unwrap().clear();
+        sync_models(&db, be).await.unwrap();
+        for id in [id, other] {
+            assert_eq!(model(&db, id).await.suspended.as_deref(), Some("backend no longer lists `a`"));
+        }
+
+        *list.lock().unwrap() = vec!["a".into()];
+        let sync = sync_models(&db, be).await.unwrap();
+        assert!(sync.removed.is_empty() && sync.added.is_empty(), "{sync:?}");
+        let m = model(&db, id).await;
+        assert_eq!((m.suspended, m.route_map_id, m.manual), (None, Some(map), true));
+        assert_eq!(model(&db, other).await.suspended, None);
+        assert_eq!(crate::keys::model_ids(&db, key.id).await.unwrap(), vec![id]);
+    }
+
+    /// Sync never creates a manual entry, and a manual one does not stand in
+    /// for the synced entry.
+    #[tokio::test]
+    async fn manual_row_does_not_replace_the_synced_one() {
+        let db = testdb().await;
+        let (url, _) = mock_upstream(&["a"]).await;
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        sync_models(&db, be).await.unwrap();
+        let synced = list_models(&db).await.unwrap()[0].id;
+        add_manual_model(&db, be, "a", "extra", None).await.unwrap();
+        db.call(move |c| Ok(c.execute("DELETE FROM models WHERE id = ?1", [synced])?)).await.unwrap();
+        assert_eq!(sync_models(&db, be).await.unwrap().added, vec!["a".to_string()]);
+        assert_eq!(list_models(&db).await.unwrap().iter().filter(|m| m.manual).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn disabled_model_stays_disabled_after_resuming() {
+        let db = testdb().await;
+        let (url, list) = mock_upstream(&["a"]).await;
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        sync_models(&db, be).await.unwrap();
+        let id = list_models(&db).await.unwrap()[0].id;
+        set_model_enabled(&db, id, false).await.unwrap();
+
+        list.lock().unwrap().clear();
+        sync_models(&db, be).await.unwrap();
+        *list.lock().unwrap() = vec!["a".into()];
+        sync_models(&db, be).await.unwrap();
+        let m = model(&db, id).await;
+        assert!(!m.enabled && m.suspended.is_none());
+        assert!(resolve(&db, "a").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn recheck_asks_only_backends_with_a_suspended_model() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let db = testdb().await;
+        let (url1, list1, hits1) = counting_upstream(&["a"]).await;
+        let (url2, _, hits2) = counting_upstream(&["b"]).await;
+        add_backend(&db, "gpu1", &url1, None, true).await.unwrap();
+        add_backend(&db, "gpu2", &url2, None, false).await.unwrap();
+        sync_all(&db).await;
+        list1.lock().unwrap().clear();
+        sync_all(&db).await;
+        assert_eq!((hits1.load(SeqCst), hits2.load(SeqCst)), (2, 2));
+
+        *list1.lock().unwrap() = vec!["a".into()];
+        sync_suspended(&db).await;
+        assert_eq!((hits1.load(SeqCst), hits2.load(SeqCst)), (3, 2));
+        assert!(list_models(&db).await.unwrap().iter().all(|m| m.suspended.is_none()));
+
+        sync_suspended(&db).await;
+        assert_eq!((hits1.load(SeqCst), hits2.load(SeqCst)), (3, 2), "nothing left to re-check");
+    }
+
+    #[tokio::test]
+    async fn listed_models_stored() {
+        let db = testdb().await;
+        let (url, list) = mock_upstream(&["b", "a", "a"]).await;
+        let other = add_backend(&db, "other", &url, None, false).await.unwrap();
+        add_model(&db, other, "x", "a").await.unwrap();
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        // A clashed name is listed all the same.
+        assert_eq!(sync_models(&db, be).await.unwrap().clashed, vec!["a".to_string()]);
+        assert_eq!(list_backends(&db).await.unwrap()[1].listed_models, ["a", "b"]);
+
+        set_base_url(&db, be, "http://127.0.0.1:1").await;
+        list.lock().unwrap().clear();
+        assert!(sync_models(&db, be).await.is_err());
+        assert_eq!(list_backends(&db).await.unwrap()[1].listed_models, ["a", "b"], "kept on failure");
+    }
+
+    /// A backend that has listed `a` and `b`, without any model rows.
+    async fn listed_backend(db: &Db) -> i64 {
+        let be = add_backend(db, "gpu1", "http://x", None, true).await.unwrap();
+        db.call(move |c| Ok(c.execute(r#"UPDATE backends SET listed_models = '["a","b"]' WHERE id = ?1"#, [be])?))
+            .await
+            .unwrap();
+        be
+    }
+
+    #[tokio::test]
+    async fn manual_model_needs_a_listed_name() {
+        let db = testdb().await;
+        let be = listed_backend(&db).await;
+        assert!(add_manual_model(&db, be, "nope", "x", None).await.is_err());
+        assert!(add_manual_model(&db, be + 1, "a", "x", None).await.is_err());
+        assert!(add_manual_model(&db, be, "a", "x", Some(99)).await.is_err());
+        assert!(list_models(&db).await.unwrap().is_empty());
+        let id = add_manual_model(&db, be, "a", "x", None).await.unwrap();
+        assert!(model(&db, id).await.manual);
+        let err = add_manual_model(&db, be, "b", "x", None).await.unwrap_err();
+        assert_eq!(err.to_string(), "alias already in use");
+    }
+
+    #[tokio::test]
+    async fn two_aliases_one_backend_model() {
+        let db = testdb().await;
+        let be = listed_backend(&db).await;
+        add_manual_model(&db, be, "a", "one", None).await.unwrap();
+        add_manual_model(&db, be, "a", "two", None).await.unwrap();
+        for alias in ["one", "two"] {
+            assert_eq!(resolve(&db, alias).await.unwrap().unwrap().0.upstream_name, "a");
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_only_manual_or_suspended() {
+        let db = testdb().await;
+        let be = listed_backend(&db).await;
+        let synced = add_model(&db, be, "a", "a").await.unwrap();
+        let manual = add_manual_model(&db, be, "b", "m", None).await.unwrap();
+        let plain = crate::keys::create(&db, "k", false, &[synced, manual], None).await.unwrap();
+        let key = crate::keys::authenticate(&db, &plain).await.unwrap().unwrap();
+
+        assert!(delete_model(&db, synced).await.is_err());
+        delete_model(&db, manual).await.unwrap();
+        assert_eq!(crate::keys::model_ids(&db, key.id).await.unwrap(), vec![synced]);
+        db.call(move |c| Ok(c.execute("UPDATE models SET suspended = 'gone' WHERE id = ?1", [synced])?)).await.unwrap();
+        delete_model(&db, synced).await.unwrap();
+        assert!(list_models(&db).await.unwrap().is_empty());
+        assert!(delete_model(&db, synced).await.is_err());
     }
 }

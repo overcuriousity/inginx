@@ -285,3 +285,144 @@ pub async fn delete_row(db: &Db, row_id: i64) -> Result<()> {
     })
     .await
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys::testdb;
+    use crate::registry;
+
+    fn row(exposed: &str, backend: &str) -> RouteRow {
+        RouteRow { id: 0, map_id: 0, exposed: exposed.into(), backend: backend.into() }
+    }
+
+    fn input(path: &str) -> PlanInput<'_> {
+        PlanInput {
+            base_url: "http://h/v1",
+            path,
+            query: None,
+            upstream_model: Some("up"),
+            upstream_rest: None,
+            rows: None,
+            exposed_elsewhere: false,
+        }
+    }
+
+    fn to(url: &str) -> Plan {
+        Plan::Url(url.into())
+    }
+
+    #[test]
+    fn validate_row_rules() {
+        assert!(validate_row("/v1/systemone", "/systemone").is_ok());
+        assert!(validate_row("/v1/decide/*", "/api/decide/*").is_ok());
+        for exposed in ["/admin", "/admin/x", "/v1/models", "v1/x", "", "/a*b", "/*"] {
+            assert!(validate_row(exposed, "/x").is_err(), "{exposed}");
+        }
+        assert!(validate_row("/v1/x", "x").is_err());
+    }
+
+    #[test]
+    fn backend_root_strips_v1() {
+        assert_eq!(backend_root("http://h:1/v1"), "http://h:1");
+        assert_eq!(backend_root("http://h:1"), "http://h:1");
+        assert_eq!(backend_root("http://h:1/api"), "http://h:1/api");
+    }
+
+    #[test]
+    fn most_specific_row_wins() {
+        let rows = [row("/v1/a/*", "/1"), row("/v1/a/b/*", "/2"), row("/v1/a/b/c", "/3")];
+        let hit = |path: &'static str| match_rows(&rows, path).map(|(r, star)| (r.exposed.clone(), star));
+        assert_eq!(hit("/v1/a/b/c"), Some(("/v1/a/b/c".into(), "")));
+        assert_eq!(hit("/v1/a/b/x"), Some(("/v1/a/b/*".into(), "x")));
+        assert_eq!(hit("/v1/a/z/y"), Some(("/v1/a/*".into(), "z/y")));
+        assert_eq!(hit("/v1/q"), None);
+    }
+
+    #[test]
+    fn prefix_row_stops_at_the_segment() {
+        let rows = [row("/v1/decide/*", "/d/*")];
+        assert!(match_rows(&rows, "/v1/decidex").is_none());
+        assert!(match_rows(&rows, "/v1/decide/x").is_some());
+    }
+
+    #[test]
+    fn render_substitutes() {
+        assert_eq!(render_backend("/upstream/{model}/*", "voices", "zonos"), "/upstream/zonos/voices");
+    }
+
+    #[test]
+    fn substitutions_are_not_expanded_again() {
+        assert_eq!(render_backend("/a/{model}/*", "{model}/*", "m"), "/a/m/{model}/*");
+        assert_eq!(render_backend("/a/{model}/*", "x", "m*{model}"), "/a/m%2A%7Bmodel%7D/x");
+        let rows = [row("/x/*", "/y/*")];
+        let i = PlanInput { rows: Some(&rows), ..input("/x/{model}") };
+        assert_eq!(plan(&i), to("http://h/y/{model}"));
+    }
+
+    #[test]
+    fn plan_order() {
+        let rows = [row("/v1/systemone", "/systemone")];
+        let i = PlanInput { rows: Some(&rows), query: Some("x=1"), ..input("/v1/systemone") };
+        assert_eq!(plan(&i), to("http://h/systemone?x=1"));
+        let i = PlanInput { rows: Some(&rows), ..input("/v1/chat/completions") };
+        assert_eq!(plan(&i), to("http://h/v1/chat/completions"));
+        assert_eq!(plan(&input("/infill")), to("http://h/infill"));
+        let i = PlanInput { upstream_rest: Some("props"), ..input("/upstream/alias/props") };
+        assert_eq!(plan(&i), to("http://h/upstream/up/props"));
+
+        let elsewhere = PlanInput { exposed_elsewhere: true, ..input("/foo") };
+        assert_eq!(plan(&elsewhere), Plan::NotThisModel);
+        assert_eq!(plan(&PlanInput { upstream_model: None, ..elsewhere }), Plan::MissingModel);
+        assert_eq!(plan(&input("/foo")), Plan::NotServed);
+    }
+
+    #[test]
+    fn upstream_model_names_are_encoded_per_segment() {
+        for (model, encoded) in [("openai/whisper:q4", "openai/whisper:q4"), ("my model", "my%20model")] {
+            let i =
+                PlanInput { upstream_model: Some(model), upstream_rest: Some("props"), ..input("/upstream/a/props") };
+            assert_eq!(plan(&i), to(&format!("http://h/upstream/{encoded}/props")));
+        }
+    }
+
+    #[test]
+    fn rendered_path_is_safety_checked() {
+        let rows = [row("/x/*", "/y/*")];
+        let i = PlanInput { rows: Some(&rows), ..input("/x/%2e%2e/unload") };
+        assert_eq!(plan(&i), Plan::UnsafePath);
+    }
+
+    #[tokio::test]
+    async fn map_crud_round_trip() {
+        let db = testdb().await;
+        let id = create_map(&db, "tts").await.unwrap();
+        add_row(&db, id, "/v1/systemone", "/systemone").await.unwrap();
+        let second = add_row(&db, id, "/v1/decide/*", "/decide/*").await.unwrap();
+        assert!(add_row(&db, id, "/v1/systemone", "/other").await.is_err());
+        assert!(add_row(&db, id, "/admin/x", "/x").await.is_err());
+        let maps = list_maps(&db).await.unwrap();
+        assert_eq!((maps.len(), maps[0].name.as_str(), maps[0].rows.len()), (1, "tts", 2));
+
+        rename_map(&db, id, "speech").await.unwrap();
+        delete_row(&db, second).await.unwrap();
+        let maps = list_maps(&db).await.unwrap();
+        assert_eq!((maps[0].name.as_str(), maps[0].rows.len()), ("speech", 1));
+    }
+
+    #[tokio::test]
+    async fn deleting_a_map_unassigns_models() {
+        let db = testdb().await;
+        let b = registry::add_backend(&db, "b", "http://x", None, true).await.unwrap();
+        let m = registry::add_model(&db, b, "up", "a").await.unwrap();
+        let id = create_map(&db, "tts").await.unwrap();
+        add_row(&db, id, "/v1/systemone", "/systemone").await.unwrap();
+        registry::set_model_route_map(&db, m, Some(id)).await.unwrap();
+
+        delete_map(&db, id).await.unwrap();
+        assert_eq!(registry::list_models(&db).await.unwrap()[0].route_map_id, None);
+        let rows: i64 =
+            db.call(|c| Ok(c.query_row("SELECT count(*) FROM route_map_rows", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(rows, 0);
+    }
+}
