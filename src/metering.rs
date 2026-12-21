@@ -142,6 +142,17 @@ fn collect_strings(v: &Value, out: &mut String) {
 mod tests {
     use super::*;
 
+    /// The bundled tokenizer must load: if it does not, metering silently
+    /// falls back to `len/4`, which a dependency upgrade could cause unseen.
+    /// The counts pin its behaviour, lookahead pre-tokenizer regex included.
+    #[test]
+    fn bundled_tokenizer_loads_and_counts() {
+        assert!(tokenizer().is_some(), "bundled Qwen3 tokenizer failed to load");
+        assert_eq!(estimate_tokens("Hello, world!"), 4);
+        assert_eq!(estimate_tokens("  leading spaces\n\nand  trailing   "), 8);
+        assert_eq!(estimate_tokens("Grüße, 你好 🦀 fn main() {}"), 13);
+    }
+
     #[test]
     fn estimates_are_sane() {
         let n = estimate_tokens("The quick brown fox jumps over the lazy dog.");

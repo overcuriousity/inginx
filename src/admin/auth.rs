@@ -13,7 +13,7 @@ use axum::{
     routing::{get, post},
     Form, Router,
 };
-use maud::{html, Markup, DOCTYPE};
+use maud::{html, Html as Markup, DOCTYPE};
 use rand::Rng;
 use serde::Deserialize;
 

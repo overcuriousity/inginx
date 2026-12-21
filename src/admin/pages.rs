@@ -7,7 +7,7 @@ use axum::{
     middleware::Next,
     response::{Html, IntoResponse, Response},
 };
-use maud::{html, Markup, DOCTYPE};
+use maud::{html, Html as Markup, DOCTYPE};
 
 /// One Content-Security-Policy for the whole admin. It is strict because it
 /// can be: every script and style is a served, same-origin file, so nothing
