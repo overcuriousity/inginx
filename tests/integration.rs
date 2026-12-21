@@ -1278,3 +1278,77 @@ async fn rewritten_body_is_logged_as_sent() {
     let b = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap();
     assert_eq!(b.req, sent.as_bytes());
 }
+
+/// Run by hand: `cargo test --release --test integration load_keeps_every_usage_row -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn load_keeps_every_usage_row() {
+    const BUDGET: usize = 8 * 1024 * 1024;
+    let mut writer = None;
+    let ctx = setup_with(|st| {
+        let (w, _) = logstore::spawn_writer_with(st.db.clone(), BUDGET);
+        writer = Some(w.clone());
+        st.log = w;
+    })
+    .await;
+    let writer = writer.unwrap();
+
+    // The log connection is busy for the first two seconds of the burst.
+    let held = ctx.db.clone();
+    let holder = tokio::spawn(async move {
+        held.call_log(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    // Under the mock backend's 2 MB default body limit.
+    let pad = "x".repeat(1536 * 1024);
+    let mut tasks = Vec::new();
+    for i in 0..200 {
+        let client = client.clone();
+        let url = format!("http://{}", ctx.inginx);
+        let key = ctx.key.clone();
+        let pad = pad.clone();
+        tasks.push(tokio::spawn(async move {
+            let req = if i % 2 == 0 {
+                client.post(format!("{url}/v1/chat/completions")).json(&serde_json::json!({
+                    "model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]
+                }))
+            } else {
+                client.post(format!("{url}/v1/echo")).json(&serde_json::json!({"model": "m", "pad": pad}))
+            };
+            let resp = req.bearer_auth(&key).send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.bytes().await.unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    holder.await.unwrap();
+
+    for _ in 0..1000 {
+        let n: i64 =
+            ctx.db.call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?)).await.unwrap();
+        if n >= 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (rows, usage): (i64, i64) = ctx
+        .db
+        .call(|c| {
+            Ok((
+                c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?,
+                c.query_row("SELECT sum(n_requests) FROM usage_hourly", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!((rows, usage), (200, 200));
+    assert!(writer.max_reserved_bytes() <= BUDGET, "{}", writer.max_reserved_bytes());
+}

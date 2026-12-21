@@ -50,6 +50,8 @@ struct Shared {
     senders: std::sync::RwLock<Option<Senders>>,
     budget: usize,
     reserved: AtomicUsize,
+    /// High-water mark of `reserved`, for the load test.
+    max_reserved: AtomicUsize,
     lean_len: AtomicUsize,
     lean_alarm: AtomicBool,
     rejected_dropped: AtomicU64,
@@ -67,6 +69,7 @@ impl Shared {
     fn reserve(&self, bytes: usize) -> bool {
         self.reserved
             .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| cur.checked_add(bytes).filter(|n| *n <= self.budget))
+            .map(|prev| self.max_reserved.fetch_max(prev + bytes, Ordering::SeqCst))
             .is_ok()
     }
 }
@@ -129,6 +132,12 @@ impl LogWriter {
     /// `LogDrain::finish` waits for that.
     pub fn close(&self) {
         self.0.senders.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
+    /// The most body bytes ever queued at once. For the load test.
+    #[doc(hidden)]
+    pub fn max_reserved_bytes(&self) -> usize {
+        self.0.max_reserved.load(Ordering::SeqCst)
     }
 
     /// How many rejected-request records were dropped because their queue was full.
@@ -355,6 +364,7 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
         senders: std::sync::RwLock::new(Some(Senders { full: full_tx, lean: lean_tx, rejected: rejected_tx })),
         budget: max_queue_bytes,
         reserved: AtomicUsize::new(0),
+        max_reserved: AtomicUsize::new(0),
         lean_len: AtomicUsize::new(0),
         lean_alarm: AtomicBool::new(false),
         rejected_dropped: AtomicU64::new(0),
