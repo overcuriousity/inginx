@@ -1,4 +1,4 @@
-//! Where a `/v1` request goes, decided in one place.
+//! Which model and backend a request goes to, decided in one place.
 //!
 //! A scoped key reaches the models granted to it and nothing else. The body is
 //! read once here, and the model that is checked against the key's grants is
@@ -17,6 +17,7 @@ pub struct Target {
     /// request, which goes to the default backend.
     pub alias: Option<String>,
     pub upstream_model: Option<String>,
+    pub route_map_id: Option<i64>,
     pub backend: registry::Backend,
     /// The exact bytes to forward.
     pub body: Bytes,
@@ -60,7 +61,7 @@ fn classify(content_type: &str, body: &[u8]) -> Kind {
     Kind::Other
 }
 
-fn not_found(alias: &str) -> Refusal {
+pub fn not_found(alias: &str) -> Refusal {
     Refusal {
         status: StatusCode::NOT_FOUND,
         message: format!("The model `{alias}` does not exist or you do not have access to it."),
@@ -85,7 +86,14 @@ fn invalid_body() -> Refusal {
 }
 
 /// Decides where a request goes, or why it does not go anywhere.
-pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &Bytes) -> anyhow::Result<Result<Target, Refusal>> {
+/// `inject_usage` asks the backend for a usage chunk when the client did not.
+pub async fn route(
+    db: &Db,
+    key: &ApiKey,
+    content_type: &str,
+    body: &Bytes,
+    inject_usage: bool,
+) -> anyhow::Result<Result<Target, Refusal>> {
     let kind = classify(content_type, body);
     let named = match &kind {
         Kind::Json(v) => v.get("model").and_then(|m| m.as_str()).map(String::from),
@@ -117,13 +125,20 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &Bytes) -> a
                 }));
             };
             let (body, usage_injected) = match kind {
-                Kind::Json(mut v) => {
+                Kind::Json(mut v) if inject_usage => {
                     let (changed, injected) = metering::prepare_upstream_json(&mut v, None);
                     (if changed { Bytes::from(serde_json::to_vec(&v)?) } else { body.clone() }, injected)
                 }
                 _ => (body.clone(), false),
             };
-            return Ok(Ok(Target { alias: None, upstream_model: None, backend, body, usage_injected }));
+            return Ok(Ok(Target {
+                alias: None,
+                upstream_model: None,
+                route_map_id: None,
+                backend,
+                body,
+                usage_injected,
+            }));
         }
         None => {
             match kind {
@@ -152,26 +167,69 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &Bytes) -> a
         }
     };
 
-    let upstream = model.upstream_name.clone();
-    let (body, usage_injected) = match kind {
-        Kind::Json(mut v) => {
-            let (_, injected) = metering::prepare_upstream_json(&mut v, Some(&upstream));
-            (Bytes::from(serde_json::to_vec(&v)?), injected)
-        }
-        Kind::Multipart(form) => match form.set(body, "model", &upstream) {
-            Some(b) => (Bytes::from(b), false),
-            None => return Ok(Err(invalid_body())),
-        },
-        // A named model only comes from a JSON or multipart body.
-        Kind::Empty | Kind::BadMultipart | Kind::Other => (body.clone(), false),
+    let Some((body, usage_injected)) = set_model(kind, body, &model.upstream_name, inject_usage)? else {
+        return Ok(Err(invalid_body()));
     };
     Ok(Ok(Target {
         alias: Some(model.alias),
         upstream_model: Some(model.upstream_name),
+        route_map_id: model.route_map_id,
         backend,
         body,
         usage_injected,
     }))
+}
+
+/// `route` for a request whose path names the model. The body is not read.
+pub async fn route_named(db: &Db, key: &ApiKey, alias: &str, body: &Bytes) -> anyhow::Result<Result<Target, Refusal>> {
+    let Some((model, backend)) = registry::resolve(db, alias).await? else {
+        return Ok(Err(not_found(alias)));
+    };
+    if !keys::key_allows_model(db, key, model.id).await? {
+        return Ok(Err(not_found(alias)));
+    }
+    Ok(Ok(Target {
+        alias: Some(model.alias),
+        upstream_model: Some(model.upstream_name),
+        route_map_id: model.route_map_id,
+        backend,
+        body: body.clone(),
+        usage_injected: false,
+    }))
+}
+
+/// Makes the body name `upstream_model`, whatever it named before. For a path
+/// that names the model but is mapped to a backend path that may not.
+pub fn name_model(
+    key: &ApiKey,
+    content_type: &str,
+    body: &Bytes,
+    upstream_model: &str,
+) -> anyhow::Result<Result<Bytes, Refusal>> {
+    let kind = classify(content_type, body);
+    // A scoped key may not send what cannot be checked for a second model.
+    if !key.all_models && matches!(kind, Kind::BadMultipart | Kind::Other) {
+        return Ok(Err(invalid_body()));
+    }
+    Ok(set_model(kind, body, upstream_model, false)?.map(|(b, _)| b).ok_or_else(invalid_body))
+}
+
+/// The body with its model set, and whether usage was injected. `None` if a
+/// multipart body names several models.
+fn set_model(kind: Kind, body: &Bytes, upstream: &str, inject_usage: bool) -> anyhow::Result<Option<(Bytes, bool)>> {
+    Ok(match kind {
+        Kind::Json(mut v) => {
+            let injected = if inject_usage {
+                metering::prepare_upstream_json(&mut v, Some(upstream)).1
+            } else {
+                v["model"] = upstream.into();
+                false
+            };
+            Some((Bytes::from(serde_json::to_vec(&v)?), injected))
+        }
+        Kind::Multipart(form) => form.set(body, "model", upstream).map(|b| (Bytes::from(b), false)),
+        Kind::Empty | Kind::BadMultipart | Kind::Other => Some((body.clone(), false)),
+    })
 }
 
 #[cfg(test)]
@@ -197,14 +255,14 @@ mod tests {
     }
 
     async fn target(db: &Db, key: &ApiKey, ct: &str, body: &[u8]) -> Target {
-        match route(db, key, ct, &Bytes::copy_from_slice(body)).await.unwrap() {
+        match route(db, key, ct, &Bytes::copy_from_slice(body), true).await.unwrap() {
             Ok(t) => t,
             Err(r) => panic!("refused: {} {} {}", r.status, r.code, r.message),
         }
     }
 
     async fn refusal(db: &Db, key: &ApiKey, ct: &str, body: &[u8]) -> Refusal {
-        match route(db, key, ct, &Bytes::copy_from_slice(body)).await.unwrap() {
+        match route(db, key, ct, &Bytes::copy_from_slice(body), true).await.unwrap() {
             Ok(t) => panic!("routed to {:?}", t.alias),
             Err(r) => r,
         }
