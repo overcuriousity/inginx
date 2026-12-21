@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.0] - 2026-12-21
+
 ### Changed
 - Follows manifest v2026.11.3: `AGENTS.md` with deviations, `SECURITY.md`, `THIRD-PARTY-LICENSES`, `config.example.toml`.
 - CI from the manifest template: actions pinned to commit SHAs, cargo-deny, MSRV, shellcheck, static musl builds for x86_64 and aarch64, oc-check.
