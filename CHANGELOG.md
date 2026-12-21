@@ -4,6 +4,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Changed
+- Removing a passkey asks for its name to be typed (`Passkey #3`) in a dialog, and the server checks the name, instead of a browser `confirm()` (manifest INT-02, INT-03).
+- Colours are defined only in `assets/00-tokens.css`; vendored htmx and uPlot moved to `assets/vendor/`. `oc-check` reports no findings and now fails CI instead of only warning.
+
 ## [2026.12.0] - 2026-12-21
 
 ### Changed

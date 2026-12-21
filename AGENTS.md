@@ -28,11 +28,9 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/ma
 | COD-06 | TOML only; no `INGINX__SECTION__KEY` overrides or `*_FILE` secrets. | Not aligned yet. | planned |
 | OPS-08 | `install.sh` downloads from the network and has no `--archive` mode or update/rollback. | Not aligned yet. | planned |
 | OPS-12 | No `check-config` subcommand. | Not aligned yet. | planned |
-| VIS-06 | Literal colours in `assets/app.css` instead of a token file. | Re-skin pending. | planned |
 | VIS-13 | Inter instead of Atkinson Hyperlegible Next. | Re-skin pending. | planned |
 | VIS-17 | Root font size is `16px`. | Re-skin pending. | planned |
 | VIS-02 | No contrast unit test. | Re-skin pending. | planned |
-| INT-03 | `window.confirm()` through `data-confirm` (`assets/app.js`). | Not aligned yet. | planned |
 | COD-02 | Long narrating comments in places (`src/ratelimit.rs`, `src/admin/pages.rs`). | Not trimmed yet. | planned |
 
 ## Layout
