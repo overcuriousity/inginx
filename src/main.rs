@@ -38,6 +38,7 @@ async fn main() -> Result<()> {
         .init();
 
     let db = db::Db::open(&cfg.db_path)?;
+    db::spawn_catalog_reload(db.clone(), std::time::Duration::from_secs(30));
     let log = logstore::spawn_writer(db.clone());
     logstore::spawn_pruner(db.clone());
     if cfg.model_sync_interval_secs > 0 {

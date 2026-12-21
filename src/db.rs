@@ -18,6 +18,34 @@ pub struct Db {
     conn: Arc<Mutex<Connection>>,
     catalog: Arc<RwLock<Arc<Catalog>>>,
     dirty: Arc<AtomicBool>,
+    /// Set when a write was committed but the catalog could not be rebuilt
+    /// from it. While set, `catalog()` refuses: serving the old snapshot could
+    /// let a just-revoked key in.
+    stale: Arc<AtomicBool>,
+    fail_next: Arc<AtomicBool>,
+}
+
+/// Returned by `Db::catalog` while the snapshot is known to be out of date.
+#[derive(Debug)]
+pub struct CatalogUnavailable;
+
+impl std::fmt::Display for CatalogUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the key and model catalog is out of date and could not be rebuilt")
+    }
+}
+
+impl std::error::Error for CatalogUnavailable {}
+
+/// Rebuilds the catalog every `every`, for edits made to the database file
+/// outside inginx, which the update hook cannot see.
+pub fn spawn_catalog_reload(db: Db, every: std::time::Duration) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            let _ = db.reload_catalog().await;
+        }
+    });
 }
 
 /// Tables the catalog is built from.
@@ -142,16 +170,54 @@ impl Db {
                 flag.store(true, Ordering::SeqCst);
             }
         }))?;
-        Ok(Db { conn: Arc::new(Mutex::new(conn)), catalog: Arc::new(RwLock::new(Arc::new(catalog))), dirty })
+        Ok(Db {
+            conn: Arc::new(Mutex::new(conn)),
+            catalog: Arc::new(RwLock::new(Arc::new(catalog))),
+            dirty,
+            stale: Arc::new(AtomicBool::new(false)),
+            fail_next: Arc::new(AtomicBool::new(false)),
+        })
     }
 
-    /// The current snapshot. Never touches SQLite.
+    /// The current snapshot. Never touches SQLite. Fails with
+    /// `CatalogUnavailable` while a committed write has not reached it.
     pub fn catalog(&self) -> Result<Arc<Catalog>> {
+        if self.stale.load(Ordering::SeqCst) {
+            return Err(CatalogUnavailable.into());
+        }
         Ok(self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
     }
 
-    fn swap_catalog(&self, cat: Catalog) {
+    /// Makes the next catalog rebuild fail. For tests of the fail-closed path.
+    #[doc(hidden)]
+    pub fn fail_next_rebuild(&self) {
+        self.fail_next.store(true, Ordering::SeqCst);
+    }
+
+    fn rebuild(&self, conn: &Connection) -> Result<()> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("catalog rebuild failed (simulated)");
+        }
+        let cat = Catalog::load(conn)?;
         *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(cat);
+        self.stale.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Rebuilds the catalog from the database. Success clears a stale
+    /// catalog; failure is logged and changes nothing, so a failed periodic
+    /// reload with nothing new to apply never refuses requests.
+    pub async fn reload_catalog(&self) -> Result<()> {
+        let db = self.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let conn = db.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            db.rebuild(&conn)
+        })
+        .await?;
+        if let Err(e) = &res {
+            tracing::error!("catalog reload failed: {e:#}");
+        }
+        res
     }
 
     pub async fn call<T, F>(&self, f: F) -> Result<T>
@@ -163,11 +229,12 @@ impl Db {
         tokio::task::spawn_blocking(move || {
             let mut conn = db.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             let out = f(&mut conn);
-            if db.dirty.swap(false, Ordering::SeqCst) {
-                match Catalog::load(&conn) {
-                    Ok(cat) => db.swap_catalog(cat),
-                    Err(e) => {
-                        db.dirty.store(true, Ordering::SeqCst);
+            let wrote = db.dirty.swap(false, Ordering::SeqCst);
+            if wrote || db.stale.load(Ordering::SeqCst) {
+                if let Err(e) = db.rebuild(&conn) {
+                    db.stale.store(true, Ordering::SeqCst);
+                    tracing::error!("catalog rebuild failed, refusing API requests until it succeeds: {e:#}");
+                    if wrote {
                         out?;
                         return Err(e.context("rebuilding the key and model catalog"));
                     }
@@ -191,5 +258,32 @@ mod tests {
         assert_eq!(n, 0);
         // migrations are idempotent
         let _db2 = Db::open(&dir.path().join("t.db")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn rolled_back_write_leaves_catalog_alone() {
+        let db = crate::keys::testdb().await;
+        let res = db
+            .call::<(), _>(|c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "INSERT INTO api_keys (name, key_hash, key_prefix, all_models, created_at)
+                     VALUES ('x', 'h', 'p', 1, 0)",
+                    [],
+                )?;
+                anyhow::bail!("boom")
+            })
+            .await;
+        assert!(res.is_err());
+        let cat = db.catalog().unwrap();
+        assert!(cat.authenticate("h", now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_periodic_reload_does_not_refuse_requests() {
+        let db = crate::keys::testdb().await;
+        db.fail_next_rebuild();
+        assert!(db.reload_catalog().await.is_err());
+        assert!(db.catalog().is_ok());
     }
 }

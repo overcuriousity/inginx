@@ -1192,3 +1192,42 @@ async fn unfiltered_and_cascading_deletes_reach_the_catalog() {
     ctx.db.call(move |c| Ok(c.execute("DELETE FROM models WHERE id = ?1", [other.id])?)).await.unwrap();
     assert_eq!(chat_status(&ctx, &ctx.key, "other").await, 404);
 }
+
+#[tokio::test]
+async fn failed_rebuild_after_a_write_fails_closed() {
+    let ctx = setup().await;
+    let b = keys::create(&ctx.db, "b", true, &[], None).await.unwrap();
+    let a_id = key_id(&ctx.db, &ctx.key).await;
+    ctx.db.fail_next_rebuild();
+    assert!(keys::revoke(&ctx.db, a_id).await.is_err());
+
+    let resp =
+        reqwest::Client::new().get(format!("http://{}/v1/models", ctx.inginx)).bearer_auth(&b).send().await.unwrap();
+    assert_eq!(resp.status(), 503);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "catalog_unavailable");
+    assert_eq!(v["error"]["message"], "The proxy's key and model list could not be refreshed; try again shortly.");
+
+    ctx.db.reload_catalog().await.unwrap();
+    assert_eq!(chat_status(&ctx, &b, "m").await, 200);
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 401);
+}
+
+#[tokio::test]
+async fn out_of_band_edits_are_picked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let db = Db::open(&path).unwrap();
+    let plain = keys::create(&db, "k", true, &[], None).await.unwrap();
+    let hash = keys::hash_key(&plain);
+    inginx::db::spawn_catalog_reload(db.clone(), std::time::Duration::from_millis(50));
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute("UPDATE api_keys SET revoked_at = 1 WHERE key_hash = ?1", [&hash]).unwrap();
+    for _ in 0..40 {
+        if keys::authenticate(&db, &plain).await.unwrap().is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("an out-of-band revocation was never picked up");
+}

@@ -86,6 +86,11 @@ pub fn router(state: AppState) -> Router {
 /// the body. See the note in `router` for why this is a layer and not a step
 /// inside `proxy_handler`.
 async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    // A write reached the database but not the in-memory catalog: the old
+    // snapshot might still let a revoked key in, so nobody is let in.
+    if let Err(e) = st.db.catalog() {
+        return lookup_failed(&e);
+    }
     let ip = client_ip(
         req.headers(),
         PeerAddr(req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|ci| ci.0)),
@@ -121,7 +126,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
         }
         Err(e) => {
             tracing::error!("auth failure: {e}");
-            openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
+            lookup_failed(&e)
         }
     }
 }
@@ -149,6 +154,18 @@ fn log_auth_failure(st: &AppState, endpoint: String, req_headers: String, error:
         req_body: Vec::new(),
         resp_body: Vec::new(),
     });
+}
+
+/// 503 while the catalog is stale, 500 for anything else.
+fn lookup_failed(e: &anyhow::Error) -> Response {
+    if e.is::<crate::db::CatalogUnavailable>() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The proxy's key and model list could not be refreshed; try again shortly.",
+            "catalog_unavailable",
+        );
+    }
+    openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
 }
 
 pub fn openai_error(status: StatusCode, msg: &str, code: &str) -> Response {
@@ -231,7 +248,7 @@ async fn models_handler(State(st): State<AppState>, Extension(key): Extension<Ap
         .into_response(),
         Err(e) => {
             tracing::error!("models query failed: {e}");
-            openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
+            lookup_failed(&e)
         }
     }
 }
@@ -559,7 +576,7 @@ pub async fn proxy_handler(
         Ok(Err(refusal)) => return openai_error(refusal.status, &refusal.message, refusal.code),
         Err(e) => {
             tracing::error!("routing failed: {e}");
-            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
+            return lookup_failed(&e);
         }
     };
     let route::Target {
