@@ -1,6 +1,6 @@
 # Changelog
 
-All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are CalVer `YYYY.M.N` from the next release on.
+All notable changes are documented here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions are CalVer `YYYY.M.N`.
 
 ## [Unreleased]
 
@@ -16,8 +16,17 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A key that reaches exactly one model may leave `model` out; its requests go to that model. A scoped key with several models gets `400 missing_model`, as with OpenAI.
 
 ### Changed
+- Releases are cut by pushing a `vYYYY.M.N` tag, never on every push.
+- Releases carry static musl binaries for x86_64 and aarch64, offline bundles (systemd unit, nginx template, example config) with `SHA256SUMS`, a vendored source archive and build-provenance attestations. `install.sh` supports aarch64.
+- `examples/inginx.service` moved to `deploy/inginx.service`.
 - Removing a passkey asks for its name to be typed (`Passkey #3`) in a dialog, and the server checks the name, instead of a browser `confirm()` (manifest INT-02, INT-03).
 - Colours are defined only in `assets/00-tokens.css`; vendored htmx and uPlot moved to `assets/vendor/`. `oc-check` reports no findings and now fails CI instead of only warning.
+
+### Added
+- `AIRGAP.md`: installing from an offline bundle.
+
+### Removed
+- The rolling `nightly` release and `INGINX_CHANNEL`.
 
 ## [2026.12.0] - 2026-12-21
 
