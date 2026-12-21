@@ -41,7 +41,7 @@ pub struct Model {
     pub upstream_path: Option<String>,
 }
 
-fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
+pub(crate) fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
     Ok(Backend {
         id: r.get(0)?,
         name: r.get(1)?,
@@ -54,9 +54,10 @@ fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
     })
 }
 
-const BACKEND_COLS: &str = "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, last_sync_error";
+pub(crate) const BACKEND_COLS: &str =
+    "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, last_sync_error";
 
-fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
+pub(crate) fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
     Ok(Model {
         id: r.get(0)?,
         backend_id: r.get(1)?,
@@ -69,7 +70,8 @@ fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
     })
 }
 
-const MODEL_COLS: &str = "id, backend_id, upstream_name, alias, enabled, voice_map, created_at, upstream_path";
+pub(crate) const MODEL_COLS: &str =
+    "id, backend_id, upstream_name, alias, enabled, voice_map, created_at, upstream_path";
 
 pub async fn add_backend(
     db: &Db,
@@ -127,63 +129,11 @@ pub async fn add_model(db: &Db, backend_id: i64, upstream_name: &str, alias: &st
 }
 
 pub async fn resolve(db: &Db, alias: &str) -> Result<Option<(Model, Backend)>> {
-    let alias = alias.to_string();
-    db.call(move |c| {
-        let mut stmt = c.prepare(
-            "SELECT m.id, m.backend_id, m.upstream_name, m.alias, m.enabled,
-                    m.voice_map, m.created_at, m.upstream_path,
-                    b.id, b.name, b.base_url, b.upstream_api_key, b.enabled, b.is_default,
-                    b.last_sync_at, b.last_sync_error
-             FROM models m JOIN backends b ON b.id = m.backend_id
-             WHERE m.alias = ?1 AND m.enabled = 1 AND b.enabled = 1",
-        )?;
-        let row = stmt
-            .query_row([alias], |r| {
-                Ok((
-                    Model {
-                        id: r.get(0)?,
-                        backend_id: r.get(1)?,
-                        upstream_name: r.get(2)?,
-                        alias: r.get(3)?,
-                        enabled: r.get::<_, i64>(4)? != 0,
-                        voice_map: r.get(5)?,
-                        created_at: r.get(6)?,
-                        upstream_path: r.get(7)?,
-                    },
-                    Backend {
-                        id: r.get(8)?,
-                        name: r.get(9)?,
-                        base_url: r.get(10)?,
-                        upstream_api_key: r.get(11)?,
-                        enabled: r.get::<_, i64>(12)? != 0,
-                        is_default: r.get::<_, i64>(13)? != 0,
-                        last_sync_at: r.get(14)?,
-                        last_sync_error: r.get(15)?,
-                    },
-                ))
-            })
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                e => Err(e),
-            })?;
-        Ok(row)
-    })
-    .await
+    Ok(db.catalog()?.resolve(alias))
 }
 
 pub async fn default_backend(db: &Db) -> Result<Option<Backend>> {
-    db.call(move |c| {
-        let mut stmt = c.prepare(&format!(
-            "SELECT {BACKEND_COLS} FROM backends WHERE enabled = 1 ORDER BY is_default DESC, id ASC LIMIT 1"
-        ))?;
-        let b = stmt.query_row([], backend_from_row).map(Some).or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })?;
-        Ok(b)
-    })
-    .await
+    Ok(db.catalog()?.default_backend())
 }
 
 pub async fn list_backends(db: &Db) -> Result<Vec<Backend>> {
@@ -205,33 +155,7 @@ pub async fn list_models(db: &Db) -> Result<Vec<Model>> {
 }
 
 pub async fn models_for_key(db: &Db, key: &ApiKey) -> Result<Vec<Model>> {
-    let all = key.all_models;
-    let key_id = key.id;
-    db.call(move |c| {
-        let sql = if all {
-            format!(
-                "SELECT {MODEL_COLS} FROM models m
-                 WHERE enabled = 1 AND EXISTS
-                   (SELECT 1 FROM backends b WHERE b.id = m.backend_id AND b.enabled = 1)
-                 ORDER BY alias"
-            )
-        } else {
-            "SELECT m.id, m.backend_id, m.upstream_name, m.alias, m.enabled,
-                    m.voice_map, m.created_at, m.upstream_path FROM models m
-             JOIN key_models km ON km.model_id = m.id AND km.key_id = ?1
-             JOIN backends b ON b.id = m.backend_id AND b.enabled = 1
-             WHERE m.enabled = 1 ORDER BY m.alias"
-                .to_string()
-        };
-        let mut stmt = c.prepare(&sql)?;
-        let rows = if all {
-            stmt.query_map([], model_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
-        } else {
-            stmt.query_map([key_id], model_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?
-        };
-        Ok(rows)
-    })
-    .await
+    Ok(db.catalog()?.models_for_key(key))
 }
 
 pub async fn set_model_enabled(db: &Db, model_id: i64, enabled: bool) -> Result<()> {

@@ -1102,3 +1102,93 @@ async fn dot_segments_cannot_leave_the_backend_base_path() {
         assert_eq!(status, 400, "{path} must be refused, not forwarded to the backend's root");
     }
 }
+
+async fn key_id(db: &Db, plain: &str) -> i64 {
+    let hash = keys::hash_key(plain);
+    db.call(move |c| Ok(c.query_row("SELECT id FROM api_keys WHERE key_hash = ?1", [hash], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+async fn chat_status(ctx: &Ctx, key: &str, model: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(key)
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&serde_json::json!({"model": model, "messages": []}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Holds the main connection until the returned sender is dropped or sent to.
+async fn hold_main_connection(db: &Db) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let db = db.clone();
+    let h = tokio::spawn(async move {
+        db.call(move |_| {
+            let _ = held_tx.send(());
+            let _ = rx.recv();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+    held_rx.await.unwrap();
+    (tx, h)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_does_not_wait_on_the_main_connection() {
+    let ctx = setup().await;
+    let (release, h) = hold_main_connection(&ctx.db).await;
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 200);
+    release.send(()).unwrap();
+    h.await.unwrap();
+}
+
+#[tokio::test]
+async fn revocation_applies_to_the_next_request() {
+    let ctx = setup().await;
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 200);
+    keys::revoke(&ctx.db, key_id(&ctx.db, &ctx.key).await).await.unwrap();
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 401);
+}
+
+#[tokio::test]
+async fn narrowing_a_grant_applies_to_the_next_request() {
+    let ctx = setup().await;
+    add_other_model(&ctx).await;
+    let key = scoped_key(&ctx, &["m", "other"]).await;
+    assert_eq!(chat_status(&ctx, &key, "m").await, 200);
+    let other = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == "other").unwrap();
+    keys::set_models(&ctx.db, key_id(&ctx.db, &key).await, false, &[other.id]).await.unwrap();
+    assert_eq!(chat_status(&ctx, &key, "m").await, 404);
+}
+
+#[tokio::test]
+async fn disabling_a_model_applies_to_the_next_request() {
+    let ctx = setup().await;
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 200);
+    let m = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == "m").unwrap();
+    registry::set_model_enabled(&ctx.db, m.id, false).await.unwrap();
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 404);
+}
+
+#[tokio::test]
+async fn unfiltered_and_cascading_deletes_reach_the_catalog() {
+    let ctx = setup().await;
+    add_other_model(&ctx).await;
+    let key = scoped_key(&ctx, &["m"]).await;
+    assert_eq!(chat_status(&ctx, &key, "m").await, 200);
+    ctx.db.call(|c| Ok(c.execute("DELETE FROM key_models", [])?)).await.unwrap();
+    assert_eq!(chat_status(&ctx, &key, "m").await, 404);
+
+    assert_eq!(chat_status(&ctx, &ctx.key, "other").await, 200);
+    let other = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == "other").unwrap();
+    ctx.db.call(move |c| Ok(c.execute("DELETE FROM models WHERE id = ?1", [other.id])?)).await.unwrap();
+    assert_eq!(chat_status(&ctx, &ctx.key, "other").await, 404);
+}

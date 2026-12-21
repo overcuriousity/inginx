@@ -1,0 +1,130 @@
+//! Everything a request needs to be authenticated and routed, held in memory.
+//!
+//! A `Catalog` is immutable. `Db` rebuilds it whenever a write touches keys,
+//! grants, models or backends, and swaps it in before that write returns, so
+//! a request never waits on SQLite and a revoked key never works again.
+
+use crate::keys::ApiKey;
+use crate::registry::{backend_from_row, model_from_row, Backend, Model, BACKEND_COLS, MODEL_COLS};
+use anyhow::Result;
+use rusqlite::Connection;
+use std::collections::{HashMap, HashSet};
+
+struct StoredKey {
+    key: ApiKey,
+    expires_at: Option<i64>,
+}
+
+#[derive(Default)]
+pub struct Catalog {
+    /// Non-revoked keys by SHA-256 hash. Expiry is checked per request.
+    keys: HashMap<String, StoredKey>,
+    /// Enabled models on enabled backends, by alias.
+    models: HashMap<String, (Model, Backend)>,
+    default_backend: Option<Backend>,
+    grants: HashMap<i64, HashSet<i64>>,
+}
+
+impl Catalog {
+    pub fn load(c: &Connection) -> Result<Catalog> {
+        let mut cat = Catalog::default();
+
+        let mut stmt =
+            c.prepare("SELECT key_hash, id, name, all_models, expires_at FROM api_keys WHERE revoked_at IS NULL")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                StoredKey {
+                    key: ApiKey { id: r.get(1)?, name: r.get(2)?, all_models: r.get::<_, i64>(3)? != 0 },
+                    expires_at: r.get(4)?,
+                },
+            ))
+        })?;
+        for row in rows {
+            let (hash, k) = row?;
+            cat.keys.insert(hash, k);
+        }
+
+        let mut stmt = c.prepare(&format!(
+            "SELECT {BACKEND_COLS} FROM backends WHERE enabled = 1 ORDER BY is_default DESC, id ASC"
+        ))?;
+        let backends = stmt.query_map([], backend_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        cat.default_backend = backends.first().cloned();
+        let by_id: HashMap<i64, Backend> = backends.into_iter().map(|b| (b.id, b)).collect();
+
+        let mut stmt = c.prepare(&format!("SELECT {MODEL_COLS} FROM models WHERE enabled = 1"))?;
+        for m in stmt.query_map([], model_from_row)? {
+            let m = m?;
+            if let Some(b) = by_id.get(&m.backend_id) {
+                cat.models.insert(m.alias.clone(), (m, b.clone()));
+            }
+        }
+
+        let mut stmt = c.prepare("SELECT key_id, model_id FROM key_models")?;
+        for g in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
+            let (k, m) = g?;
+            cat.grants.entry(k).or_default().insert(m);
+        }
+        Ok(cat)
+    }
+
+    pub fn authenticate(&self, key_hash: &str, now: i64) -> Option<ApiKey> {
+        let k = self.keys.get(key_hash)?;
+        match k.expires_at {
+            Some(t) if t <= now => None,
+            _ => Some(k.key.clone()),
+        }
+    }
+
+    pub fn resolve(&self, alias: &str) -> Option<(Model, Backend)> {
+        self.models.get(alias).cloned()
+    }
+
+    pub fn default_backend(&self) -> Option<Backend> {
+        self.default_backend.clone()
+    }
+
+    pub fn allows(&self, key: &ApiKey, model_id: i64) -> bool {
+        key.all_models || self.grants.get(&key.id).is_some_and(|g| g.contains(&model_id))
+    }
+
+    /// Sorted by alias, as `/v1/models` lists them.
+    pub fn models_for_key(&self, key: &ApiKey) -> Vec<Model> {
+        let mut out: Vec<Model> =
+            self.models.values().filter(|(m, _)| self.allows(key, m.id)).map(|(m, _)| m.clone()).collect();
+        out.sort_by(|a, b| a.alias.cmp(&b.alias));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::now;
+    use crate::{keys, registry};
+
+    #[tokio::test]
+    async fn expired_key_is_refused_without_a_rebuild() {
+        let db = keys::testdb().await;
+        let t = now();
+        let plain = keys::create(&db, "k", true, &[], Some(t + 2)).await.unwrap();
+        let cat = db.call(|c| Catalog::load(c)).await.unwrap();
+        let hash = keys::hash_key(&plain);
+        assert!(cat.authenticate(&hash, t).is_some());
+        assert!(cat.authenticate(&hash, t + 3).is_none());
+    }
+
+    #[tokio::test]
+    async fn disabled_backend_hides_its_models() {
+        let db = keys::testdb().await;
+        let b = registry::add_backend(&db, "b", "http://x", None, true).await.unwrap();
+        registry::add_model(&db, b, "up", "a").await.unwrap();
+        db.call(move |c| Ok(c.execute("UPDATE backends SET enabled = 0 WHERE id = ?1", [b])?)).await.unwrap();
+        let plain = keys::create(&db, "k", true, &[], None).await.unwrap();
+        let cat = db.call(|c| Catalog::load(c)).await.unwrap();
+        let key = cat.authenticate(&keys::hash_key(&plain), now()).unwrap();
+        assert!(cat.resolve("a").is_none());
+        assert!(cat.models_for_key(&key).is_empty());
+        assert!(cat.default_backend().is_none());
+    }
+}

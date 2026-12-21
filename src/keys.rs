@@ -81,25 +81,7 @@ pub async fn create(
 }
 
 pub async fn authenticate(db: &Db, bearer: &str) -> Result<Option<ApiKey>> {
-    let hash = hash_key(bearer);
-    db.call(move |c| {
-        let mut stmt = c.prepare(
-            "SELECT id, name, all_models FROM api_keys
-             WHERE key_hash = ?1 AND revoked_at IS NULL
-               AND (expires_at IS NULL OR expires_at > ?2)",
-        )?;
-        let key = stmt
-            .query_row(rusqlite::params![hash, now()], |r| {
-                Ok(ApiKey { id: r.get(0)?, name: r.get(1)?, all_models: r.get::<_, i64>(2)? != 0 })
-            })
-            .map(Some)
-            .or_else(|e| match e {
-                rusqlite::Error::QueryReturnedNoRows => Ok(None),
-                e => Err(e),
-            })?;
-        Ok(key)
-    })
-    .await
+    Ok(db.catalog()?.authenticate(&hash_key(bearer), now()))
 }
 
 pub async fn revoke(db: &Db, id: i64) -> Result<()> {
@@ -181,19 +163,7 @@ pub async fn set_models(db: &Db, key_id: i64, all_models: bool, model_ids: &[i64
 }
 
 pub async fn key_allows_model(db: &Db, key: &ApiKey, model_id: i64) -> Result<bool> {
-    if key.all_models {
-        return Ok(true);
-    }
-    let key_id = key.id;
-    db.call(move |c| {
-        let n: i64 = c.query_row(
-            "SELECT count(*) FROM key_models WHERE key_id = ?1 AND model_id = ?2",
-            rusqlite::params![key_id, model_id],
-            |r| r.get(0),
-        )?;
-        Ok(n > 0)
-    })
-    .await
+    Ok(db.catalog()?.allows(key, model_id))
 }
 
 #[cfg(test)]

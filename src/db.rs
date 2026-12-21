@@ -1,12 +1,35 @@
+use crate::catalog::Catalog;
 use anyhow::Result;
 use rusqlite::Connection;
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
 };
 
+/// The SQLite connection, plus the in-memory `Catalog` that auth and routing
+/// read instead of it. An update hook marks the catalog dirty whenever a row
+/// it is built from changes; `call` rebuilds it before returning, so a write
+/// made through inginx is in effect for the very next request.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    catalog: Arc<RwLock<Arc<Catalog>>>,
+    dirty: Arc<AtomicBool>,
+}
+
+/// Tables the catalog is built from.
+const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends"];
+
+fn open_conn(path: &Path) -> Result<Connection> {
+    let conn = Connection::open(path)?;
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
 
 pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -108,12 +131,27 @@ fn add_missing_columns(conn: &Connection) -> Result<()> {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let mut conn = open_conn(path)?;
         conn.execute_batch(SCHEMA)?;
         add_missing_columns(&conn)?;
-        Ok(Db(Arc::new(Mutex::new(conn))))
+        let catalog = Catalog::load(&conn)?;
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = dirty.clone();
+        conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+            if CATALOG_TABLES.contains(&table) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }))?;
+        Ok(Db { conn: Arc::new(Mutex::new(conn)), catalog: Arc::new(RwLock::new(Arc::new(catalog))), dirty })
+    }
+
+    /// The current snapshot. Never touches SQLite.
+    pub fn catalog(&self) -> Result<Arc<Catalog>> {
+        Ok(self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
+    }
+
+    fn swap_catalog(&self, cat: Catalog) {
+        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(cat);
     }
 
     pub async fn call<T, F>(&self, f: F) -> Result<T>
@@ -121,10 +159,21 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
-        let db = self.0.clone();
+        let db = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            f(&mut conn)
+            let mut conn = db.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let out = f(&mut conn);
+            if db.dirty.swap(false, Ordering::SeqCst) {
+                match Catalog::load(&conn) {
+                    Ok(cat) => db.swap_catalog(cat),
+                    Err(e) => {
+                        db.dirty.store(true, Ordering::SeqCst);
+                        out?;
+                        return Err(e.context("rebuilding the key and model catalog"));
+                    }
+                }
+            }
+            out
         })
         .await?
     }
