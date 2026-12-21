@@ -238,7 +238,7 @@ async fn models_handler(State(st): State<AppState>, Extension(key): Extension<Ap
 
 /// Extracts the `model` value from a JSON body, or from a multipart body by a
 /// cheap scan for the `model` field section.
-fn extract_model(body: &[u8], content_type: &str) -> Option<String> {
+pub(crate) fn extract_model(body: &[u8], content_type: &str) -> Option<String> {
     if content_type.starts_with("multipart/") {
         let text = String::from_utf8_lossy(body);
         let idx = text.find("name=\"model\"")?;
@@ -445,7 +445,23 @@ pub(crate) fn replace_multipart_field(body: &[u8], field: &str, value: &str) -> 
     Some(out)
 }
 
-fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+/// Adds a form field as a new first part, for a multipart body that lacks it.
+/// `None` when the content type carries no boundary to frame the part with.
+pub(crate) fn insert_multipart_field(body: &[u8], content_type: &str, field: &str, value: &str) -> Option<Vec<u8>> {
+    let boundary = content_type
+        .split(';')
+        .filter_map(|p| p.trim().split_once('='))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("boundary"))
+        .map(|(_, v)| v.trim().trim_matches('"'))
+        .filter(|b| !b.is_empty())?;
+    let part = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n");
+    let mut out = Vec::with_capacity(part.len() + body.len());
+    out.extend_from_slice(part.as_bytes());
+    out.extend_from_slice(body);
+    Some(out)
+}
+
+pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -1208,6 +1224,17 @@ mod tests {
         assert!(out.windows(6).any(|w| w == b"RIFF\x00\xff"));
         // And the rewritten body still parses as the model we just set.
         assert_eq!(extract_model(&out, "multipart/form-data; boundary=BOUND"), Some("whisper".into()));
+    }
+
+    #[test]
+    fn insert_part_quoted_boundary() {
+        let body = b"--x y\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--x y--\r\n";
+        let ct = "multipart/form-data; boundary=\"x y\"";
+        let out = insert_multipart_field(body, ct, "model", "m").unwrap();
+        assert!(out.starts_with(b"--x y\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n"));
+        assert!(out.ends_with(body), "the original parts follow unchanged");
+        assert_eq!(extract_model(&out, ct), Some("m".into()));
+        assert!(insert_multipart_field(body, "multipart/form-data", "model", "m").is_none());
     }
 
     #[test]

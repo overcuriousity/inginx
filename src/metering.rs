@@ -51,8 +51,20 @@ pub fn prepare_upstream_body(body: &[u8], upstream_model: Option<&str>) -> (Vec<
     let Ok(mut v) = serde_json::from_slice::<Value>(body) else {
         return (body.to_vec(), false);
     };
+    let (changed, injected) = prepare_upstream_json(&mut v, upstream_model);
+    if changed {
+        (serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec()), injected)
+    } else {
+        (body.to_vec(), injected)
+    }
+}
+
+/// `prepare_upstream_body` on a body that is already parsed. Returns whether
+/// anything changed and whether usage was injected. A value that is not an
+/// object is left alone.
+pub fn prepare_upstream_json(v: &mut Value, upstream_model: Option<&str>) -> (bool, bool) {
     if !v.is_object() {
-        return (body.to_vec(), false);
+        return (false, false);
     }
     let mut changed = false;
     if let Some(up) = upstream_model {
@@ -71,11 +83,7 @@ pub fn prepare_upstream_body(body: &[u8], upstream_model: Option<&str>) -> (Vec<
             changed = true;
         }
     }
-    if changed {
-        (serde_json::to_vec(&v).unwrap_or_else(|_| body.to_vec()), injected)
-    } else {
-        (body.to_vec(), injected)
-    }
+    (changed, injected)
 }
 
 static TOKENIZER: std::sync::OnceLock<Option<tokenizers::Tokenizer>> = std::sync::OnceLock::new();

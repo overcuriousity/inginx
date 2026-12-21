@@ -1,0 +1,343 @@
+//! Where a `/v1` request goes, decided in one place.
+//!
+//! A scoped key reaches the models granted to it and nothing else. The body is
+//! read once here, and the model that is checked against the key's grants is
+//! the model the backend is sent: the same parse feeds both.
+
+use crate::db::Db;
+use crate::keys::{self, ApiKey};
+use crate::proxy::{extract_model, insert_multipart_field, replace_multipart_field};
+use crate::{metering, registry};
+use axum::http::StatusCode;
+
+/// A request that will be forwarded.
+pub struct Target {
+    /// The public model name; `None` only for an all-models key's model-less
+    /// request, which goes to the default backend.
+    pub alias: Option<String>,
+    pub upstream_model: Option<String>,
+    pub voice_map: Option<String>,
+    pub upstream_path: Option<String>,
+    pub backend: registry::Backend,
+    /// The exact bytes to forward.
+    pub body: Vec<u8>,
+    /// inginx asked for the usage chunk; it is filtered out of the stream.
+    pub usage_injected: bool,
+}
+
+/// A request turned away, as the OpenAI-shaped error it becomes.
+pub struct Refusal {
+    pub status: StatusCode,
+    pub message: String,
+    pub code: &'static str,
+}
+
+enum Kind {
+    Empty,
+    Json(serde_json::Value),
+    Multipart,
+    Other,
+}
+
+fn classify(content_type: &str, body: &[u8]) -> Kind {
+    if body.is_empty() {
+        return Kind::Empty;
+    }
+    if content_type.to_ascii_lowercase().starts_with("multipart/") {
+        return Kind::Multipart;
+    }
+    // Whatever the content type says: a backend parses the body, not the
+    // header, so a JSON body is rewritten however it is labelled.
+    match serde_json::from_slice::<serde_json::Value>(body) {
+        Ok(v) if v.is_object() => Kind::Json(v),
+        _ => Kind::Other,
+    }
+}
+
+fn not_found(alias: &str) -> Refusal {
+    Refusal {
+        status: StatusCode::NOT_FOUND,
+        message: format!("The model `{alias}` does not exist or you do not have access to it."),
+        code: "model_not_found",
+    }
+}
+
+fn names_none() -> Refusal {
+    Refusal {
+        status: StatusCode::NOT_FOUND,
+        message: "This key can only reach the models granted to it, and this request names none.".into(),
+        code: "model_not_found",
+    }
+}
+
+fn invalid_body() -> Refusal {
+    Refusal {
+        status: StatusCode::BAD_REQUEST,
+        message: "The request body could not be parsed as JSON or multipart form data.".into(),
+        code: "invalid_body",
+    }
+}
+
+/// Decides where a request goes, or why it does not go anywhere.
+pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &[u8]) -> anyhow::Result<Result<Target, Refusal>> {
+    let kind = classify(content_type, body);
+    let named = match &kind {
+        Kind::Json(v) => v.get("model").and_then(|m| m.as_str()).map(String::from),
+        Kind::Multipart => extract_model(body, content_type),
+        Kind::Empty | Kind::Other => None,
+    };
+
+    let (model, backend) = match named {
+        Some(alias) => {
+            let Some((model, backend)) = registry::resolve(db, &alias).await? else {
+                return Ok(Err(not_found(&alias)));
+            };
+            if !keys::key_allows_model(db, key, model.id).await? {
+                return Ok(Err(not_found(&alias)));
+            }
+            (model, backend)
+        }
+        None if key.all_models => {
+            let Some(backend) = registry::default_backend(db).await? else {
+                return Ok(Err(Refusal {
+                    status: StatusCode::BAD_GATEWAY,
+                    message: "No backend configured".into(),
+                    code: "no_backend",
+                }));
+            };
+            let (body, usage_injected) = match kind {
+                Kind::Json(mut v) => {
+                    let (changed, injected) = metering::prepare_upstream_json(&mut v, None);
+                    (if changed { serde_json::to_vec(&v)? } else { body.to_vec() }, injected)
+                }
+                _ => (body.to_vec(), false),
+            };
+            return Ok(Ok(Target {
+                alias: None,
+                upstream_model: None,
+                voice_map: None,
+                upstream_path: None,
+                backend,
+                body,
+                usage_injected,
+            }));
+        }
+        None => {
+            match kind {
+                Kind::Empty => return Ok(Err(names_none())),
+                Kind::Other => return Ok(Err(invalid_body())),
+                Kind::Json(_) | Kind::Multipart => {}
+            }
+            let mut reachable = registry::models_for_key(db, key).await?;
+            let model = match reachable.len() {
+                0 => return Ok(Err(names_none())),
+                1 => reachable.remove(0),
+                _ => {
+                    return Ok(Err(Refusal {
+                        status: StatusCode::BAD_REQUEST,
+                        message: "you must provide a model parameter".into(),
+                        code: "missing_model",
+                    }))
+                }
+            };
+            // Resolved by alias so the backend comes with it, under the same
+            // enabled checks as a named model.
+            let Some(pair) = registry::resolve(db, &model.alias).await? else {
+                return Ok(Err(names_none()));
+            };
+            pair
+        }
+    };
+
+    let upstream = model.upstream_name.clone();
+    let (body, usage_injected) = match kind {
+        Kind::Json(mut v) => {
+            let (_, injected) = metering::prepare_upstream_json(&mut v, Some(&upstream));
+            (serde_json::to_vec(&v)?, injected)
+        }
+        Kind::Multipart => {
+            let rewritten = match replace_multipart_field(body, "model", &upstream) {
+                Some(b) => Some(b),
+                None => insert_multipart_field(body, content_type, "model", &upstream),
+            };
+            match rewritten {
+                Some(b) => (b, false),
+                None => return Ok(Err(invalid_body())),
+            }
+        }
+        // A named model only comes from a JSON or multipart body.
+        Kind::Empty | Kind::Other => (body.to_vec(), false),
+    };
+    Ok(Ok(Target {
+        alias: Some(model.alias),
+        upstream_model: Some(model.upstream_name),
+        voice_map: model.voice_map,
+        upstream_path: model.upstream_path,
+        backend,
+        body,
+        usage_injected,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{keys, registry};
+    use axum::http::StatusCode;
+
+    const JSON: &str = "application/json";
+
+    /// One backend, models `a` -> `a-up` and `b` -> `b-up`.
+    async fn db() -> (Db, i64, i64) {
+        let db = keys::testdb().await;
+        let backend = registry::add_backend(&db, "b", "http://x", None, true).await.unwrap();
+        let a = registry::add_model(&db, backend, "a-up", "a").await.unwrap();
+        let b = registry::add_model(&db, backend, "b-up", "b").await.unwrap();
+        (db, a, b)
+    }
+
+    async fn key(db: &Db, all: bool, models: &[i64]) -> ApiKey {
+        let plain = keys::create(db, "k", all, models, None).await.unwrap();
+        keys::authenticate(db, &plain).await.unwrap().unwrap()
+    }
+
+    async fn target(db: &Db, key: &ApiKey, ct: &str, body: &[u8]) -> Target {
+        match route(db, key, ct, body).await.unwrap() {
+            Ok(t) => t,
+            Err(r) => panic!("refused: {} {} {}", r.status, r.code, r.message),
+        }
+    }
+
+    async fn refusal(db: &Db, key: &ApiKey, ct: &str, body: &[u8]) -> Refusal {
+        match route(db, key, ct, body).await.unwrap() {
+            Ok(t) => panic!("routed to {:?}", t.alias),
+            Err(r) => r,
+        }
+    }
+
+    fn json(body: &[u8]) -> serde_json::Value {
+        serde_json::from_slice(body).unwrap()
+    }
+
+    #[tokio::test]
+    async fn named_model_is_rewritten() {
+        let (db, _, _) = db().await;
+        let k = key(&db, true, &[]).await;
+        let t = target(&db, &k, JSON, br#"{"model":"a"}"#).await;
+        assert_eq!(t.alias.as_deref(), Some("a"));
+        assert_eq!(t.upstream_model.as_deref(), Some("a-up"));
+        assert_eq!(json(&t.body)["model"], "a-up");
+    }
+
+    #[tokio::test]
+    async fn ungranted_model_is_404() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let r = refusal(&db, &k, JSON, br#"{"model":"b"}"#).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.code, "model_not_found");
+        assert_eq!(r.message, "The model `b` does not exist or you do not have access to it.");
+    }
+
+    #[tokio::test]
+    async fn one_model_key_fills_in_model() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let t = target(&db, &k, JSON, br#"{"input":"x"}"#).await;
+        assert_eq!(t.alias.as_deref(), Some("a"));
+        let v = json(&t.body);
+        assert_eq!(v["model"], "a-up");
+        assert_eq!(v["input"], "x");
+    }
+
+    #[tokio::test]
+    async fn two_model_key_needs_model() {
+        let (db, a, b) = db().await;
+        let k = key(&db, false, &[a, b]).await;
+        let r = refusal(&db, &k, JSON, br#"{"input":"x"}"#).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.code, "missing_model");
+        assert_eq!(r.message, "you must provide a model parameter");
+    }
+
+    #[tokio::test]
+    async fn zero_reachable_models_is_404() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        registry::set_model_enabled(&db, a, false).await.unwrap();
+        let r = refusal(&db, &k, JSON, br#"{"input":"x"}"#).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.code, "model_not_found");
+        assert_eq!(r.message, "This key can only reach the models granted to it, and this request names none.");
+    }
+
+    #[tokio::test]
+    async fn scoped_empty_body_is_refused() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let r = refusal(&db, &k, "", b"").await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND);
+        assert_eq!(r.code, "model_not_found");
+    }
+
+    #[tokio::test]
+    async fn json_array_body_is_refused_for_scoped_key() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let r = refusal(&db, &k, JSON, b"[1,2]").await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.code, "invalid_body");
+        assert_eq!(r.message, "The request body could not be parsed as JSON or multipart form data.");
+    }
+
+    #[tokio::test]
+    async fn non_string_model_counts_as_absent() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let t = target(&db, &k, JSON, br#"{"model":123}"#).await;
+        assert_eq!(t.alias.as_deref(), Some("a"));
+        assert_eq!(json(&t.body)["model"], "a-up");
+    }
+
+    #[tokio::test]
+    async fn content_type_does_not_matter_for_json() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let t = target(&db, &k, "text/plain", br#"{"model":"a"}"#).await;
+        assert_eq!(json(&t.body)["model"], "a-up");
+    }
+
+    #[tokio::test]
+    async fn all_models_key_without_model_uses_default_backend() {
+        let (db, _, _) = db().await;
+        let k = key(&db, true, &[]).await;
+        let t = target(&db, &k, JSON, br#"{"state":"x"}"#).await;
+        assert!(t.alias.is_none());
+        assert!(t.upstream_model.is_none());
+        assert!(json(&t.body).get("model").is_none());
+        let t = target(&db, &k, "text/plain", b"ping").await;
+        assert_eq!(t.body, b"ping");
+    }
+
+    #[tokio::test]
+    async fn one_model_key_multipart_gets_model_part() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let ct = "multipart/form-data; boundary=X";
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\x00\xff\r\n--X--\r\n";
+        let t = target(&db, &k, ct, body).await;
+        assert_eq!(t.alias.as_deref(), Some("a"));
+        assert_eq!(crate::proxy::extract_model(&t.body, ct).as_deref(), Some("a-up"));
+        assert!(t.body.windows(6).any(|w| w == b"RIFF\x00\xff"), "file bytes survive");
+    }
+
+    #[tokio::test]
+    async fn multipart_without_boundary_is_refused() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--X--\r\n";
+        let r = refusal(&db, &k, "multipart/form-data", body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.code, "invalid_body");
+    }
+}
