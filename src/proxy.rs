@@ -2,7 +2,7 @@ use crate::db::{now, Db};
 use crate::keys::ApiKey;
 use crate::logstore::{LogRecord, LogWriter};
 use crate::ratelimit::{client_ip, LoginThrottle, PeerAddr};
-use crate::{keys, metering, registry};
+use crate::{keys, metering, registry, route};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Extension, Request, State},
@@ -593,62 +593,28 @@ pub async fn proxy_handler(
     // 1. Authenticate — done in `require_api_key` before the body was read;
     //    the resolved key arrives as an extension.
 
-    // 2. Resolve model -> backend
+    // 2. Decide where the request goes. Scope rules live in `route`, which
+    //    reads the body once: the model checked is the model forwarded.
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let model_alias = extract_model(&body, &content_type);
-    let (upstream_model, voice_map, upstream_path, backend, model_alias) = match &model_alias {
-        Some(alias) => match registry::resolve(&st.db, alias).await {
-            Ok(Some((model, backend))) => match keys::key_allows_model(&st.db, &key, model.id).await {
-                Ok(true) => {
-                    (Some(model.upstream_name), model.voice_map, model.upstream_path, backend, Some(alias.clone()))
-                }
-                Ok(false) => {
-                    return openai_error(
-                        StatusCode::NOT_FOUND,
-                        &format!("The model `{alias}` does not exist or you do not have access to it."),
-                        "model_not_found",
-                    )
-                }
-                Err(e) => {
-                    tracing::error!("grant check failed: {e}");
-                    return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
-                }
-            },
-            Ok(None) => {
-                return openai_error(
-                    StatusCode::NOT_FOUND,
-                    &format!("The model `{alias}` does not exist or you do not have access to it."),
-                    "model_not_found",
-                )
-            }
-            Err(e) => {
-                tracing::error!("resolve failed: {e}");
-                return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
-            }
-        },
-        None => match registry::default_backend(&st.db).await {
-            Ok(Some(b)) => (None, None, None, b, None),
-            Ok(None) => return openai_error(StatusCode::BAD_GATEWAY, "No backend configured", "no_backend"),
-            Err(e) => {
-                tracing::error!("default backend lookup failed: {e}");
-                return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
-            }
-        },
+    let target = match route::route(&st.db, &key, &content_type, &body).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(refusal)) => return openai_error(refusal.status, &refusal.message, refusal.code),
+        Err(e) => {
+            tracing::error!("routing failed: {e}");
+            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
+        }
     };
+    let route::Target {
+        alias: model_alias,
+        upstream_model,
+        voice_map,
+        upstream_path,
+        backend,
+        body: mut upstream_body,
+        usage_injected,
+    } = target;
 
-    // 3. Prepare and forward
-    let (mut upstream_body, usage_injected) = if content_type.starts_with("application/json") {
-        metering::prepare_upstream_body(&body, upstream_model.as_deref())
-    } else if content_type.starts_with("multipart/") {
-        // A transcription upload carries its model in a form field, not in
-        // JSON. The alias was resolved from it but never rewritten, so the
-        // backend was asked for inginx's public name — llama-swap answered
-        // "could not find suitable handler for gpgpu/whisper".
-        let rewritten = upstream_model.as_deref().and_then(|up| replace_multipart_field(&body, "model", up));
-        (rewritten.unwrap_or_else(|| body.to_vec()), false)
-    } else {
-        (body.to_vec(), false)
-    };
+    // 3. Forward
     // Voice names are backend vocabulary, not protocol: Kokoro answers to
     // `af_alloy`, Piper to a language code, while every stock OpenAI client
     // asks for `alloy` and gets a 400. The per-model map is the translation.

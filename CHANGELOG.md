@@ -4,6 +4,12 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Security
+- A key limited to certain models could reach whatever the default backend serves by leaving `model` out, sending a body inginx could not parse, or calling an unknown `/v1/*` path. Such requests are now refused for scoped keys. The model checked against a key's grants is now always the model the backend receives, whatever the request's `Content-Type`.
+
+### Added
+- A key that reaches exactly one model may leave `model` out; its requests go to that model. A scoped key with several models gets `400 missing_model`, as with OpenAI.
+
 ## [2026.12.0] - 2026-12-21
 
 ### Changed

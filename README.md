@@ -8,11 +8,17 @@ the common single-operator case:
   embeddings, TTS, STT, images, Jina/Cohere-style `/v1/rerank`, and
   decision models via `/v1/decisions` (OpenAI Decisions format) and
   `/v1/systemone` (System One format). Unknown
-  `/v1/*` routes are transparently proxied to your default backend.
+  `/v1/*` routes are transparently proxied to your default backend
+  (for keys with access to all models; see below).
 - **API key management** in a web GUI: create, revoke, rotate, and scope to
   models — a key's model set stays editable after it was issued, so widening
   or narrowing access does not mean handing out a new key. Keys are hashed
   (SHA-256); the plaintext is shown exactly once.
+- **Scoped keys reach their models and nothing else.** A key limited to
+  certain models can't reach the default backend by leaving `model` out or
+  by calling an unknown `/v1/*` path. A key that reaches exactly one model
+  may leave `model` out, and its requests go to that model. A key with
+  several models must name one, as with OpenAI (`400 missing_model`).
 - **Exact usage metering**: inginx trusts the `usage` object your backend
   reports. For streams where the client didn't ask for usage, inginx injects
   `stream_options.include_usage` upstream and silently strips the extra chunk

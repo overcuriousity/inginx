@@ -955,3 +955,119 @@ async fn systemone_with_model_alias_is_rewritten() {
     let v: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(v["model_seen"], "m-upstream");
 }
+
+/// A key granted exactly the given aliases.
+async fn scoped_key(ctx: &Ctx, aliases: &[&str]) -> String {
+    let models = registry::list_models(&ctx.db).await.unwrap();
+    let ids: Vec<i64> = aliases.iter().map(|a| models.iter().find(|m| m.alias == *a).unwrap().id).collect();
+    keys::create(&ctx.db, "scoped", false, &ids, None).await.unwrap()
+}
+
+async fn add_other_model(ctx: &Ctx) {
+    let backends = registry::list_backends(&ctx.db).await.unwrap();
+    registry::add_model(&ctx.db, backends[0].id, "other-upstream", "other").await.unwrap();
+}
+
+#[tokio::test]
+async fn one_model_key_may_omit_model() {
+    let ctx = setup().await;
+    let key = scoped_key(&ctx, &["m"]).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/systemone", ctx.inginx))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({"state": "hi", "questions": {}}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["model_seen"], "m-upstream");
+}
+
+#[tokio::test]
+async fn two_model_key_must_name_model() {
+    let ctx = setup().await;
+    add_other_model(&ctx).await;
+    let key = scoped_key(&ctx, &["m", "other"]).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({"messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "missing_model");
+}
+
+#[tokio::test]
+async fn scoped_key_cannot_use_passthrough_without_model() {
+    let ctx = setup().await;
+    let key = scoped_key(&ctx, &["m"]).await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("http://{}/v1/echo", ctx.inginx))
+        .bearer_auth(&key)
+        .header("content-type", "text/plain")
+        .body("ping")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "invalid_body");
+
+    let resp = client.get(format!("http://{}/v1/files", ctx.inginx)).bearer_auth(&key).send().await.unwrap();
+    assert_eq!(resp.status(), 404);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "model_not_found");
+}
+
+#[tokio::test]
+async fn json_body_is_rewritten_whatever_its_content_type() {
+    let ctx = setup().await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/echo", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .header("content-type", "text/plain")
+        .body(r#"{"model":"m","input":"x"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    // The mock echoes the body it received.
+    let text = resp.text().await.unwrap();
+    assert!(text.contains(r#""model":"m-upstream""#), "{text}");
+}
+
+#[tokio::test]
+async fn omitted_model_streams_under_the_alias() {
+    let ctx = setup().await;
+    let key = scoped_key(&ctx, &["m"]).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&key)
+        .json(&serde_json::json!({"stream": true, "messages": []}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    let mut chunks = 0;
+    for line in text.lines() {
+        let Some(payload) = line.strip_prefix("data: ") else { continue };
+        if payload == "[DONE]" {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert!(v.get("usage").is_none(), "injected usage chunk reached the client: {payload}");
+        assert_eq!(v["model"], "m", "{payload}");
+        chunks += 1;
+    }
+    assert_eq!(chunks, 3, "{text}");
+    wait_for_rows(&ctx.db, 1).await;
+    let src: String =
+        ctx.db.call(|c| Ok(c.query_row("SELECT usage_source FROM requests", [], |r| r.get(0))?)).await.unwrap();
+    assert_eq!(src, "upstream");
+}
