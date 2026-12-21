@@ -351,6 +351,7 @@ mod tests {
         // seed two rows directly
         for (model, status) in [("m1", 200u16), ("m2", 500u16)] {
             let rec = crate::logstore::LogRecord {
+                queue_ms: None,
                 id: ulid::Ulid::generate().to_string(),
                 ts: crate::db::now(),
                 key_id: None,
@@ -409,6 +410,7 @@ mod tests {
             .await
             .unwrap();
         st.log.send(crate::logstore::LogRecord {
+            queue_ms: None,
             id: ulid::Ulid::generate().to_string(),
             ts: crate::db::now(),
             key_id: None,

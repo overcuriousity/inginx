@@ -42,6 +42,8 @@ pub struct AppState {
     /// Brute-force wall for `/v1` API-key authentication, keyed on the client
     /// address exactly as the admin login's is.
     pub api_throttle: Arc<LoginThrottle>,
+    /// Queues for backends with a concurrency limit.
+    pub queues: Arc<crate::queue::Queues>,
 }
 
 impl AppState {
@@ -61,6 +63,7 @@ impl AppState {
             upstream_stream_idle: Some(std::time::Duration::from_secs(120)),
             upstream_retry_on_5xx: true,
             api_throttle: Arc::new(LoginThrottle::new(20, std::time::Duration::from_secs(300))),
+            queues: crate::queue::Queues::new(crate::queue::QueueConfig::default()),
         }
     }
 }
@@ -176,6 +179,7 @@ fn log_auth_failure(st: &AppState, request_id: String, endpoint: String, req_hea
         resp_headers: "{}".into(),
         req_body: Bytes::new(),
         resp_body: Bytes::new(),
+        queue_ms: None,
     });
 }
 
@@ -648,7 +652,7 @@ pub async fn proxy_handler(
     req = req.header(REQUEST_ID, &request_id.0);
 
     let req_headers = headers_json(&headers);
-    let log_base = LogBase {
+    let mut log_base = LogBase {
         id: request_id.0,
         key_id: Some(key.id),
         model: model_alias,
@@ -656,7 +660,36 @@ pub async fn proxy_handler(
         req_headers,
         req_body: body,
         started,
+        queue_ms: None,
+        slot: None,
     };
+
+    // A backend with a concurrency limit is reached through its queue.
+    if let Some(limit) = backend.max_concurrent {
+        let waited = Instant::now();
+        let model = upstream_model.as_deref().unwrap_or("");
+        let got = st.queues.acquire(backend.id, limit as usize, key.id, model, upstream_body.len()).await;
+        log_base.queue_ms = Some(waited.elapsed().as_millis() as u32);
+        match got {
+            Ok(slot) => log_base.slot = Some(slot),
+            Err(refusal) => {
+                let (status, message, code) = match refusal {
+                    crate::queue::QueueRefusal::Full => {
+                        (StatusCode::TOO_MANY_REQUESTS, "Too many requests are waiting for this backend.", "queue_full")
+                    }
+                    crate::queue::QueueRefusal::TimedOut => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "The backend is busy; the request waited too long in the queue.",
+                        "queue_timeout",
+                    ),
+                };
+                log_failure(&st, log_base, status.as_u16(), message.to_string());
+                let mut resp = openai_error(status, message, code);
+                resp.headers_mut().insert(header::RETRY_AFTER, header::HeaderValue::from_static("30"));
+                return resp;
+            }
+        }
+    }
 
     // Keep a second copy of the request for the swap-in-progress retry below.
     // `try_clone` returns None for a streaming body; ours is always in memory.
@@ -762,6 +795,7 @@ pub async fn proxy_handler(
         resp_headers,
         req_body: log_base.req_body,
         resp_body: resp_body.clone(),
+        queue_ms: log_base.queue_ms,
     });
 
     // An upstream failure is passed through with its status, but clients parse
@@ -801,6 +835,11 @@ pub(crate) struct LogBase {
     pub req_headers: String,
     pub req_body: Bytes,
     pub started: Instant,
+    /// Time spent in the backend's queue; `None` when it has no limit.
+    pub queue_ms: Option<u32>,
+    /// The backend slot. It goes when the log base does: once the response
+    /// is finished, logged or abandoned.
+    pub slot: Option<crate::queue::Slot>,
 }
 
 fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
@@ -820,6 +859,7 @@ fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
         resp_headers: "{}".into(),
         req_body: base.req_body,
         resp_body: Bytes::new(),
+        queue_ms: base.queue_ms,
     });
 }
 
@@ -1037,6 +1077,7 @@ impl StreamTee {
             resp_headers: std::mem::take(&mut self.resp_headers),
             req_body: base.req_body,
             resp_body: Bytes::from(std::mem::take(&mut self.capture)),
+            queue_ms: base.queue_ms,
         })
     }
 

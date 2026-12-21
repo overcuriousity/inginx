@@ -71,6 +71,7 @@ async fn main() -> Result<()> {
             cfg.api_auth_max_failures,
             std::time::Duration::from_secs(cfg.api_auth_lockout_secs),
         )),
+        queues: inginx::queue::Queues::new(cfg.queue_config()),
     };
 
     if let Some(token) = admin::auth::ensure_setup_token(&db).await? {

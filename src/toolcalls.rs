@@ -351,6 +351,7 @@ mod tests {
 
     fn rec(endpoint: &str, status: u16) -> LogRecord {
         LogRecord {
+            queue_ms: None,
             id: "R".into(),
             ts: 0,
             key_id: Some(1),
