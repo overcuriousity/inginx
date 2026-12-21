@@ -1,6 +1,9 @@
-use crate::db::Db;
+use crate::db::{unique_or, Db};
 use crate::keys::ApiKey;
 use anyhow::{Context, Result};
+use rusqlite::OptionalExtension;
+
+const ALIAS_TAKEN: &str = "alias already in use";
 
 #[derive(Debug, Clone)]
 pub struct Backend {
@@ -172,7 +175,61 @@ pub async fn set_model_enabled(db: &Db, model_id: i64, enabled: bool) -> Result<
 pub async fn set_model_alias(db: &Db, model_id: i64, alias: &str) -> Result<()> {
     let alias = alias.to_string();
     db.call(move |c| {
-        c.execute("UPDATE models SET alias = ?1 WHERE id = ?2", rusqlite::params![alias, model_id])?;
+        c.execute("UPDATE models SET alias = ?1 WHERE id = ?2", rusqlite::params![alias, model_id])
+            .map_err(|e| unique_or(e, ALIAS_TAKEN))?;
+        Ok(())
+    })
+    .await
+}
+
+/// Adds an entry for a model the backend listed at its last sync. Several
+/// entries may share one backend model under different aliases.
+pub async fn add_manual_model(
+    db: &Db,
+    backend_id: i64,
+    upstream_name: &str,
+    alias: &str,
+    route_map_id: Option<i64>,
+) -> Result<i64> {
+    let upstream_name = upstream_name.to_string();
+    let alias = alias.trim().to_string();
+    anyhow::ensure!(!alias.is_empty(), "alias must not be empty");
+    db.call(move |c| {
+        let backend = c
+            .query_row(&format!("SELECT {BACKEND_COLS} FROM backends WHERE id = ?1"), [backend_id], backend_from_row)
+            .optional()?
+            .context("backend does not exist")?;
+        anyhow::ensure!(
+            backend.listed_models.contains(&upstream_name),
+            "backend {} does not list a model named {upstream_name}",
+            backend.name
+        );
+        if let Some(id) = route_map_id {
+            crate::routes::ensure_map(c, id)?;
+        }
+        c.execute(
+            "INSERT INTO models (backend_id, upstream_name, alias, created_at, manual, route_map_id)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
+            rusqlite::params![backend_id, upstream_name, alias, crate::db::now(), route_map_id],
+        )
+        .map_err(|e| unique_or(e, ALIAS_TAKEN))?;
+        Ok(c.last_insert_rowid())
+    })
+    .await
+}
+
+/// Deletes a manual or suspended model with its key grants. An active synced
+/// one is refused: the next sync would add it again.
+pub async fn delete_model(db: &Db, model_id: i64) -> Result<()> {
+    db.call(move |c| {
+        let deletable: bool = c
+            .query_row("SELECT manual != 0 OR suspended IS NOT NULL FROM models WHERE id = ?1", [model_id], |r| {
+                r.get(0)
+            })
+            .optional()?
+            .context("model does not exist")?;
+        anyhow::ensure!(deletable, "only manual or suspended models can be deleted");
+        c.execute("DELETE FROM models WHERE id = ?1", [model_id])?;
         Ok(())
     })
     .await
