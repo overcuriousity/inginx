@@ -6,6 +6,11 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ### Security
 - A key limited to certain models could reach whatever the default backend serves by leaving `model` out, sending a body inginx could not parse, or calling an unknown `/v1/*` path. Such requests are now refused for scoped keys. The model checked against a key's grants is now always the model the backend receives, whatever the request's `Content-Type`.
+- Multipart uploads are now framed by their boundary, and the `model` field is read the way backends' form parsers read it. Before, a `filename="model"`, an unquoted `name=model` or a second `model` part let a scoped key's upload reach a model it was not granted. Two `model` parts are now refused (`400 invalid_body`).
+- A request path with a `.` or `..` segment, plain or percent-encoded, or an encoded `/` or `\`, is refused (`400 invalid_path`). Before, `/v1/%2e%2e/...` climbed out of a backend's base URL to the backend's own routes, such as llama-swap's `/upstream/<model>/` and `/unload`.
+
+### Fixed
+- A streaming request whose `stream_options` is not an object no longer drops the connection with a panic; it is forwarded untouched and its usage estimated.
 
 ### Added
 - A key that reaches exactly one model may leave `model` out; its requests go to that model. A scoped key with several models gets `400 missing_model`, as with OpenAI.

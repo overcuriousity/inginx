@@ -236,21 +236,6 @@ async fn models_handler(State(st): State<AppState>, Extension(key): Extension<Ap
     }
 }
 
-/// Extracts the `model` value from a JSON body, or from a multipart body by a
-/// cheap scan for the `model` field section.
-pub(crate) fn extract_model(body: &[u8], content_type: &str) -> Option<String> {
-    if content_type.starts_with("multipart/") {
-        let text = String::from_utf8_lossy(body);
-        let idx = text.find("name=\"model\"")?;
-        let rest = &text[idx..];
-        let blank = rest.find("\r\n\r\n").map(|i| i + 4).or_else(|| rest.find("\n\n").map(|i| i + 2))?;
-        let val = rest[blank..].lines().next()?.trim().trim_end_matches('\r');
-        return (!val.is_empty()).then(|| val.to_string());
-    }
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    v.get("model")?.as_str().map(String::from)
-}
-
 /// Headers that belong to this connection rather than to the request, plus the
 /// two we always set ourselves. `Authorization` is dropped because the client's
 /// inginx key means nothing upstream — the backend's own key, if any, is added
@@ -417,51 +402,7 @@ fn normalized_upstream_error(status: reqwest::StatusCode, body: &[u8]) -> Respon
     openai_error(status, &msg, "upstream_error")
 }
 
-/// Replaces the value of one multipart form field, returning the new body, or
-/// `None` when the field is absent or the body does not parse — in which case
-/// the caller forwards what the client sent.
-///
-/// Byte-level on purpose: the body holds an audio file, so it is not UTF-8,
-/// and a part carries no length prefix, which is what makes an in-place
-/// substitution of a different length safe.
-pub(crate) fn replace_multipart_field(body: &[u8], field: &str, value: &str) -> Option<Vec<u8>> {
-    let needle = format!("name=\"{field}\"");
-    let at = find_bytes(body, needle.as_bytes())?;
-    // The part's headers end at the first blank line after the disposition.
-    let rest = &body[at..];
-    let (offset, gap) = match (find_bytes(rest, b"\r\n\r\n"), find_bytes(rest, b"\n\n")) {
-        (Some(crlf), Some(lf)) if crlf <= lf => (crlf, 4),
-        (_, Some(lf)) => (lf, 2),
-        (Some(crlf), None) => (crlf, 4),
-        (None, None) => return None,
-    };
-    let start = at + offset + gap;
-    // The value runs to the delimiter that opens the next part.
-    let end = start + find_bytes(&body[start..], b"\r\n--").or_else(|| find_bytes(&body[start..], b"\n--"))?;
-    let mut out = Vec::with_capacity(body.len() + value.len());
-    out.extend_from_slice(&body[..start]);
-    out.extend_from_slice(value.as_bytes());
-    out.extend_from_slice(&body[end..]);
-    Some(out)
-}
-
-/// Adds a form field as a new first part, for a multipart body that lacks it.
-/// `None` when the content type carries no boundary to frame the part with.
-pub(crate) fn insert_multipart_field(body: &[u8], content_type: &str, field: &str, value: &str) -> Option<Vec<u8>> {
-    let boundary = content_type
-        .split(';')
-        .filter_map(|p| p.trim().split_once('='))
-        .find(|(k, _)| k.trim().eq_ignore_ascii_case("boundary"))
-        .map(|(_, v)| v.trim().trim_matches('"'))
-        .filter(|b| !b.is_empty())?;
-    let part = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"\r\n\r\n{value}\r\n");
-    let mut out = Vec::with_capacity(part.len() + body.len());
-    out.extend_from_slice(part.as_bytes());
-    out.extend_from_slice(body);
-    Some(out)
-}
-
-pub(crate) fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
@@ -579,6 +520,16 @@ pub(crate) fn upstream_suffix(
     }
 }
 
+/// False for a path that would not stay where it was put when joined onto a
+/// base URL: a `.` or `..` segment, plain or percent-encoded, or a segment
+/// that decodes to contain `/` or `\` (which URL parsers treat as `/`).
+fn path_is_safe(path: &str) -> bool {
+    path.split('/').all(|segment| match urlencoding::decode(segment) {
+        Ok(decoded) => decoded != "." && decoded != ".." && !decoded.contains(['/', '\\']),
+        Err(_) => false,
+    })
+}
+
 pub async fn proxy_handler(
     State(st): State<AppState>,
     Extension(key): Extension<ApiKey>,
@@ -592,6 +543,13 @@ pub async fn proxy_handler(
 
     // 1. Authenticate — done in `require_api_key` before the body was read;
     //    the resolved key arrives as an extension.
+
+    // A dot segment, or a slash smuggled in percent-encoded, would be
+    // resolved when the path is appended to the backend's base URL, and
+    // climb out of it: `/v1/%2e%2e/unload` reaches llama-swap's own routes.
+    if !path_is_safe(&endpoint) {
+        return openai_error(StatusCode::BAD_REQUEST, "Invalid request path", "invalid_path");
+    }
 
     // 2. Decide where the request goes. Scope rules live in `route`, which
     //    reads the body once: the model checked is the model forwarded.
@@ -1084,6 +1042,16 @@ mod tests {
     }
 
     #[test]
+    fn dot_segments_and_encoded_slashes_are_unsafe() {
+        for p in ["/v1/../x", "/v1/./x", "/v1/%2e%2e/x", "/v1/.%2E/x", "/v1/a%2Fb", "/v1/a%5cb", "/v1/a\\b"] {
+            assert!(!path_is_safe(p), "{p}");
+        }
+        for p in ["/v1/chat/completions", "/v1/models/", "/v1/files/file-abc.jsonl", "/v1/x..y"] {
+            assert!(path_is_safe(p), "{p}");
+        }
+    }
+
+    #[test]
     fn hop_by_hop_headers_are_not_forwarded() {
         for name in ["authorization", "Accept-Encoding", "connection", "content-length", "host", "cookie"] {
             assert!(is_hop_by_hop(name), "{name} should be dropped");
@@ -1178,45 +1146,6 @@ mod tests {
     }
 
     #[test]
-    fn multipart_model_field_is_rewritten() {
-        // The exact shape a transcription upload has: the model field, then a
-        // binary file part.
-        let b = b"--BOUND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpgpu/whisper\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x00\xff\r\n--BOUND--\r\n";
-        let out = replace_multipart_field(b, "model", "whisper").unwrap();
-        let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("\r\n\r\nwhisper\r\n--BOUND"), "{text}");
-        assert!(!text.contains("gpgpu/whisper"));
-        // The binary part survives byte for byte.
-        assert!(out.windows(6).any(|w| w == b"RIFF\x00\xff"));
-        // And the rewritten body still parses as the model we just set.
-        assert_eq!(extract_model(&out, "multipart/form-data; boundary=BOUND"), Some("whisper".into()));
-    }
-
-    #[test]
-    fn insert_part_quoted_boundary() {
-        let body = b"--x y\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--x y--\r\n";
-        let ct = "multipart/form-data; boundary=\"x y\"";
-        let out = insert_multipart_field(body, ct, "model", "m").unwrap();
-        assert!(out.starts_with(b"--x y\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nm\r\n"));
-        assert!(out.ends_with(body), "the original parts follow unchanged");
-        assert_eq!(extract_model(&out, ct), Some("m".into()));
-        assert!(insert_multipart_field(body, "multipart/form-data", "model", "m").is_none());
-    }
-
-    #[test]
-    fn multipart_without_the_field_is_left_alone() {
-        let b = b"--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--B--\r\n";
-        assert!(replace_multipart_field(b, "model", "x").is_none());
-        assert!(replace_multipart_field(b"not multipart at all", "model", "x").is_none());
-    }
-
-    #[test]
-    fn extract_model_from_json() {
-        assert_eq!(extract_model(br#"{"model":"m1"}"#, "application/json"), Some("m1".into()));
-        assert_eq!(extract_model(b"junk", "application/json"), None);
-    }
-
-    #[test]
     fn sensitive_headers_are_redacted() {
         for name in [
             "authorization",
@@ -1242,11 +1171,5 @@ mod tests {
         assert!(!json.contains("sk-live-123"), "api key leaked: {json}");
         assert!(json.contains("***redacted***"));
         assert!(json.contains("application/json"), "safe header dropped");
-    }
-
-    #[test]
-    fn extract_model_from_multipart() {
-        let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--X--\r\n";
-        assert_eq!(extract_model(body, "multipart/form-data; boundary=X"), Some("whisper-1".into()));
     }
 }

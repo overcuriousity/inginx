@@ -6,7 +6,7 @@
 
 use crate::db::Db;
 use crate::keys::{self, ApiKey};
-use crate::proxy::{extract_model, insert_multipart_field, replace_multipart_field};
+use crate::multipart::{self, Field, Form};
 use crate::{metering, registry};
 use axum::http::StatusCode;
 
@@ -35,7 +35,9 @@ pub struct Refusal {
 enum Kind {
     Empty,
     Json(serde_json::Value),
-    Multipart,
+    Multipart(Form),
+    /// Labelled multipart but does not frame as such.
+    BadMultipart,
     Other,
 }
 
@@ -43,15 +45,20 @@ fn classify(content_type: &str, body: &[u8]) -> Kind {
     if body.is_empty() {
         return Kind::Empty;
     }
-    if content_type.to_ascii_lowercase().starts_with("multipart/") {
-        return Kind::Multipart;
+    // JSON first, whatever the content type says: a backend may read the
+    // body as JSON however it is labelled, so it is rewritten as JSON.
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+        if v.is_object() {
+            return Kind::Json(v);
+        }
     }
-    // Whatever the content type says: a backend parses the body, not the
-    // header, so a JSON body is rewritten however it is labelled.
-    match serde_json::from_slice::<serde_json::Value>(body) {
-        Ok(v) if v.is_object() => Kind::Json(v),
-        _ => Kind::Other,
+    if content_type.trim_start().to_ascii_lowercase().starts_with("multipart/") {
+        return match multipart::parse(body, content_type) {
+            Some(form) => Kind::Multipart(form),
+            None => Kind::BadMultipart,
+        };
     }
+    Kind::Other
 }
 
 fn not_found(alias: &str) -> Refusal {
@@ -83,8 +90,13 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &[u8]) -> an
     let kind = classify(content_type, body);
     let named = match &kind {
         Kind::Json(v) => v.get("model").and_then(|m| m.as_str()).map(String::from),
-        Kind::Multipart => extract_model(body, content_type),
-        Kind::Empty | Kind::Other => None,
+        Kind::Multipart(form) => match form.field(body, "model") {
+            Field::One(m) => Some(m),
+            Field::Absent => None,
+            // Backends disagree on which of two `model` parts wins.
+            Field::Ambiguous => return Ok(Err(invalid_body())),
+        },
+        Kind::Empty | Kind::BadMultipart | Kind::Other => None,
     };
 
     let (model, backend) = match named {
@@ -125,8 +137,8 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &[u8]) -> an
         None => {
             match kind {
                 Kind::Empty => return Ok(Err(names_none())),
-                Kind::Other => return Ok(Err(invalid_body())),
-                Kind::Json(_) | Kind::Multipart => {}
+                Kind::Other | Kind::BadMultipart => return Ok(Err(invalid_body())),
+                Kind::Json(_) | Kind::Multipart(_) => {}
             }
             let mut reachable = registry::models_for_key(db, key).await?;
             let model = match reachable.len() {
@@ -155,18 +167,12 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &[u8]) -> an
             let (_, injected) = metering::prepare_upstream_json(&mut v, Some(&upstream));
             (serde_json::to_vec(&v)?, injected)
         }
-        Kind::Multipart => {
-            let rewritten = match replace_multipart_field(body, "model", &upstream) {
-                Some(b) => Some(b),
-                None => insert_multipart_field(body, content_type, "model", &upstream),
-            };
-            match rewritten {
-                Some(b) => (b, false),
-                None => return Ok(Err(invalid_body())),
-            }
-        }
+        Kind::Multipart(form) => match form.set(body, "model", &upstream) {
+            Some(b) => (b, false),
+            None => return Ok(Err(invalid_body())),
+        },
         // A named model only comes from a JSON or multipart body.
-        Kind::Empty | Kind::Other => (body.to_vec(), false),
+        Kind::Empty | Kind::BadMultipart | Kind::Other => (body.to_vec(), false),
     };
     Ok(Ok(Target {
         alias: Some(model.alias),
@@ -327,8 +333,99 @@ mod tests {
         let body = b"--X\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\n\r\nRIFF\x00\xff\r\n--X--\r\n";
         let t = target(&db, &k, ct, body).await;
         assert_eq!(t.alias.as_deref(), Some("a"));
-        assert_eq!(crate::proxy::extract_model(&t.body, ct).as_deref(), Some("a-up"));
+        assert_eq!(forwarded_models(&t.body), vec!["a-up"]);
         assert!(t.body.windows(6).any(|w| w == b"RIFF\x00\xff"), "file bytes survive");
+    }
+
+    const MP: &str = "multipart/form-data; boundary=X";
+
+    /// Every `model` value a backend's form parser could pick up, whatever
+    /// its spelling of the part name.
+    fn forwarded_models(body: &[u8]) -> Vec<String> {
+        let text = String::from_utf8_lossy(body);
+        text.split("--X")
+            .filter_map(|part| {
+                let (head, value) = part.split_once("\r\n\r\n")?;
+                let head = head.to_ascii_lowercase();
+                let named_model = head.contains("name=\"model\"") || head.contains("name=model");
+                named_model.then(|| value.trim_end_matches("\r\n").to_string())
+            })
+            .collect()
+    }
+
+    /// Probe A: `filename="model"` on another part must not be taken for the
+    /// model field.
+    #[tokio::test]
+    async fn filename_named_model_is_not_the_model_field() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"dummy\"; filename=\"model\"\r\n\r\na\r\n--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nb-up\r\n--X--\r\n";
+        let r = refusal(&db, &k, MP, body).await;
+        assert_eq!(r.code, "model_not_found", "b-up is not an alias this key holds");
+    }
+
+    /// Probe B: two `model` parts; a last-value-wins backend reads the second.
+    #[tokio::test]
+    async fn duplicate_model_parts_are_refused() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\na\r\n--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nb-up\r\n--X--\r\n";
+        let r = refusal(&db, &k, MP, body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        assert_eq!(r.code, "invalid_body");
+    }
+
+    /// Probe C: an unquoted or differently-cased name is still the model field.
+    #[tokio::test]
+    async fn variant_spellings_of_the_model_part_are_the_model_field() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        for head in ["Content-Disposition: form-data; name=model", "content-disposition: form-data; Name=\"model\""] {
+            let body = format!("--X\r\n{head}\r\n\r\nb-up\r\n--X\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--X--\r\n");
+            let r = refusal(&db, &k, MP, body.as_bytes()).await;
+            assert_eq!(r.code, "model_not_found", "{head}");
+            let body = body.replace("b-up", "a");
+            let t = target(&db, &k, MP, body.as_bytes()).await;
+            assert_eq!(forwarded_models(&t.body), vec!["a-up"], "{head}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_labelled_multipart_is_json() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let r = refusal(&db, &k, MP, br#"{"model":"b-up","messages":[]}"#).await;
+        assert_eq!(r.code, "model_not_found", "read as JSON, so b-up is checked against the grants");
+        let t = target(&db, &k, MP, br#"{"messages":[]}"#).await;
+        assert_eq!(json(&t.body)["model"], "a-up");
+    }
+
+    #[tokio::test]
+    async fn uppercase_multipart_content_type_is_multipart() {
+        let (db, a, b) = db().await;
+        let k = key(&db, false, &[a, b]).await;
+        let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nb\r\n--X--\r\n";
+        let t = target(&db, &k, "Multipart/Form-Data; boundary=X", body).await;
+        assert_eq!(t.alias.as_deref(), Some("b"));
+        assert_eq!(forwarded_models(&t.body), vec!["b-up"]);
+    }
+
+    #[tokio::test]
+    async fn inserted_model_part_goes_after_the_preamble() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let body = b"preamble\r\n--X\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--X--\r\n";
+        let t = target(&db, &k, MP, body).await;
+        assert!(t.body.starts_with(b"preamble\r\n--X\r\n"), "{}", String::from_utf8_lossy(&t.body));
+        assert_eq!(forwarded_models(&t.body), vec!["a-up"]);
+    }
+
+    #[tokio::test]
+    async fn badly_framed_multipart_is_refused_for_scoped_key() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        let r = refusal(&db, &k, MP, b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\na").await;
+        assert_eq!(r.code, "invalid_body");
     }
 
     #[tokio::test]

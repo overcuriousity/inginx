@@ -5,6 +5,7 @@ pub mod export;
 pub mod keys;
 pub mod logstore;
 pub mod metering;
+pub mod multipart;
 pub mod proxy;
 pub mod ratelimit;
 pub mod registry;

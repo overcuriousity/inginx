@@ -1071,3 +1071,34 @@ async fn omitted_model_streams_under_the_alias() {
         ctx.db.call(|c| Ok(c.query_row("SELECT usage_source FROM requests", [], |r| r.get(0))?)).await.unwrap();
     assert_eq!(src, "upstream");
 }
+
+/// Sends a request line exactly as written: an HTTP client would resolve the
+/// dot segments before they left the machine.
+async fn raw_post(addr: SocketAddr, path: &str, key: &str, body: &str) -> u16 {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).await.unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).await.unwrap();
+    out.split_whitespace().nth(1).unwrap().parse().unwrap()
+}
+
+/// A backend whose base URL has a path, as the README's `http://host/v1`
+/// does. Dot segments must not climb out of it to routes beside it, such as
+/// llama-swap's `/upstream/<model>/...` or `/unload`.
+#[tokio::test]
+async fn dot_segments_cannot_leave_the_backend_base_path() {
+    let ctx = setup().await;
+    let root = registry::list_backends(&ctx.db).await.unwrap()[0].base_url.clone();
+    let nested = registry::add_backend(&ctx.db, "nested", &format!("{root}/nested"), None, false).await.unwrap();
+    registry::add_model(&ctx.db, nested, "n-upstream", "n").await.unwrap();
+    let key = scoped_key(&ctx, &["n"]).await;
+    for path in ["/v1/../echo", "/v1/%2e%2e/echo", "/v1/.%2E/echo", "/v1/x/%2F../../echo", "/v1/%5c../echo"] {
+        let status = raw_post(ctx.inginx, path, &key, r#"{"model":"n"}"#).await;
+        assert_eq!(status, 400, "{path} must be refused, not forwarded to the backend's root");
+    }
+}

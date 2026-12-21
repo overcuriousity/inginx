@@ -77,7 +77,11 @@ pub fn prepare_upstream_json(v: &mut Value, upstream_model: Option<&str>) -> (bo
     if v.get("stream").and_then(Value::as_bool) == Some(true) {
         let already =
             v.get("stream_options").and_then(|o| o.get("include_usage")).and_then(Value::as_bool) == Some(true);
-        if !already {
+        // Indexing into a `stream_options` that is a string or a number
+        // panics; such a request is the client's to get wrong, so it goes
+        // upstream untouched and usage is estimated.
+        let mergeable = v.get("stream_options").is_none_or(|o| o.is_object() || o.is_null());
+        if !already && mergeable {
             v["stream_options"]["include_usage"] = Value::Bool(true);
             injected = true;
             changed = true;
@@ -230,6 +234,14 @@ mod tests {
         let b = br#"{"model":"m","stream":true,"stream_options":{"include_usage":true}}"#;
         let (_, injected) = prepare_upstream_body(b, None);
         assert!(!injected);
+    }
+
+    #[test]
+    fn non_object_stream_options_does_not_panic() {
+        let b = br#"{"model":"m","stream":true,"stream_options":"x"}"#;
+        let (out, injected) = prepare_upstream_body(b, None);
+        assert!(!injected, "nothing to merge usage into");
+        assert_eq!(out, b.to_vec());
     }
 
     #[test]
