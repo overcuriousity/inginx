@@ -1259,3 +1259,22 @@ async fn streamed_response_under_tiny_budget_keeps_its_row() {
         .unwrap();
     assert_eq!((dropped, ct), (1, 3));
 }
+
+#[tokio::test]
+async fn rewritten_body_is_logged_as_sent() {
+    let ctx = setup().await;
+    let sent = r#"{"model":"m","messages":[{"role":"user","content":"exact bytes"}]}"#;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .header("content-type", "application/json")
+        .body(sent)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    wait_for_rows(&ctx.db, 1).await;
+    let id: String = ctx.db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
+    let b = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap();
+    assert_eq!(b.req, sent.as_bytes());
+}

@@ -245,8 +245,8 @@ mod tests {
             error: None,
             req_headers: "{}".into(),
             resp_headers: "{}".into(),
-            req_body: br#"{"messages":[{"content":"hello"}]}"#.to_vec(),
-            resp_body: br#"{"choices":[]}"#.to_vec(),
+            req_body: br#"{"messages":[{"content":"hello"}]}"#.to_vec().into(),
+            resp_body: br#"{"choices":[]}"#.to_vec().into(),
         };
         let w = crate::logstore::spawn_writer(db.clone());
         w.send(rec);

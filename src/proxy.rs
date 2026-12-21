@@ -151,8 +151,8 @@ fn log_auth_failure(st: &AppState, endpoint: String, req_headers: String, error:
         error: Some(error.to_string()),
         req_headers,
         resp_headers: "{}".into(),
-        req_body: Vec::new(),
-        resp_body: Vec::new(),
+        req_body: Bytes::new(),
+        resp_body: Bytes::new(),
     });
 }
 
@@ -596,7 +596,7 @@ pub async fn proxy_handler(
     if let Some(map) = voice_map.as_deref() {
         if content_type.starts_with("application/json") {
             if let Some(rewritten) = apply_voice_map(&upstream_body, map) {
-                upstream_body = rewritten;
+                upstream_body = Bytes::from(rewritten);
             }
         }
     }
@@ -621,8 +621,7 @@ pub async fn proxy_handler(
     }
 
     let req_headers = headers_json(&headers);
-    let log_base =
-        LogBase { key_id: Some(key.id), model: model_alias, endpoint, req_headers, req_body: body.to_vec(), started };
+    let log_base = LogBase { key_id: Some(key.id), model: model_alias, endpoint, req_headers, req_body: body, started };
 
     // Keep a second copy of the request for the swap-in-progress retry below.
     // `try_clone` returns None for a streaming body; ours is always in memory.
@@ -727,7 +726,7 @@ pub async fn proxy_handler(
         req_headers: log_base.req_headers,
         resp_headers,
         req_body: log_base.req_body,
-        resp_body: resp_body.to_vec(),
+        resp_body: resp_body.clone(),
     });
 
     // An upstream failure is passed through with its status, but clients parse
@@ -762,7 +761,7 @@ pub(crate) struct LogBase {
     pub model: Option<String>,
     pub endpoint: String,
     pub req_headers: String,
-    pub req_body: Vec<u8>,
+    pub req_body: Bytes,
     pub started: Instant,
 }
 
@@ -782,7 +781,7 @@ fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
         req_headers: base.req_headers,
         resp_headers: "{}".into(),
         req_body: base.req_body,
-        resp_body: Vec::new(),
+        resp_body: Bytes::new(),
     });
 }
 
@@ -999,7 +998,7 @@ impl StreamTee {
             req_headers: base.req_headers,
             resp_headers: std::mem::take(&mut self.resp_headers),
             req_body: base.req_body,
-            resp_body: std::mem::take(&mut self.capture),
+            resp_body: Bytes::from(std::mem::take(&mut self.capture)),
         })
     }
 

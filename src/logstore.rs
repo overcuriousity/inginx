@@ -21,8 +21,8 @@ pub struct LogRecord {
     pub error: Option<String>,
     pub req_headers: String,
     pub resp_headers: String,
-    pub req_body: Vec<u8>,
-    pub resp_body: Vec<u8>,
+    pub req_body: bytes::Bytes,
+    pub resp_body: bytes::Bytes,
 }
 
 /// Bodies above this many queued bytes are dropped; see `Config::log_queue_max_bytes`.
@@ -599,8 +599,8 @@ pub(crate) mod tests {
             error: None,
             req_headers: "{}".into(),
             resp_headers: "{}".into(),
-            req_body: b"request-payload".to_vec(),
-            resp_body: b"response-payload".to_vec(),
+            req_body: b"request-payload".to_vec().into(),
+            resp_body: b"response-payload".to_vec().into(),
         }
     }
 
@@ -622,8 +622,8 @@ pub(crate) mod tests {
             key_id: Some(key),
             endpoint: "/v1/chat/completions".into(),
             status,
-            req_body: req.to_string().into_bytes(),
-            resp_body: resp.to_string().into_bytes(),
+            req_body: req.to_string().into_bytes().into(),
+            resp_body: resp.to_string().into_bytes().into(),
             ..rec(ts)
         }
     }
@@ -776,7 +776,7 @@ pub(crate) mod tests {
     async fn garbage_bodies_still_log() {
         let db = testdb().await;
         let mut r = chat_rec("A", now(), 1, 200, json!({}), json!({}));
-        r.req_body = b"not json".to_vec();
+        r.req_body = b"not json".to_vec().into();
         log(&db, r).await;
         log(&db, chat_rec("B", now(), 1, 200, json!({"messages": 5}), json!({"choices": 5}))).await;
         assert_eq!(count(&db).await, 2);
