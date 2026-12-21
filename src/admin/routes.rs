@@ -245,7 +245,9 @@ async fn routes_area(st: &AppState, notice: Option<&str>) -> Result<Markup> {
                     "Extra paths for the models a mapping is assigned to, tried before the built-in routes. "
                     "Backend paths start at " code { "{root}" } ". "
                     code { "/a/*" } " to " code { "/b/*" } " maps everything below a path; "
-                    code { "{model}" } " becomes the backend model."
+                    code { "{model}" } " becomes the backend model. "
+                    "A backend path of " code { "/upstream/*" } ", " code { "/*" } " or a control route such as "
+                    code { "/unload" } " lets a restricted API key past its models."
                 }
                 form class="filters route-forms" hx-post="/admin/route-maps" {
                     div {

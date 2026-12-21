@@ -4,6 +4,25 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- llama-server's root routes (`/completion`, `/completions`, `/infill`, `/embedding`, `/embeddings`, `/rerank`, `/reranking`, `/tokenize`, `/detokenize`, `/apply-template`) and llama-swap's `/upstream/<model>/…` are served, with the same key checks, queue, logging and metering as `/v1`. With `admin_listen` set, the public listener serves them too.
+- Route mappings: named sets of `exposed path → backend path` rows, assigned per model on the new *Routes* page.
+- Manual models: more public names for a model the backend lists, each with its own route mapping.
+- llama-server's native token counts are used when a response has no `usage` object.
+
+### Changed
+- A sync no longer deletes models the backend does not list, nor their key grants. It suspends them: hidden from clients and `404 model_not_found`, active again when listed. Models are also suspended while the backend's `/models` request fails, and when it lists none. A backend with a suspended model is asked again every 30 s. Duplicate synced entries are still removed.
+- The model list moved from *Backends* to *Routes*.
+- `stream_options.include_usage` is injected only on `/v1/…` paths.
+
+### Removed
+- Per-model voice maps and upstream paths. They are dropped without conversion. To recreate an upstream path, add a route mapping with the client's path (such as `/v1/audio/transcriptions`) as the exposed path and assign it to the model. The backend path now starts at the backend URL without `/v1`, so `/inference` becomes `/v1/inference`; `{path}` becomes `*`, as in `/v1/*` → `/v1/models/{model}/*`.
+
+### Security
+- A key limited to certain models that sends `model` in the query string now gets `400 invalid_query`, on `/v1` routes too: some backends route by it, past the model the key was checked for.
+- A route mapping row pointing at `/upstream/*`, `/*` or a control route such as `/unload` lets a restricted key past its models. inginx does not refuse such rows.
+- A backend URL should end in `/v1`. Without it, `/v1/unload` reaches the backend's own `/unload`.
+
 ## [2026.12.1] - 2026-12-21
 
 ### Security
