@@ -139,7 +139,7 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
 }
 
 pub async fn import_backend(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    match registry::import_models(&st.db, id).await {
+    match registry::sync_models(&st.db, id, registry::SyncTrigger::Manual).await {
         Ok(sync) => render_backends(&st, Some(sync_notice(&sync))).await,
         Err(e) => render_backends(&st, Some(format!("Sync failed: {e}"))).await,
     }

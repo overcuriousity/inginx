@@ -10,6 +10,10 @@ pub struct Backend {
     pub upstream_api_key: Option<String>,
     pub enabled: bool,
     pub is_default: bool,
+    /// Unix seconds of the last model sync that reached the backend.
+    pub last_sync_at: Option<i64>,
+    /// Why the last sync failed; `None` once one succeeds.
+    pub last_sync_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -45,10 +49,12 @@ fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
         upstream_api_key: r.get(3)?,
         enabled: r.get::<_, i64>(4)? != 0,
         is_default: r.get::<_, i64>(5)? != 0,
+        last_sync_at: r.get(6)?,
+        last_sync_error: r.get(7)?,
     })
 }
 
-const BACKEND_COLS: &str = "id, name, base_url, upstream_api_key, enabled, is_default";
+const BACKEND_COLS: &str = "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, last_sync_error";
 
 fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
     Ok(Model {
@@ -126,7 +132,8 @@ pub async fn resolve(db: &Db, alias: &str) -> Result<Option<(Model, Backend)>> {
         let mut stmt = c.prepare(
             "SELECT m.id, m.backend_id, m.upstream_name, m.alias, m.enabled,
                     m.voice_map, m.created_at, m.upstream_path,
-                    b.id, b.name, b.base_url, b.upstream_api_key, b.enabled, b.is_default
+                    b.id, b.name, b.base_url, b.upstream_api_key, b.enabled, b.is_default,
+                    b.last_sync_at, b.last_sync_error
              FROM models m JOIN backends b ON b.id = m.backend_id
              WHERE m.alias = ?1 AND m.enabled = 1 AND b.enabled = 1",
         )?;
@@ -150,6 +157,8 @@ pub async fn resolve(db: &Db, alias: &str) -> Result<Option<(Model, Backend)>> {
                         upstream_api_key: r.get(11)?,
                         enabled: r.get::<_, i64>(12)? != 0,
                         is_default: r.get::<_, i64>(13)? != 0,
+                        last_sync_at: r.get(14)?,
+                        last_sync_error: r.get(15)?,
                     },
                 ))
             })
@@ -289,11 +298,43 @@ impl ModelSync {
     }
 }
 
-/// Makes the backend's models match `{base_url}/models`. A model is matched
-/// by upstream name, so a renamed alias stays one row. New names are added
-/// with alias = upstream name; rows whose name the backend no longer lists
-/// are deleted, with their key grants.
-pub async fn import_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
+/// Who asked for a sync. A scheduled sync refuses to empty a backend that
+/// has models, because a backend that lists nothing for a moment — llama-swap
+/// mid-reload, say — would otherwise cost every model and its key grants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncTrigger {
+    Manual,
+    Scheduled,
+}
+
+/// Bounds the `/models` fetch, so a backend that accepts the connection and
+/// never answers cannot hold up the admin page or the sync loop.
+const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Makes the backend's models match `{base_url}/models` and records the
+/// outcome on the backend. A model is matched by upstream name, so a renamed
+/// alias stays one row. New names are added with alias = upstream name; rows
+/// whose name the backend no longer lists are deleted, with their key grants.
+pub async fn sync_models(db: &Db, backend_id: i64, trigger: SyncTrigger) -> Result<ModelSync> {
+    let result = sync_models_inner(db, backend_id, trigger).await;
+    let error = result.as_ref().err().map(|e| format!("{e:#}"));
+    db.call(move |c| {
+        match error {
+            Some(e) => {
+                c.execute("UPDATE backends SET last_sync_error = ?1 WHERE id = ?2", rusqlite::params![e, backend_id])?
+            }
+            None => c.execute(
+                "UPDATE backends SET last_sync_at = ?1, last_sync_error = NULL WHERE id = ?2",
+                rusqlite::params![crate::db::now(), backend_id],
+            )?,
+        };
+        Ok(())
+    })
+    .await?;
+    result
+}
+
+async fn sync_models_inner(db: &Db, backend_id: i64, trigger: SyncTrigger) -> Result<ModelSync> {
     let backend = db
         .call(move |c| {
             Ok(c.query_row(
@@ -304,7 +345,7 @@ pub async fn import_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
         })
         .await?;
 
-    let mut req = reqwest::Client::new().get(format!("{}/models", backend.base_url));
+    let mut req = reqwest::Client::new().get(format!("{}/models", backend.base_url)).timeout(SYNC_TIMEOUT);
     if let Some(k) = &backend.upstream_api_key {
         req = req.bearer_auth(k);
     }
@@ -326,6 +367,9 @@ pub async fn import_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
             let rows = stmt.query_map([backend_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
             rows.collect::<rusqlite::Result<_>>()?
         };
+        if ids.is_empty() && !existing.is_empty() && trigger == SyncTrigger::Scheduled {
+            anyhow::bail!("backend listed no models; kept the {} known ones", existing.len());
+        }
         let mut kept = std::collections::HashSet::new();
         for (id, name) in existing {
             // Ordered by id, so the oldest row of a duplicated name is kept.
@@ -351,6 +395,38 @@ pub async fn import_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
         Ok(sync)
     })
     .await
+}
+
+/// One scheduled pass over every enabled backend, one at a time, so a
+/// backend sees a single `/models` request per pass.
+pub async fn sync_all(db: &Db) {
+    let backends = match list_backends(db).await {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::error!("model sync: cannot list backends: {e:#}");
+            return;
+        }
+    };
+    for b in backends.into_iter().filter(|b| b.enabled) {
+        match sync_models(db, b.id, SyncTrigger::Scheduled).await {
+            Ok(s) if s.is_noop() => {}
+            Ok(s) => tracing::info!(
+                backend = %b.name, added = ?s.added, removed = ?s.removed, clashed = ?s.clashed,
+                "model sync changed the model list"
+            ),
+            Err(e) => tracing::warn!(backend = %b.name, "model sync failed: {e:#}"),
+        }
+    }
+}
+
+/// Syncs every enabled backend at startup and then every `interval`.
+pub fn spawn_model_sync(db: Db, interval: std::time::Duration) {
+    tokio::spawn(async move {
+        loop {
+            sync_all(&db).await;
+            tokio::time::sleep(interval).await;
+        }
+    });
 }
 
 #[cfg(test)]
@@ -427,28 +503,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn import_models_dedups() {
+    async fn sync_models_dedups() {
         let db = testdb().await;
         let (url, _) = mock_upstream(&["qwen3-8b", "bge-m3"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
-        let mut sync = import_models(&db, b).await.unwrap();
+        let mut sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
         sync.added.sort();
         assert_eq!(sync.added, vec!["bge-m3".to_string(), "qwen3-8b".to_string()]);
-        assert!(import_models(&db, b).await.unwrap().is_noop());
+        assert!(sync_models(&db, b, SyncTrigger::Manual).await.unwrap().is_noop());
     }
 
     /// A renamed alias must not make the next import add the same upstream
     /// model a second time.
     #[tokio::test]
-    async fn import_keeps_renamed_alias_single() {
+    async fn sync_keeps_renamed_alias_single() {
         let db = testdb().await;
         let (url, _) = mock_upstream(&["qwen3-8b-q4"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
-        import_models(&db, b).await.unwrap();
+        sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
         let id = list_models(&db).await.unwrap()[0].id;
         set_model_alias(&db, id, "qwen3").await.unwrap();
 
-        assert!(import_models(&db, b).await.unwrap().is_noop());
+        assert!(sync_models(&db, b, SyncTrigger::Manual).await.unwrap().is_noop());
         let models = list_models(&db).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].alias, "qwen3");
@@ -457,14 +533,14 @@ mod tests {
     /// The model list follows the backend: what it stops listing is removed,
     /// what it starts listing is added.
     #[tokio::test]
-    async fn import_follows_upstream_changes() {
+    async fn sync_follows_upstream_changes() {
         let db = testdb().await;
         let (url, list) = mock_upstream(&["llama-3.1-8b", "bge-m3"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
-        import_models(&db, b).await.unwrap();
+        sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
 
         *list.lock().unwrap() = vec!["llama-3.1-8b-instruct".into(), "bge-m3".into()];
-        let sync = import_models(&db, b).await.unwrap();
+        let sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
         assert_eq!(sync.added, vec!["llama-3.1-8b-instruct".to_string()]);
         assert_eq!(sync.removed, vec!["llama-3.1-8b".to_string()]);
         assert_eq!(upstream_names(&list_models(&db).await.unwrap()), vec!["bge-m3", "llama-3.1-8b-instruct"]);
@@ -473,15 +549,15 @@ mod tests {
     /// Only the synced backend's models are touched, and a name another
     /// backend already uses as an alias is reported instead of dropped.
     #[tokio::test]
-    async fn import_reports_alias_clash_and_spares_other_backends() {
+    async fn sync_reports_alias_clash_and_spares_other_backends() {
         let db = testdb().await;
         let (url1, _) = mock_upstream(&["shared"]).await;
         let (url2, _) = mock_upstream(&["shared", "own"]).await;
         let b1 = add_backend(&db, "gpu1", &url1, None, true).await.unwrap();
         let b2 = add_backend(&db, "gpu2", &url2, None, false).await.unwrap();
-        import_models(&db, b1).await.unwrap();
+        sync_models(&db, b1, SyncTrigger::Manual).await.unwrap();
 
-        let sync = import_models(&db, b2).await.unwrap();
+        let sync = sync_models(&db, b2, SyncTrigger::Manual).await.unwrap();
         assert_eq!(sync.added, vec!["own".to_string()]);
         assert_eq!(sync.clashed, vec!["shared".to_string()]);
         assert!(sync.removed.is_empty());
@@ -492,17 +568,71 @@ mod tests {
     /// Rows that earlier builds duplicated (same backend, same upstream name)
     /// collapse to the oldest one, which keeps its alias and key grants.
     #[tokio::test]
-    async fn import_collapses_existing_duplicates() {
+    async fn sync_collapses_existing_duplicates() {
         let db = testdb().await;
         let (url, _) = mock_upstream(&["m"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
         let keep = add_model(&db, b, "m", "renamed").await.unwrap();
         add_model(&db, b, "m", "m").await.unwrap();
 
-        let sync = import_models(&db, b).await.unwrap();
+        let sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
         assert_eq!(sync.removed, vec!["m".to_string()]);
         let models = list_models(&db).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, keep);
+    }
+
+    /// A scheduled sync keeps a backend's models when it suddenly lists none
+    /// and records why; a manual sync does what it was asked.
+    #[tokio::test]
+    async fn scheduled_sync_keeps_models_when_upstream_lists_none() {
+        let db = testdb().await;
+        let (url, list) = mock_upstream(&["a", "b"]).await;
+        let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        sync_models(&db, b, SyncTrigger::Scheduled).await.unwrap();
+
+        list.lock().unwrap().clear();
+        let err = sync_models(&db, b, SyncTrigger::Scheduled).await.unwrap_err();
+        assert!(err.to_string().contains("listed no models"), "{err}");
+        assert_eq!(list_models(&db).await.unwrap().len(), 2);
+        let be = &list_backends(&db).await.unwrap()[0];
+        assert!(be.last_sync_error.as_deref().unwrap_or_default().contains("listed no models"));
+
+        let sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
+        assert_eq!(sync.removed.len(), 2);
+        assert!(list_models(&db).await.unwrap().is_empty());
+        let be = &list_backends(&db).await.unwrap()[0];
+        assert!(be.last_sync_error.is_none() && be.last_sync_at.is_some());
+    }
+
+    /// An unreachable backend leaves its models alone and records the error.
+    #[tokio::test]
+    async fn sync_against_unreachable_backend_keeps_models() {
+        let db = testdb().await;
+        let b = add_backend(&db, "gpu1", "http://127.0.0.1:1", None, true).await.unwrap();
+        add_model(&db, b, "m", "m").await.unwrap();
+        assert!(sync_models(&db, b, SyncTrigger::Scheduled).await.is_err());
+        assert_eq!(list_models(&db).await.unwrap().len(), 1);
+        let be = &list_backends(&db).await.unwrap()[0];
+        assert!(be.last_sync_error.is_some() && be.last_sync_at.is_none());
+    }
+
+    /// A pass syncs enabled backends and leaves disabled ones untouched.
+    #[tokio::test]
+    async fn sync_all_skips_disabled_backends() {
+        let db = testdb().await;
+        let (url, _) = mock_upstream(&["m"]).await;
+        let on = add_backend(&db, "on", &url, None, true).await.unwrap();
+        let off = add_backend(&db, "off", &url, None, false).await.unwrap();
+        db.call(move |c| {
+            c.execute("UPDATE backends SET enabled = 0 WHERE id = ?1", [off])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        sync_all(&db).await;
+        let models = list_models(&db).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].backend_id, on);
     }
 }
