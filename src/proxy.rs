@@ -86,6 +86,11 @@ pub fn router(state: AppState) -> Router {
 /// the body. See the note in `router` for why this is a layer and not a step
 /// inside `proxy_handler`.
 async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Next) -> Response {
+    // A write reached the database but not the in-memory catalog: the old
+    // snapshot might still let a revoked key in, so nobody is let in.
+    if let Err(e) = st.db.catalog() {
+        return lookup_failed(&e);
+    }
     let ip = client_ip(
         req.headers(),
         PeerAddr(req.extensions().get::<axum::extract::ConnectInfo<std::net::SocketAddr>>().map(|ci| ci.0)),
@@ -121,7 +126,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
         }
         Err(e) => {
             tracing::error!("auth failure: {e}");
-            openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
+            lookup_failed(&e)
         }
     }
 }
@@ -132,7 +137,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
 /// most wants to see. The body is deliberately absent: the layer runs before
 /// it is read, so an unauthenticated caller still cannot make us buffer one.
 fn log_auth_failure(st: &AppState, endpoint: String, req_headers: String, error: &str) {
-    st.log.send(LogRecord {
+    st.log.send_rejected(LogRecord {
         id: ulid::Ulid::generate().to_string(),
         ts: now(),
         key_id: None,
@@ -146,9 +151,21 @@ fn log_auth_failure(st: &AppState, endpoint: String, req_headers: String, error:
         error: Some(error.to_string()),
         req_headers,
         resp_headers: "{}".into(),
-        req_body: Vec::new(),
-        resp_body: Vec::new(),
+        req_body: Bytes::new(),
+        resp_body: Bytes::new(),
     });
+}
+
+/// 503 while the catalog is stale, 500 for anything else.
+fn lookup_failed(e: &anyhow::Error) -> Response {
+    if e.is::<crate::db::CatalogUnavailable>() {
+        return openai_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "The proxy's key and model list could not be refreshed; try again shortly.",
+            "catalog_unavailable",
+        );
+    }
+    openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
 }
 
 pub fn openai_error(status: StatusCode, msg: &str, code: &str) -> Response {
@@ -231,7 +248,7 @@ async fn models_handler(State(st): State<AppState>, Extension(key): Extension<Ap
         .into_response(),
         Err(e) => {
             tracing::error!("models query failed: {e}");
-            openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal")
+            lookup_failed(&e)
         }
     }
 }
@@ -559,7 +576,7 @@ pub async fn proxy_handler(
         Ok(Err(refusal)) => return openai_error(refusal.status, &refusal.message, refusal.code),
         Err(e) => {
             tracing::error!("routing failed: {e}");
-            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
+            return lookup_failed(&e);
         }
     };
     let route::Target {
@@ -579,7 +596,7 @@ pub async fn proxy_handler(
     if let Some(map) = voice_map.as_deref() {
         if content_type.starts_with("application/json") {
             if let Some(rewritten) = apply_voice_map(&upstream_body, map) {
-                upstream_body = rewritten;
+                upstream_body = Bytes::from(rewritten);
             }
         }
     }
@@ -604,8 +621,7 @@ pub async fn proxy_handler(
     }
 
     let req_headers = headers_json(&headers);
-    let log_base =
-        LogBase { key_id: Some(key.id), model: model_alias, endpoint, req_headers, req_body: body.to_vec(), started };
+    let log_base = LogBase { key_id: Some(key.id), model: model_alias, endpoint, req_headers, req_body: body, started };
 
     // Keep a second copy of the request for the swap-in-progress retry below.
     // `try_clone` returns None for a streaming body; ours is always in memory.
@@ -710,7 +726,7 @@ pub async fn proxy_handler(
         req_headers: log_base.req_headers,
         resp_headers,
         req_body: log_base.req_body,
-        resp_body: resp_body.to_vec(),
+        resp_body: resp_body.clone(),
     });
 
     // An upstream failure is passed through with its status, but clients parse
@@ -745,7 +761,7 @@ pub(crate) struct LogBase {
     pub model: Option<String>,
     pub endpoint: String,
     pub req_headers: String,
-    pub req_body: Vec<u8>,
+    pub req_body: Bytes,
     pub started: Instant,
 }
 
@@ -765,7 +781,7 @@ fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
         req_headers: base.req_headers,
         resp_headers: "{}".into(),
         req_body: base.req_body,
-        resp_body: Vec::new(),
+        resp_body: Bytes::new(),
     });
 }
 
@@ -982,7 +998,7 @@ impl StreamTee {
             req_headers: base.req_headers,
             resp_headers: std::mem::take(&mut self.resp_headers),
             req_body: base.req_body,
-            resp_body: std::mem::take(&mut self.capture),
+            resp_body: Bytes::from(std::mem::take(&mut self.capture)),
         })
     }
 

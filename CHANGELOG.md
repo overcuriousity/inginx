@@ -10,12 +10,17 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A request path with a `.` or `..` segment, plain or percent-encoded, or an encoded `/` or `\`, is refused (`400 invalid_path`). Before, `/v1/%2e%2e/...` climbed out of a backend's base URL to the backend's own routes, such as llama-swap's `/upstream/<model>/` and `/unload`.
 
 ### Fixed
+- A slow request-log write no longer holds up API key checks: the log writes on its own database connection, compresses bodies before taking it, and writes in batches.
+- Under load the request log no longer drops whole records. Every request keeps its row and usage; only bodies may be dropped, and the row says so. Floods of rejected (401) requests are capped at 10 000 queued rows. A normal shutdown writes everything queued.
 - A streaming request whose `stream_options` is not an object no longer drops the connection with a panic; it is forwarded untouched and its usage estimated.
 
 ### Added
+- `log_queue_max_bytes` (default 256 MiB): bodies waiting to be logged. Rows past it are logged without bodies, shown as "Bodies dropped under load" and exported with `bodies_dropped`.
 - A key that reaches exactly one model may leave `model` out; its requests go to that model. A scoped key with several models gets `400 missing_model`, as with OpenAI.
 
 ### Changed
+- Keys, grants, models and backends are served from memory and reloaded on every change, and every 30 s for edits made outside inginx. A revoke applies from the next request. If a change can't be loaded, API requests get `503 catalog_unavailable` until it can.
+- Request bodies are held once in memory instead of copied for the backend, the retry and the log.
 - Releases are cut by pushing a `vYYYY.M.N` tag, never on every push.
 - Releases carry static musl binaries for x86_64 and aarch64, offline bundles (systemd unit, nginx template, example config) with `SHA256SUMS`, a vendored source archive and build-provenance attestations. `install.sh` supports aarch64.
 - `examples/inginx.service` moved to `deploy/inginx.service`.

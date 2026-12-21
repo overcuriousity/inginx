@@ -28,6 +28,7 @@ struct Row {
     resp_headers: String,
     req_body: Vec<u8>,
     resp_body: Vec<u8>,
+    bodies_dropped: bool,
 }
 
 async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
@@ -36,7 +37,7 @@ async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
         let mut sql = String::from(
             "SELECT id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
                     prompt_tokens, completion_tokens, usage_source, error,
-                    req_headers, resp_headers, req_body, resp_body
+                    req_headers, resp_headers, req_body, resp_body, bodies_dropped
              FROM requests WHERE 1=1",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -77,6 +78,7 @@ async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
                 resp_headers: r.get::<_, Option<String>>(13)?.unwrap_or_default(),
                 req_body: r.get::<_, Option<Vec<u8>>>(14)?.unwrap_or_default(),
                 resp_body: r.get::<_, Option<Vec<u8>>>(15)?.unwrap_or_default(),
+                bodies_dropped: r.get::<_, i64>(16)? != 0,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -120,6 +122,7 @@ pub async fn native_jsonl(db: &Db, filter: &Filter) -> Result<String> {
             "resp_headers": serde_json::from_str::<Value>(&r.resp_headers).unwrap_or(Value::Null),
             "req_body": body_value(&decompress(&r.req_body)),
             "resp_body": body_value(&decompress(&r.resp_body)),
+            "bodies_dropped": r.bodies_dropped,
         });
         out.push_str(&line.to_string());
         out.push('\n');
@@ -137,6 +140,7 @@ fn trace_span_ids(ulid: &str) -> (String, String) {
 fn otel_attr(key: &str, value: Value) -> Value {
     let v = match value {
         Value::String(s) => json!({"stringValue": s}),
+        Value::Bool(b) => json!({"boolValue": b}),
         Value::Number(n) if n.is_i64() || n.is_u64() => {
             json!({"intValue": n.to_string()})
         }
@@ -174,6 +178,9 @@ pub async fn otel_jsonl(db: &Db, filter: &Filter) -> Result<String> {
             attributes.push(otel_attr("inginx.api_key_id", json!(kid)));
         }
         attributes.push(otel_attr("inginx.usage_source", json!(r.usage_source)));
+        if r.bodies_dropped {
+            attributes.push(otel_attr("inginx.bodies_dropped", json!(true)));
+        }
         let events = vec![
             json!({
                 "timeUnixNano": start_ns.to_string(),
@@ -238,8 +245,8 @@ mod tests {
             error: None,
             req_headers: "{}".into(),
             resp_headers: "{}".into(),
-            req_body: br#"{"messages":[{"content":"hello"}]}"#.to_vec(),
-            resp_body: br#"{"choices":[]}"#.to_vec(),
+            req_body: br#"{"messages":[{"content":"hello"}]}"#.to_vec().into(),
+            resp_body: br#"{"choices":[]}"#.to_vec().into(),
         };
         let w = crate::logstore::spawn_writer(db.clone());
         w.send(rec);
@@ -282,5 +289,43 @@ mod tests {
         assert_eq!(input["value"]["intValue"], "5");
         assert_eq!(span["events"].as_array().unwrap().len(), 2);
         assert_eq!(span["startTimeUnixNano"], "1000000000000");
+    }
+
+    #[tokio::test]
+    async fn exports_carry_the_dropped_flag() {
+        let db = testdb().await;
+        seed(&db, 1000, "kept").await;
+        seed(&db, 1001, "gone").await;
+        // `seed` returns once any row exists; wait for the second one.
+        for _ in 0..100 {
+            let n = db
+                .call(|c| Ok(c.execute("UPDATE requests SET bodies_dropped = 1 WHERE model = 'gone'", [])?))
+                .await
+                .unwrap();
+            if n == 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        let out = native_jsonl(&db, &Filter::default()).await.unwrap();
+        let lines: Vec<Value> = out.trim().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(lines[0]["bodies_dropped"], false);
+        assert_eq!(lines[1]["bodies_dropped"], true);
+
+        let out = otel_jsonl(&db, &Filter::default()).await.unwrap();
+        let flags: Vec<bool> = out
+            .trim()
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).unwrap();
+                v["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|a| a["key"] == "inginx.bodies_dropped" && a["value"]["boolValue"] == true)
+            })
+            .collect();
+        assert_eq!(flags, vec![false, true]);
     }
 }

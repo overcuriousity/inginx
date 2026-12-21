@@ -8,6 +8,7 @@ use crate::db::Db;
 use crate::keys::{self, ApiKey};
 use crate::multipart::{self, Field, Form};
 use crate::{metering, registry};
+use axum::body::Bytes;
 use axum::http::StatusCode;
 
 /// A request that will be forwarded.
@@ -20,7 +21,7 @@ pub struct Target {
     pub upstream_path: Option<String>,
     pub backend: registry::Backend,
     /// The exact bytes to forward.
-    pub body: Vec<u8>,
+    pub body: Bytes,
     /// inginx asked for the usage chunk; it is filtered out of the stream.
     pub usage_injected: bool,
 }
@@ -86,7 +87,7 @@ fn invalid_body() -> Refusal {
 }
 
 /// Decides where a request goes, or why it does not go anywhere.
-pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &[u8]) -> anyhow::Result<Result<Target, Refusal>> {
+pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &Bytes) -> anyhow::Result<Result<Target, Refusal>> {
     let kind = classify(content_type, body);
     let named = match &kind {
         Kind::Json(v) => v.get("model").and_then(|m| m.as_str()).map(String::from),
@@ -120,9 +121,9 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &[u8]) -> an
             let (body, usage_injected) = match kind {
                 Kind::Json(mut v) => {
                     let (changed, injected) = metering::prepare_upstream_json(&mut v, None);
-                    (if changed { serde_json::to_vec(&v)? } else { body.to_vec() }, injected)
+                    (if changed { Bytes::from(serde_json::to_vec(&v)?) } else { body.clone() }, injected)
                 }
-                _ => (body.to_vec(), false),
+                _ => (body.clone(), false),
             };
             return Ok(Ok(Target {
                 alias: None,
@@ -165,14 +166,14 @@ pub async fn route(db: &Db, key: &ApiKey, content_type: &str, body: &[u8]) -> an
     let (body, usage_injected) = match kind {
         Kind::Json(mut v) => {
             let (_, injected) = metering::prepare_upstream_json(&mut v, Some(&upstream));
-            (serde_json::to_vec(&v)?, injected)
+            (Bytes::from(serde_json::to_vec(&v)?), injected)
         }
         Kind::Multipart(form) => match form.set(body, "model", &upstream) {
-            Some(b) => (b, false),
+            Some(b) => (Bytes::from(b), false),
             None => return Ok(Err(invalid_body())),
         },
         // A named model only comes from a JSON or multipart body.
-        Kind::Empty | Kind::BadMultipart | Kind::Other => (body.to_vec(), false),
+        Kind::Empty | Kind::BadMultipart | Kind::Other => (body.clone(), false),
     };
     Ok(Ok(Target {
         alias: Some(model.alias),
@@ -208,14 +209,14 @@ mod tests {
     }
 
     async fn target(db: &Db, key: &ApiKey, ct: &str, body: &[u8]) -> Target {
-        match route(db, key, ct, body).await.unwrap() {
+        match route(db, key, ct, &Bytes::copy_from_slice(body)).await.unwrap() {
             Ok(t) => t,
             Err(r) => panic!("refused: {} {} {}", r.status, r.code, r.message),
         }
     }
 
     async fn refusal(db: &Db, key: &ApiKey, ct: &str, body: &[u8]) -> Refusal {
-        match route(db, key, ct, body).await.unwrap() {
+        match route(db, key, ct, &Bytes::copy_from_slice(body)).await.unwrap() {
             Ok(t) => panic!("routed to {:?}", t.alias),
             Err(r) => r,
         }
@@ -322,7 +323,7 @@ mod tests {
         assert!(t.upstream_model.is_none());
         assert!(json(&t.body).get("model").is_none());
         let t = target(&db, &k, "text/plain", b"ping").await;
-        assert_eq!(t.body, b"ping");
+        assert_eq!(&t.body[..], b"ping");
     }
 
     #[tokio::test]

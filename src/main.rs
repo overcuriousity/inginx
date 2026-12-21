@@ -38,7 +38,9 @@ async fn main() -> Result<()> {
         .init();
 
     let db = db::Db::open(&cfg.db_path)?;
-    let log = logstore::spawn_writer(db.clone());
+    db::spawn_catalog_reload(db.clone(), std::time::Duration::from_secs(30));
+    let (log, log_drain) = logstore::spawn_writer_with(db.clone(), cfg.log_queue_max_bytes);
+    let log_closer = log.clone();
     logstore::spawn_pruner(db.clone());
     if cfg.model_sync_interval_secs > 0 {
         registry::spawn_model_sync(db.clone(), std::time::Duration::from_secs(cfg.model_sync_interval_secs));
@@ -121,6 +123,13 @@ async fn main() -> Result<()> {
                 .with_graceful_shutdown(shutdown_signal())
                 .await?;
         }
+    }
+
+    // Both listeners have stopped: write what the log still holds.
+    log_closer.close();
+    let left = log_drain.finish(std::time::Duration::from_secs(30)).await;
+    if left > 0 {
+        tracing::error!("shutting down with {left} request log records unwritten");
     }
     Ok(())
 }

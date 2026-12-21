@@ -363,8 +363,8 @@ mod tests {
                 error: None,
                 req_headers: "{}".into(),
                 resp_headers: "{}".into(),
-                req_body: br#"{"messages":[{"content":"seekable-needle"}]}"#.to_vec(),
-                resp_body: br#"{"choices":[]}"#.to_vec(),
+                req_body: br#"{"messages":[{"content":"seekable-needle"}]}"#.to_vec().into(),
+                resp_body: br#"{"choices":[]}"#.to_vec().into(),
             };
             st.log.send(rec);
         }
@@ -421,8 +421,8 @@ mod tests {
             error: None,
             req_headers: "{}".into(),
             resp_headers: "{}".into(),
-            req_body: b"{}".to_vec(),
-            resp_body: b"{}".to_vec(),
+            req_body: b"{}".to_vec().into(),
+            resp_body: b"{}".to_vec().into(),
         });
         for _ in 0..100 {
             let n: i64 =
@@ -558,5 +558,23 @@ mod tests {
             assert_eq!(r.status(), StatusCode::OK, "{file}");
             assert_eq!(r.headers().get(header::CONTENT_TYPE).unwrap(), ctype, "{file}");
         }
+    }
+
+    #[tokio::test]
+    async fn log_detail_says_bodies_were_dropped() {
+        use crate::logstore::tests::{chat_rec, log};
+        let (st, app, cookie) = logged_in().await;
+        let t = crate::db::now();
+        log(&st.db, chat_rec("KEPT", t, 1, 200, serde_json::json!({"q": 1}), serde_json::json!({"a": 1}))).await;
+        log(&st.db, chat_rec("GONE", t, 1, 200, serde_json::json!({}), serde_json::json!({}))).await;
+        st.db.call(|c| Ok(c.execute("UPDATE requests SET bodies_dropped = 1 WHERE id = 'GONE'", [])?)).await.unwrap();
+
+        let (status, html) = get_page(&app, "/admin/logs/GONE", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(html.contains("Bodies dropped under load"), "{html}");
+        assert!(!html.contains("(download)"), "no payload blocks for dropped bodies");
+
+        let (_, html) = get_page(&app, "/admin/logs/KEPT", &cookie).await;
+        assert!(!html.contains("Bodies dropped under load"));
     }
 }

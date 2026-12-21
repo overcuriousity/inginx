@@ -661,7 +661,7 @@ async fn rejected_requests_are_logged_and_then_throttled() {
     assert!(key_id.is_none());
     // The layer runs before the body is read, and that stays true: an
     // unauthenticated caller still cannot make us buffer a body.
-    let (req_body, _) = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap();
+    let req_body = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap().req;
     assert!(req_body.is_empty());
 }
 
@@ -826,7 +826,7 @@ async fn the_client_never_sees_the_backends_model_name() {
         .unwrap();
     let mut logged_upstream = false;
     for id in ids {
-        let (_, resp) = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap();
+        let resp = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap().resp;
         if String::from_utf8_lossy(&resp).contains("m-upstream") {
             logged_upstream = true;
         }
@@ -1101,4 +1101,254 @@ async fn dot_segments_cannot_leave_the_backend_base_path() {
         let status = raw_post(ctx.inginx, path, &key, r#"{"model":"n"}"#).await;
         assert_eq!(status, 400, "{path} must be refused, not forwarded to the backend's root");
     }
+}
+
+async fn key_id(db: &Db, plain: &str) -> i64 {
+    let hash = keys::hash_key(plain);
+    db.call(move |c| Ok(c.query_row("SELECT id FROM api_keys WHERE key_hash = ?1", [hash], |r| r.get(0))?))
+        .await
+        .unwrap()
+}
+
+async fn chat_status(ctx: &Ctx, key: &str, model: &str) -> u16 {
+    reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(key)
+        .timeout(std::time::Duration::from_secs(5))
+        .json(&serde_json::json!({"model": model, "messages": []}))
+        .send()
+        .await
+        .unwrap()
+        .status()
+        .as_u16()
+}
+
+/// Holds the main connection until the returned sender is dropped or sent to.
+async fn hold_main_connection(db: &Db) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+    let db = db.clone();
+    let h = tokio::spawn(async move {
+        db.call(move |_| {
+            let _ = held_tx.send(());
+            let _ = rx.recv();
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+    held_rx.await.unwrap();
+    (tx, h)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auth_does_not_wait_on_the_main_connection() {
+    let ctx = setup().await;
+    let (release, h) = hold_main_connection(&ctx.db).await;
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 200);
+    release.send(()).unwrap();
+    h.await.unwrap();
+}
+
+#[tokio::test]
+async fn revocation_applies_to_the_next_request() {
+    let ctx = setup().await;
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 200);
+    keys::revoke(&ctx.db, key_id(&ctx.db, &ctx.key).await).await.unwrap();
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 401);
+}
+
+#[tokio::test]
+async fn narrowing_a_grant_applies_to_the_next_request() {
+    let ctx = setup().await;
+    add_other_model(&ctx).await;
+    let key = scoped_key(&ctx, &["m", "other"]).await;
+    assert_eq!(chat_status(&ctx, &key, "m").await, 200);
+    let other = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == "other").unwrap();
+    keys::set_models(&ctx.db, key_id(&ctx.db, &key).await, false, &[other.id]).await.unwrap();
+    assert_eq!(chat_status(&ctx, &key, "m").await, 404);
+}
+
+#[tokio::test]
+async fn disabling_a_model_applies_to_the_next_request() {
+    let ctx = setup().await;
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 200);
+    let m = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == "m").unwrap();
+    registry::set_model_enabled(&ctx.db, m.id, false).await.unwrap();
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 404);
+}
+
+#[tokio::test]
+async fn unfiltered_and_cascading_deletes_reach_the_catalog() {
+    let ctx = setup().await;
+    add_other_model(&ctx).await;
+    let key = scoped_key(&ctx, &["m"]).await;
+    assert_eq!(chat_status(&ctx, &key, "m").await, 200);
+    ctx.db.call(|c| Ok(c.execute("DELETE FROM key_models", [])?)).await.unwrap();
+    assert_eq!(chat_status(&ctx, &key, "m").await, 404);
+
+    assert_eq!(chat_status(&ctx, &ctx.key, "other").await, 200);
+    let other = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == "other").unwrap();
+    ctx.db.call(move |c| Ok(c.execute("DELETE FROM models WHERE id = ?1", [other.id])?)).await.unwrap();
+    assert_eq!(chat_status(&ctx, &ctx.key, "other").await, 404);
+}
+
+#[tokio::test]
+async fn failed_rebuild_after_a_write_fails_closed() {
+    let ctx = setup().await;
+    let b = keys::create(&ctx.db, "b", true, &[], None).await.unwrap();
+    let a_id = key_id(&ctx.db, &ctx.key).await;
+    ctx.db.fail_next_rebuild();
+    assert!(keys::revoke(&ctx.db, a_id).await.is_err());
+
+    let resp =
+        reqwest::Client::new().get(format!("http://{}/v1/models", ctx.inginx)).bearer_auth(&b).send().await.unwrap();
+    assert_eq!(resp.status(), 503);
+    let v: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "catalog_unavailable");
+    assert_eq!(v["error"]["message"], "The proxy's key and model list could not be refreshed; try again shortly.");
+
+    ctx.db.reload_catalog().await.unwrap();
+    assert_eq!(chat_status(&ctx, &b, "m").await, 200);
+    assert_eq!(chat_status(&ctx, &ctx.key, "m").await, 401);
+}
+
+#[tokio::test]
+async fn out_of_band_edits_are_picked_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.db");
+    let db = Db::open(&path).unwrap();
+    let plain = keys::create(&db, "k", true, &[], None).await.unwrap();
+    let hash = keys::hash_key(&plain);
+    inginx::db::spawn_catalog_reload(db.clone(), std::time::Duration::from_millis(50));
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other.execute("UPDATE api_keys SET revoked_at = 1 WHERE key_hash = ?1", [&hash]).unwrap();
+    for _ in 0..40 {
+        if keys::authenticate(&db, &plain).await.unwrap().is_none() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    panic!("an out-of-band revocation was never picked up");
+}
+
+#[tokio::test]
+async fn streamed_response_under_tiny_budget_keeps_its_row() {
+    let ctx = setup_with(|st| st.log = logstore::spawn_writer_with(st.db.clone(), 1).0).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({
+            "model":"m","stream":true,
+            "stream_options":{"include_usage":true},
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.text().await.unwrap().contains("[DONE]"));
+    wait_for_rows(&ctx.db, 1).await;
+    let (dropped, ct): (i64, i64) = ctx
+        .db
+        .call(|c| {
+            Ok(c.query_row("SELECT bodies_dropped, completion_tokens FROM requests", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!((dropped, ct), (1, 3));
+}
+
+#[tokio::test]
+async fn rewritten_body_is_logged_as_sent() {
+    let ctx = setup().await;
+    let sent = r#"{"model":"m","messages":[{"role":"user","content":"exact bytes"}]}"#;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .header("content-type", "application/json")
+        .body(sent)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    wait_for_rows(&ctx.db, 1).await;
+    let id: String = ctx.db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
+    let b = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap();
+    assert_eq!(b.req, sent.as_bytes());
+}
+
+/// Run by hand: `cargo test --release --test integration load_keeps_every_usage_row -- --ignored`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn load_keeps_every_usage_row() {
+    const BUDGET: usize = 8 * 1024 * 1024;
+    let mut writer = None;
+    let ctx = setup_with(|st| {
+        let (w, _) = logstore::spawn_writer_with(st.db.clone(), BUDGET);
+        writer = Some(w.clone());
+        st.log = w;
+    })
+    .await;
+    let writer = writer.unwrap();
+
+    // The log connection is busy for the first two seconds of the burst.
+    let held = ctx.db.clone();
+    let holder = tokio::spawn(async move {
+        held.call_log(|_| {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            Ok(())
+        })
+        .await
+        .unwrap();
+    });
+
+    let client = reqwest::Client::new();
+    // Under the mock backend's 2 MB default body limit.
+    let pad = "x".repeat(1536 * 1024);
+    let mut tasks = Vec::new();
+    for i in 0..200 {
+        let client = client.clone();
+        let url = format!("http://{}", ctx.inginx);
+        let key = ctx.key.clone();
+        let pad = pad.clone();
+        tasks.push(tokio::spawn(async move {
+            let req = if i % 2 == 0 {
+                client.post(format!("{url}/v1/chat/completions")).json(&serde_json::json!({
+                    "model": "m", "stream": true, "messages": [{"role": "user", "content": "hi"}]
+                }))
+            } else {
+                client.post(format!("{url}/v1/echo")).json(&serde_json::json!({"model": "m", "pad": pad}))
+            };
+            let resp = req.bearer_auth(&key).send().await.unwrap();
+            assert_eq!(resp.status(), 200);
+            resp.bytes().await.unwrap();
+        }));
+    }
+    for t in tasks {
+        t.await.unwrap();
+    }
+    holder.await.unwrap();
+
+    for _ in 0..1000 {
+        let n: i64 =
+            ctx.db.call(|c| Ok(c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?)).await.unwrap();
+        if n >= 200 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let (rows, usage): (i64, i64) = ctx
+        .db
+        .call(|c| {
+            Ok((
+                c.query_row("SELECT count(*) FROM requests", [], |r| r.get(0))?,
+                c.query_row("SELECT sum(n_requests) FROM usage_hourly", [], |r| r.get(0))?,
+            ))
+        })
+        .await
+        .unwrap();
+    assert_eq!((rows, usage), (200, 200));
+    assert!(writer.max_reserved_bytes() <= BUDGET, "{}", writer.max_reserved_bytes());
 }

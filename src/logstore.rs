@@ -2,9 +2,11 @@ use crate::db::{now, Db};
 use crate::metering::Usage;
 use crate::toolcalls::{self, Extracted};
 use anyhow::Result;
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 use tokio::sync::mpsc;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LogRecord {
     pub id: String,
     pub ts: i64,
@@ -19,18 +21,143 @@ pub struct LogRecord {
     pub error: Option<String>,
     pub req_headers: String,
     pub resp_headers: String,
-    pub req_body: Vec<u8>,
-    pub resp_body: Vec<u8>,
+    pub req_body: bytes::Bytes,
+    pub resp_body: bytes::Bytes,
 }
 
+/// Bodies above this many queued bytes are dropped; see `Config::log_queue_max_bytes`.
+pub const DEFAULT_QUEUE_MAX_BYTES: usize = 256 * 1024 * 1024;
+const BATCH: usize = 64;
+const REJECTED_QUEUE: usize = 10_000;
+const LEAN_ALARM: usize = 100_000;
+
+/// Sends request records to the writer. Never blocks and never fails the
+/// request: a record with a valid key always gets its row and usage, at worst
+/// without its bodies; a rejected (401) record may be dropped under a flood.
 #[derive(Clone)]
-pub struct LogWriter(mpsc::Sender<LogRecord>);
+pub struct LogWriter(Arc<Shared>);
+
+struct Senders {
+    /// Records with bodies, admitted against the byte budget.
+    full: mpsc::UnboundedSender<(LogRecord, usize)>,
+    /// Records whose bodies didn't fit. Never drops.
+    lean: mpsc::UnboundedSender<LogRecord>,
+    /// 401s, bounded so unauthenticated callers can't grow memory.
+    rejected: mpsc::Sender<LogRecord>,
+}
+
+struct Shared {
+    senders: std::sync::RwLock<Option<Senders>>,
+    budget: usize,
+    reserved: AtomicUsize,
+    /// High-water mark of `reserved`, for the load test.
+    max_reserved: AtomicUsize,
+    lean_len: AtomicUsize,
+    lean_alarm: AtomicBool,
+    rejected_dropped: AtomicU64,
+    last_drop_warn: AtomicI64,
+    /// Records accepted and not yet written or given up.
+    queued: AtomicUsize,
+}
+
+impl Shared {
+    fn release(&self, bytes: usize) {
+        self.reserved.fetch_sub(bytes, Ordering::SeqCst);
+    }
+
+    /// Reserves `bytes` of the body budget, if they fit.
+    fn reserve(&self, bytes: usize) -> bool {
+        self.reserved
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| cur.checked_add(bytes).filter(|n| *n <= self.budget))
+            .map(|prev| self.max_reserved.fetch_max(prev + bytes, Ordering::SeqCst))
+            .is_ok()
+    }
+}
 
 impl LogWriter {
-    pub fn send(&self, rec: LogRecord) {
-        if let Err(e) = self.0.try_send(rec) {
-            tracing::warn!("log channel full or closed, dropping record: {e}");
+    pub fn send(&self, mut rec: LogRecord) {
+        let sh = &self.0;
+        let guard = sh.senders.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tx) = guard.as_ref() else {
+            tracing::warn!("log writer closed, dropping record {}", rec.id);
+            return;
+        };
+        let bytes = rec.req_body.len() + rec.resp_body.len();
+        if sh.reserve(bytes) {
+            match tx.full.send((rec, bytes)) {
+                Ok(()) => {
+                    sh.queued.fetch_add(1, Ordering::SeqCst);
+                    return;
+                }
+                Err(e) => {
+                    sh.release(bytes);
+                    rec = e.0 .0;
+                }
+            }
         }
+        rec.req_body = Default::default();
+        rec.resp_body = Default::default();
+        let n = sh.lean_len.fetch_add(1, Ordering::SeqCst) + 1;
+        if n > LEAN_ALARM && !sh.lean_alarm.swap(true, Ordering::SeqCst) {
+            tracing::error!("log writer is {n} records behind; bodies are being dropped, usage is kept");
+        }
+        if tx.lean.send(rec).is_ok() {
+            sh.queued.fetch_add(1, Ordering::SeqCst);
+        } else {
+            sh.lean_len.fetch_sub(1, Ordering::SeqCst);
+            tracing::error!("log writer stopped, a usage record was lost");
+        }
+    }
+
+    /// For requests turned away before a key was found. Dropped, and counted,
+    /// once 10 000 are waiting.
+    pub fn send_rejected(&self, rec: LogRecord) {
+        let sh = &self.0;
+        let guard = sh.senders.read().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(tx) = guard.as_ref() else { return };
+        if tx.rejected.try_send(rec).is_ok() {
+            sh.queued.fetch_add(1, Ordering::SeqCst);
+        } else {
+            let n = sh.rejected_dropped.fetch_add(1, Ordering::SeqCst) + 1;
+            let t = now();
+            let last = sh.last_drop_warn.load(Ordering::SeqCst);
+            if t - last >= 60 && sh.last_drop_warn.compare_exchange(last, t, Ordering::SeqCst, Ordering::SeqCst).is_ok()
+            {
+                tracing::warn!("rejected-request log is full; {n} rejected requests not logged so far");
+            }
+        }
+    }
+
+    /// Stops accepting records. The writer finishes what is queued and exits;
+    /// `LogDrain::finish` waits for that.
+    pub fn close(&self) {
+        self.0.senders.write().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+    }
+
+    /// The most body bytes ever queued at once. For the load test.
+    #[doc(hidden)]
+    pub fn max_reserved_bytes(&self) -> usize {
+        self.0.max_reserved.load(Ordering::SeqCst)
+    }
+
+    /// How many rejected-request records were dropped because their queue was full.
+    pub fn rejected_dropped(&self) -> u64 {
+        self.0.rejected_dropped.load(Ordering::SeqCst)
+    }
+}
+
+/// The writer task, for waiting on it at shutdown.
+pub struct LogDrain {
+    handle: tokio::task::JoinHandle<()>,
+    shared: Arc<Shared>,
+}
+
+impl LogDrain {
+    /// Waits up to `timeout` for the writer to write everything queued, after
+    /// `LogWriter::close`. Returns how many records were left unwritten.
+    pub async fn finish(self, timeout: std::time::Duration) -> usize {
+        let _ = tokio::time::timeout(timeout, self.handle).await;
+        self.shared.queued.load(Ordering::SeqCst)
     }
 }
 
@@ -38,13 +165,83 @@ pub(crate) fn compress(data: &[u8]) -> Vec<u8> {
     zstd::encode_all(data, 3).unwrap_or_else(|_| data.to_vec())
 }
 
-pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools: &Extracted) -> Result<()> {
-    let mut tx = c.transaction()?;
+/// A record ready to write: bodies compressed and tool calls extracted, so
+/// the connection is held only for the inserts.
+pub(crate) struct Prepared {
+    /// The record with its bodies already moved into `req_z` / `resp_z`.
+    rec: LogRecord,
+    req_z: Vec<u8>,
+    resp_z: Vec<u8>,
+    tools: Extracted,
+    bodies_dropped: bool,
+}
+
+/// A record id that makes `prepare` panic, for testing the writer's fallback.
+#[cfg(test)]
+pub(crate) const PANIC_ON_PREPARE: &str = "panic-on-prepare";
+
+/// CPU work only; run it off the async threads.
+pub(crate) fn prepare(mut rec: LogRecord, bodies_dropped: bool) -> Prepared {
+    #[cfg(test)]
+    if rec.id == PANIC_ON_PREPARE && !bodies_dropped {
+        panic!("simulated failure while preparing a log record");
+    }
+    let tools = if bodies_dropped { Extracted::default() } else { toolcalls::extract(&rec) };
+    let req_z = compress(&rec.req_body);
+    let resp_z = compress(&rec.resp_body);
+    rec.req_body = Default::default();
+    rec.resp_body = Default::default();
+    Prepared { rec, req_z, resp_z, tools, bodies_dropped }
+}
+
+/// `prepare`, but a record whose bodies can't be prepared (a panic in
+/// compression or tool-call parsing) is still written, without them, so its
+/// row and usage survive.
+fn prepare_or_lean(rec: LogRecord, bodies_dropped: bool) -> Prepared {
+    let shell = LogRecord { req_body: Default::default(), resp_body: Default::default(), ..rec.clone() };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(rec, bodies_dropped))) {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::error!("log record {} could not be prepared; writing it without bodies", shell.id);
+            prepare(shell, true)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOutcome {
+    Written,
+    /// Failed on its own for a reason of its own; logged and given up.
+    Discarded,
+    /// Failed because of the database, not the record: try again later.
+    Retry,
+}
+
+/// Errors that say the database is busy or unwritable right now, rather than
+/// that the record is bad.
+pub(crate) fn is_retryable(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    match e.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(f, _)) => {
+            matches!(f.code, DatabaseBusy | DatabaseLocked | DiskFull | ReadOnly | SystemIoFailure | CannotOpen)
+        }
+        _ => false,
+    }
+}
+
+fn insert_parts(
+    tx: &mut rusqlite::Transaction,
+    rec: &LogRecord,
+    req_z: &[u8],
+    resp_z: &[u8],
+    tools: &Extracted,
+    bodies_dropped: bool,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO requests (id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
             prompt_tokens, completion_tokens, usage_source, error, req_headers, resp_headers,
-            req_body, resp_body)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            req_body, resp_body, bodies_dropped)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         rusqlite::params![
             rec.id,
             rec.ts,
@@ -60,8 +257,9 @@ pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools
             rec.error,
             rec.req_headers,
             rec.resp_headers,
-            compress(&rec.req_body),
-            compress(&rec.resp_body),
+            req_z,
+            resp_z,
+            bodies_dropped as i64,
         ],
     )?;
     let hour = rec.ts - rec.ts % 3600;
@@ -94,24 +292,170 @@ pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools
             }
         }
     }
+    Ok(())
+}
+
+/// Writes one record in its own transaction. For tests.
+#[cfg(test)]
+pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools: &Extracted) -> Result<()> {
+    let mut tx = c.transaction()?;
+    insert_parts(&mut tx, rec, &compress(&rec.req_body), &compress(&rec.resp_body), tools, false)?;
     tx.commit()?;
     Ok(())
 }
 
+fn write_all(c: &mut rusqlite::Connection, batch: &[Prepared]) -> Result<()> {
+    let mut tx = c.transaction()?;
+    for p in batch {
+        insert_parts(&mut tx, &p.rec, &p.req_z, &p.resp_z, &p.tools, p.bodies_dropped)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Writes a batch in one transaction. If that fails, each record is written
+/// in its own, so one bad record cannot cost the others their usage rows.
+pub(crate) fn write_batch(c: &mut rusqlite::Connection, batch: &[Prepared]) -> Vec<WriteOutcome> {
+    if batch.len() > 1 && write_all(c, batch).is_ok() {
+        return vec![WriteOutcome::Written; batch.len()];
+    }
+    batch
+        .iter()
+        .map(|p| match write_all(c, std::slice::from_ref(p)) {
+            Ok(()) => WriteOutcome::Written,
+            Err(e) if is_retryable(&e) => {
+                tracing::warn!("log write for {} will be retried: {e}", p.rec.id);
+                WriteOutcome::Retry
+            }
+            Err(e) => {
+                tracing::error!("log record {} discarded: {e}", p.rec.id);
+                WriteOutcome::Discarded
+            }
+        })
+        .collect()
+}
+
 pub fn spawn_writer(db: Db) -> LogWriter {
-    let (tx, mut rx) = mpsc::channel::<LogRecord>(1024);
-    tokio::spawn(async move {
-        while let Some(rec) = rx.recv().await {
-            // Parsed before taking the connection: the writer shares it with key
-            // auth on the hot path, and parsing a large body is the slow part.
-            let tools = toolcalls::extract(&rec);
-            let res = db.call(move |c| insert_record(c, &rec, &tools)).await;
-            if let Err(e) = res {
-                tracing::error!("failed to write log record: {e}");
+    spawn_writer_with(db, DEFAULT_QUEUE_MAX_BYTES).0
+}
+
+struct Receivers {
+    full: mpsc::UnboundedReceiver<(LogRecord, usize)>,
+    lean: mpsc::UnboundedReceiver<LogRecord>,
+    rejected: mpsc::Receiver<LogRecord>,
+}
+
+/// (record, bodies dropped, reserved bytes)
+type Item = (LogRecord, bool, usize);
+
+impl Receivers {
+    /// Waits for one record, then takes whatever else is ready, up to a batch.
+    /// `None` once every queue is closed and empty.
+    async fn next_batch(&mut self, sh: &Shared) -> Option<Vec<Item>> {
+        let first = tokio::select! {
+            Some(r) = self.lean.recv() => { sh.lean_len.fetch_sub(1, Ordering::SeqCst); (r, true, 0) }
+            Some((r, n)) = self.full.recv() => (r, false, n),
+            Some(r) = self.rejected.recv() => (r, false, 0),
+            else => return None,
+        };
+        let mut out = vec![first];
+        while out.len() < BATCH {
+            if let Ok(r) = self.lean.try_recv() {
+                sh.lean_len.fetch_sub(1, Ordering::SeqCst);
+                out.push((r, true, 0));
+            } else if let Ok((r, n)) = self.full.try_recv() {
+                out.push((r, false, n));
+            } else if let Ok(r) = self.rejected.try_recv() {
+                out.push((r, false, 0));
+            } else {
+                break;
+            }
+        }
+        if sh.lean_len.load(Ordering::SeqCst) <= LEAN_ALARM {
+            sh.lean_alarm.store(false, Ordering::SeqCst);
+        }
+        Some(out)
+    }
+}
+
+pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain) {
+    let (full_tx, full) = mpsc::unbounded_channel();
+    let (lean_tx, lean) = mpsc::unbounded_channel();
+    let (rejected_tx, rejected) = mpsc::channel(REJECTED_QUEUE);
+    let shared = Arc::new(Shared {
+        senders: std::sync::RwLock::new(Some(Senders { full: full_tx, lean: lean_tx, rejected: rejected_tx })),
+        budget: max_queue_bytes,
+        reserved: AtomicUsize::new(0),
+        max_reserved: AtomicUsize::new(0),
+        lean_len: AtomicUsize::new(0),
+        lean_alarm: AtomicBool::new(false),
+        rejected_dropped: AtomicU64::new(0),
+        last_drop_warn: AtomicI64::new(0),
+        queued: AtomicUsize::new(0),
+    });
+    let sh = shared.clone();
+    let mut rx = Receivers { full, lean, rejected };
+    let handle = tokio::spawn(async move {
+        // Records the database refused for a reason of its own (busy, disk
+        // full): kept, with their reserved bytes, and retried before new ones.
+        let mut pending: Vec<(Prepared, usize)> = Vec::new();
+        let mut backoff = std::time::Duration::from_secs(1);
+        loop {
+            if pending.is_empty() {
+                let Some(items) = rx.next_batch(&sh).await else { break };
+                let n_items = items.len();
+                let n_bytes: usize = items.iter().map(|i| i.2).sum();
+                // Compressed and parsed before the connection is taken.
+                match tokio::task::spawn_blocking(move || {
+                    items.into_iter().map(|(r, dropped, n)| (prepare_or_lean(r, dropped), n)).collect::<Vec<_>>()
+                })
+                .await
+                {
+                    Ok(p) => pending = p,
+                    Err(e) => {
+                        tracing::error!("log preparation failed: {e}");
+                        sh.queued.fetch_sub(n_items, Ordering::SeqCst);
+                        sh.release(n_bytes);
+                        continue;
+                    }
+                }
+            }
+            let (batch, reserved): (Vec<Prepared>, Vec<usize>) = std::mem::take(&mut pending).into_iter().unzip();
+            let res = db
+                .call_log(move |c| {
+                    let out = write_batch(c, &batch);
+                    Ok((batch, out))
+                })
+                .await;
+            let (batch, outcomes) = match res {
+                Ok(r) => r,
+                Err(e) => {
+                    // The blocking task itself failed; its records are gone.
+                    tracing::error!("log writer failed: {e}");
+                    reserved.iter().for_each(|n| sh.release(*n));
+                    sh.queued.fetch_sub(reserved.len(), Ordering::SeqCst);
+                    continue;
+                }
+            };
+            for ((p, n), o) in batch.into_iter().zip(reserved).zip(outcomes) {
+                match o {
+                    WriteOutcome::Retry => pending.push((p, n)),
+                    WriteOutcome::Written | WriteOutcome::Discarded => {
+                        sh.release(n);
+                        sh.queued.fetch_sub(1, Ordering::SeqCst);
+                    }
+                }
+            }
+            if pending.is_empty() {
+                backoff = std::time::Duration::from_secs(1);
+            } else {
+                tracing::error!("{} log records could not be written; retrying in {:?}", pending.len(), backoff);
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
             }
         }
     });
-    LogWriter(tx)
+    (LogWriter(shared.clone()), LogDrain { handle, shared })
 }
 
 /// Deletes request rows older than `max_age_secs`, then oldest-first until the
@@ -128,7 +472,7 @@ pub async fn prune(
     max_db_bytes: Option<i64>,
     usage_max_age_secs: Option<i64>,
 ) -> Result<u64> {
-    db.call(move |c| {
+    db.call_log(move |c| {
         let mut deleted = 0u64;
         if let Some(age) = max_age_secs {
             let cutoff = now() - age;
@@ -237,20 +581,33 @@ pub fn spawn_pruner(db: Db) {
     });
 }
 
-/// Returns the decompressed (request, response) bodies for a log row.
-pub async fn get_bodies(db: &Db, id: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+/// A log row's bodies, decompressed.
+#[derive(Debug, Default)]
+pub struct Bodies {
+    pub req: Vec<u8>,
+    pub resp: Vec<u8>,
+    /// The writer was too far behind to keep them; see `LogWriter::send`.
+    pub dropped: bool,
+}
+
+/// Returns the decompressed bodies for a log row.
+pub async fn get_bodies(db: &Db, id: &str) -> Result<Option<Bodies>> {
     let id = id.to_string();
     db.call(move |c| {
         let row = c
-            .query_row("SELECT req_body, resp_body FROM requests WHERE id = ?1", [id], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            .query_row("SELECT req_body, resp_body, bodies_dropped FROM requests WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)? != 0))
             })
             .map(Some)
             .or_else(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 e => Err(e),
             })?;
-        Ok(row.map(|(rq, rs)| (zstd::decode_all(&rq[..]).unwrap_or(rq), zstd::decode_all(&rs[..]).unwrap_or(rs))))
+        Ok(row.map(|(rq, rs, dropped)| Bodies {
+            req: zstd::decode_all(&rq[..]).unwrap_or(rq),
+            resp: zstd::decode_all(&rs[..]).unwrap_or(rs),
+            dropped,
+        }))
     })
     .await
 }
@@ -276,8 +633,8 @@ pub(crate) mod tests {
             error: None,
             req_headers: "{}".into(),
             resp_headers: "{}".into(),
-            req_body: b"request-payload".to_vec(),
-            resp_body: b"response-payload".to_vec(),
+            req_body: b"request-payload".to_vec().into(),
+            resp_body: b"response-payload".to_vec().into(),
         }
     }
 
@@ -299,8 +656,8 @@ pub(crate) mod tests {
             key_id: Some(key),
             endpoint: "/v1/chat/completions".into(),
             status,
-            req_body: req.to_string().into_bytes(),
-            resp_body: resp.to_string().into_bytes(),
+            req_body: req.to_string().into_bytes().into(),
+            resp_body: resp.to_string().into_bytes().into(),
             ..rec(ts)
         }
     }
@@ -453,7 +810,7 @@ pub(crate) mod tests {
     async fn garbage_bodies_still_log() {
         let db = testdb().await;
         let mut r = chat_rec("A", now(), 1, 200, json!({}), json!({}));
-        r.req_body = b"not json".to_vec();
+        r.req_body = b"not json".to_vec().into();
         log(&db, r).await;
         log(&db, chat_rec("B", now(), 1, 200, json!({"messages": 5}), json!({"choices": 5}))).await;
         assert_eq!(count(&db).await, 2);
@@ -540,9 +897,211 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!((pt, n), (5, 1));
         let id: String = db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
-        let (rq, rs) = get_bodies(&db, &id).await.unwrap().unwrap();
-        assert_eq!(rq, b"request-payload");
-        assert_eq!(rs, b"response-payload");
+        let b = get_bodies(&db, &id).await.unwrap().unwrap();
+        assert_eq!(b.req, b"request-payload");
+        assert_eq!(b.resp, b"response-payload");
+    }
+
+    #[tokio::test]
+    async fn a_bad_record_does_not_sink_its_batch() {
+        let db = testdb().await;
+        let t = now();
+        let batch: Vec<Prepared> = vec![
+            prepare(LogRecord { id: "A".into(), ..rec(t) }, false),
+            prepare(LogRecord { id: "A".into(), ..rec(t) }, false),
+            prepare(LogRecord { id: "B".into(), ..rec(t) }, false),
+        ];
+        let out = db.call_log(move |c| Ok(write_batch(c, &batch))).await.unwrap();
+        assert_eq!(out, vec![WriteOutcome::Written, WriteOutcome::Discarded, WriteOutcome::Written]);
+        assert_eq!(count(&db).await, 2);
+        assert_eq!(scalar(&db, "SELECT sum(n_requests) FROM usage_hourly").await, 2);
+    }
+
+    #[test]
+    fn busy_and_disk_errors_are_retryable() {
+        use rusqlite::ffi;
+        let e = |code| anyhow::Error::from(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+        assert!(is_retryable(&e(ffi::SQLITE_BUSY)));
+        assert!(is_retryable(&e(ffi::SQLITE_FULL)));
+        assert!(!is_retryable(&e(ffi::SQLITE_CONSTRAINT)));
+    }
+
+    #[tokio::test]
+    async fn log_writes_do_not_hold_the_main_connection() {
+        let db = testdb().await;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = db.clone();
+        let h = tokio::spawn(async move {
+            holder
+                .call(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_rx.await.unwrap();
+        let r = rec(now());
+        let x = Extracted::default();
+        let write = db.call_log(move |c| insert_record(c, &r, &x));
+        tokio::time::timeout(std::time::Duration::from_secs(2), write).await.expect("log write waited").unwrap();
+        tx.send(()).unwrap();
+        h.await.unwrap();
+        assert_eq!(count(&db).await, 1);
+    }
+
+    async fn wait_rows(db: &Db, n: i64) {
+        for _ in 0..500 {
+            if count(db).await >= n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("timed out waiting for {n} rows, have {}", count(db).await);
+    }
+
+    #[tokio::test]
+    async fn overload_keeps_usage() {
+        let db = testdb().await;
+        let (w, _drain) = spawn_writer_with(db.clone(), 1);
+        for _ in 0..20 {
+            w.send(rec(now()));
+        }
+        wait_rows(&db, 20).await;
+        assert_eq!(scalar(&db, "SELECT count(*) FROM requests WHERE bodies_dropped = 1").await, 20);
+        assert_eq!(scalar(&db, "SELECT sum(prompt_tokens) FROM usage_hourly").await, 20 * 5);
+        let id: String = db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
+        let b = get_bodies(&db, &id).await.unwrap().unwrap();
+        assert!(b.req.is_empty() && b.resp.is_empty() && b.dropped);
+    }
+
+    #[tokio::test]
+    async fn bodies_within_budget_are_kept() {
+        let db = testdb().await;
+        let (w, _drain) = spawn_writer_with(db.clone(), 256 * 1024 * 1024);
+        w.send(rec(now()));
+        wait_rows(&db, 1).await;
+        assert_eq!(scalar(&db, "SELECT bodies_dropped FROM requests").await, 0);
+        let id: String = db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
+        let b = get_bodies(&db, &id).await.unwrap().unwrap();
+        assert_eq!(b.req, b"request-payload");
+    }
+
+    #[tokio::test]
+    async fn rejected_flood_is_capped_and_real_usage_survives() {
+        let db = testdb().await;
+        let (w, _drain) = spawn_writer_with(db.clone(), 256 * 1024 * 1024);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = db.clone();
+        let h = tokio::spawn(async move {
+            holder
+                .call_log(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_rx.await.unwrap();
+        for _ in 0..10_100 {
+            w.send_rejected(LogRecord { key_id: None, status: 401, ..rec(now()) });
+        }
+        w.send(LogRecord { id: "KEYED".into(), ..rec(now()) });
+        tx.send(()).unwrap();
+        h.await.unwrap();
+        let mut last = -1;
+        for _ in 0..500 {
+            let n = count(&db).await;
+            let keyed = scalar(&db, "SELECT count(*) FROM requests WHERE id = 'KEYED'").await;
+            if keyed == 1 && n == last {
+                break;
+            }
+            last = n;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(w.rejected_dropped() >= 1);
+        assert!(scalar(&db, "SELECT count(*) FROM requests WHERE status = 401").await <= 10_000 + 64);
+        assert_eq!(scalar(&db, "SELECT count(*) FROM requests WHERE id = 'KEYED'").await, 1);
+    }
+
+    /// Holds the log connection until the returned sender fires or drops.
+    async fn hold_log(db: &Db) -> (std::sync::mpsc::Sender<()>, tokio::task::JoinHandle<()>) {
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = db.clone();
+        let h = tokio::spawn(async move {
+            holder
+                .call_log(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_rx.await.unwrap();
+        (tx, h)
+    }
+
+    #[tokio::test]
+    async fn shutdown_drains_the_queues() {
+        let db = testdb().await;
+        let (w, drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        let (release, h) = hold_log(&db).await;
+        for _ in 0..100 {
+            w.send(rec(now()));
+        }
+        w.close();
+        release.send(()).unwrap();
+        h.await.unwrap();
+        assert_eq!(drain.finish(std::time::Duration::from_secs(5)).await, 0);
+        assert_eq!(count(&db).await, 100);
+    }
+
+    #[tokio::test]
+    async fn shutdown_with_an_empty_queue_is_immediate() {
+        let db = testdb().await;
+        let (w, drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        w.close();
+        let t = std::time::Instant::now();
+        assert_eq!(drain.finish(std::time::Duration::from_secs(30)).await, 0);
+        assert!(t.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn shutdown_reports_what_it_could_not_write() {
+        let db = testdb().await;
+        let (w, drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        let (release, h) = hold_log(&db).await;
+        for _ in 0..10 {
+            w.send(rec(now()));
+        }
+        w.close();
+        assert!(drain.finish(std::time::Duration::from_millis(200)).await > 0);
+        release.send(()).unwrap();
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_that_fails_to_prepare_keeps_its_usage_and_budget() {
+        let db = testdb().await;
+        let (w, _drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        w.send(LogRecord { id: PANIC_ON_PREPARE.into(), ..rec(now()) });
+        w.send(rec(now()));
+        wait_rows(&db, 2).await;
+        assert_eq!(scalar(&db, "SELECT bodies_dropped FROM requests WHERE id = 'panic-on-prepare'").await, 1);
+        assert_eq!(scalar(&db, "SELECT sum(n_requests) FROM usage_hourly").await, 2);
+        for _ in 0..100 {
+            if w.0.reserved.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("reserved bytes leaked: {}", w.0.reserved.load(Ordering::SeqCst));
     }
 
     #[tokio::test]

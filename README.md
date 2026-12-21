@@ -19,6 +19,12 @@ the common single-operator case:
   by calling an unknown `/v1/*` path. A key that reaches exactly one model
   may leave `model` out, and its requests go to that model. A key with
   several models must name one, as with OpenAI (`400 missing_model`).
+- **Auth that never waits on the log.** Keys, grants and models are served
+  from memory; a revoke, rotate or grant change applies from the next
+  request. If a change can't be loaded, API requests get
+  `503 catalog_unavailable` rather than risk a revoked key. Under load the
+  log keeps every request's row and usage, and may drop bodies (marked
+  "Bodies dropped under load"); a normal shutdown writes what is queued.
 - **Exact usage metering**: inginx trusts the `usage` object your backend
   reports. For streams where the client didn't ask for usage, inginx injects
   `stream_options.include_usage` upstream and silently strips the extra chunk
@@ -110,6 +116,7 @@ upstream_retry_on_5xx = true     # retry once when the backend answers 502/503
 api_auth_max_failures = 20       # failed /v1 keys from one IP before lockout
 api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing
 model_sync_interval_secs = 600   # sync each backend's model list from /models (0 = off)
+log_queue_max_bytes = 268435456  # bodies waiting to be logged; beyond, rows keep usage but drop bodies
 ```
 
 Backends, models, keys, and retention are managed in the GUI and stored in

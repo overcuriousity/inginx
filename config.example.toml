@@ -2,6 +2,7 @@ listen = "0.0.0.0:8080"          # public API + admin GUI
 # admin_listen = "127.0.0.1:8081"  # optional: admin GUI on a separate listener
 db_path = "inginx.db"
 log_level = "info"
+# log_queue_max_bytes = 268435456  # bodies waiting to be logged; beyond this, rows keep usage but drop bodies
 
 upstream_timeout_secs = 300      # wait for upstream response headers (0 = none)
 upstream_stream_idle_secs = 120  # max silence inside a streaming response

@@ -1,12 +1,71 @@
+use crate::catalog::Catalog;
 use anyhow::Result;
 use rusqlite::Connection;
 use std::{
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex, RwLock,
+    },
 };
 
+/// The SQLite connection, plus the in-memory `Catalog` that auth and routing
+/// read instead of it. An update hook marks the catalog dirty whenever a row
+/// it is built from changes; `call` rebuilds it before returning, so a write
+/// made through inginx is in effect for the very next request.
 #[derive(Clone)]
-pub struct Db(Arc<Mutex<Connection>>);
+pub struct Db {
+    conn: Arc<Mutex<Connection>>,
+    /// The request log's own connection, so a slow log write never holds up
+    /// the GUI or a catalog rebuild. No update hook: the log never touches
+    /// the catalog's tables.
+    log_conn: Arc<Mutex<Connection>>,
+    catalog: Arc<RwLock<Arc<Catalog>>>,
+    dirty: Arc<AtomicBool>,
+    /// Set when a write was committed but the catalog could not be rebuilt
+    /// from it. While set, `catalog()` refuses: serving the old snapshot could
+    /// let a just-revoked key in.
+    stale: Arc<AtomicBool>,
+    fail_next: Arc<AtomicBool>,
+}
+
+/// Returned by `Db::catalog` while the snapshot is known to be out of date.
+#[derive(Debug)]
+pub struct CatalogUnavailable;
+
+impl std::fmt::Display for CatalogUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the key and model catalog is out of date and could not be rebuilt")
+    }
+}
+
+impl std::error::Error for CatalogUnavailable {}
+
+/// Rebuilds the catalog every `every`, for edits made to the database file
+/// outside inginx, which the update hook cannot see.
+pub fn spawn_catalog_reload(db: Db, every: std::time::Duration) {
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(every).await;
+            let _ = db.reload_catalog().await;
+        }
+    });
+}
+
+/// Tables the catalog is built from.
+const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends"];
+
+fn open_conn(path: &Path) -> Result<Connection> {
+    let mut conn = Connection::open(path)?;
+    // Two connections now write: a deferred transaction that reads and then
+    // writes would fail at once (SQLITE_BUSY_SNAPSHOT) if the other committed
+    // in between. Taking the write lock at BEGIN lets busy_timeout cover it.
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
+    conn.pragma_update(None, "journal_mode", "WAL")?;
+    conn.pragma_update(None, "foreign_keys", "ON")?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(conn)
+}
 
 pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
@@ -75,6 +134,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("models", "upstream_path", "TEXT"),
     ("backends", "last_sync_at", "INTEGER"),
     ("backends", "last_sync_error", "TEXT"),
+    ("requests", "bodies_dropped", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {
@@ -108,12 +168,82 @@ fn add_missing_columns(conn: &Connection) -> Result<()> {
 
 impl Db {
     pub fn open(path: &Path) -> Result<Db> {
-        let conn = Connection::open(path)?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
-        conn.pragma_update(None, "foreign_keys", "ON")?;
+        let mut conn = open_conn(path)?;
         conn.execute_batch(SCHEMA)?;
         add_missing_columns(&conn)?;
-        Ok(Db(Arc::new(Mutex::new(conn))))
+        let catalog = Catalog::load(&conn)?;
+        let dirty = Arc::new(AtomicBool::new(false));
+        let flag = dirty.clone();
+        conn.update_hook(Some(move |_: rusqlite::hooks::Action, _: &str, table: &str, _: i64| {
+            if CATALOG_TABLES.contains(&table) {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }))?;
+        let log_conn = open_conn(path)?;
+        Ok(Db {
+            conn: Arc::new(Mutex::new(conn)),
+            log_conn: Arc::new(Mutex::new(log_conn)),
+            catalog: Arc::new(RwLock::new(Arc::new(catalog))),
+            dirty,
+            stale: Arc::new(AtomicBool::new(false)),
+            fail_next: Arc::new(AtomicBool::new(false)),
+        })
+    }
+
+    /// The current snapshot. Never touches SQLite. Fails with
+    /// `CatalogUnavailable` while a committed write has not reached it.
+    pub fn catalog(&self) -> Result<Arc<Catalog>> {
+        if self.stale.load(Ordering::SeqCst) {
+            return Err(CatalogUnavailable.into());
+        }
+        Ok(self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
+    }
+
+    /// Makes the next catalog rebuild fail. For tests of the fail-closed path.
+    #[doc(hidden)]
+    pub fn fail_next_rebuild(&self) {
+        self.fail_next.store(true, Ordering::SeqCst);
+    }
+
+    fn rebuild(&self, conn: &Connection) -> Result<()> {
+        if self.fail_next.swap(false, Ordering::SeqCst) {
+            anyhow::bail!("catalog rebuild failed (simulated)");
+        }
+        let cat = Catalog::load(conn)?;
+        *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(cat);
+        self.stale.store(false, Ordering::SeqCst);
+        Ok(())
+    }
+
+    /// Like `call`, on the log's own connection. For the log writer and the
+    /// pruner only.
+    pub async fn call_log<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let conn = self.log_conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(&mut conn)
+        })
+        .await?
+    }
+
+    /// Rebuilds the catalog from the database. Success clears a stale
+    /// catalog; failure is logged and changes nothing, so a failed periodic
+    /// reload with nothing new to apply never refuses requests.
+    pub async fn reload_catalog(&self) -> Result<()> {
+        let db = self.clone();
+        let res = tokio::task::spawn_blocking(move || {
+            let conn = db.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            db.rebuild(&conn)
+        })
+        .await?;
+        if let Err(e) = &res {
+            tracing::error!("catalog reload failed: {e:#}");
+        }
+        res
     }
 
     pub async fn call<T, F>(&self, f: F) -> Result<T>
@@ -121,10 +251,22 @@ impl Db {
         T: Send + 'static,
         F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
     {
-        let db = self.0.clone();
+        let db = self.clone();
         tokio::task::spawn_blocking(move || {
-            let mut conn = db.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            f(&mut conn)
+            let mut conn = db.conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let out = f(&mut conn);
+            let wrote = db.dirty.swap(false, Ordering::SeqCst);
+            if wrote || db.stale.load(Ordering::SeqCst) {
+                if let Err(e) = db.rebuild(&conn) {
+                    db.stale.store(true, Ordering::SeqCst);
+                    tracing::error!("catalog rebuild failed, refusing API requests until it succeeds: {e:#}");
+                    if wrote {
+                        out?;
+                        return Err(e.context("rebuilding the key and model catalog"));
+                    }
+                }
+            }
+            out
         })
         .await?
     }
@@ -142,5 +284,57 @@ mod tests {
         assert_eq!(n, 0);
         // migrations are idempotent
         let _db2 = Db::open(&dir.path().join("t.db")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_then_write_survives_a_log_commit_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let db = Db::open(&path).unwrap();
+        let other = path.clone();
+        db.call(move |c| {
+            let tx = c.transaction()?;
+            let _: i64 = tx.query_row("SELECT count(*) FROM api_keys", [], |r| r.get(0))?;
+            // The log writer commits on its own connection meanwhile.
+            let log = Connection::open(&other)?;
+            log.busy_timeout(std::time::Duration::ZERO)?;
+            let _ = log.execute("INSERT INTO settings (key, value) VALUES ('x', 'y')", []);
+            tx.execute(
+                "INSERT INTO api_keys (name, key_hash, key_prefix, all_models, created_at)
+                 VALUES ('k', 'h', 'p', 1, 0)",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn rolled_back_write_leaves_catalog_alone() {
+        let db = crate::keys::testdb().await;
+        let res = db
+            .call::<(), _>(|c| {
+                let tx = c.transaction()?;
+                tx.execute(
+                    "INSERT INTO api_keys (name, key_hash, key_prefix, all_models, created_at)
+                     VALUES ('x', 'h', 'p', 1, 0)",
+                    [],
+                )?;
+                anyhow::bail!("boom")
+            })
+            .await;
+        assert!(res.is_err());
+        let cat = db.catalog().unwrap();
+        assert!(cat.authenticate("h", now()).is_none());
+    }
+
+    #[tokio::test]
+    async fn failed_periodic_reload_does_not_refuse_requests() {
+        let db = crate::keys::testdb().await;
+        db.fail_next_rebuild();
+        assert!(db.reload_catalog().await.is_err());
+        assert!(db.catalog().is_ok());
     }
 }

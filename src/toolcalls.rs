@@ -369,12 +369,14 @@ mod tests {
                 {"role":"tool","tool_call_id":"old","content":"r"}
             ]})
             .to_string()
-            .into_bytes(),
+            .into_bytes()
+            .into(),
             resp_body: json!({"choices":[{"message":{"tool_calls":[
                 {"id":"new","function":{"name":"t","arguments":"{}"}}
             ]}}]})
             .to_string()
-            .into_bytes(),
+            .into_bytes()
+            .into(),
         }
     }
 
