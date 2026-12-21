@@ -7,16 +7,19 @@ the common single-operator case:
 - **100% OpenAI-compatible API** toward clients — chat, completions,
   embeddings, TTS, STT, images, Jina/Cohere-style `/v1/rerank`, and
   decision models via `/v1/decisions` (OpenAI Decisions format) and
-  `/v1/systemone` (System One format). Unknown
-  `/v1/*` routes are transparently proxied to your default backend
-  (for keys with access to all models; see below).
+  `/v1/systemone` (System One format). Other `/v1/*` routes are passed
+  through to the model's backend, or to the default backend when the request
+  names no model (keys with access to all models only; see below).
+- **The backend's own routes too**: llama-server's `/completion`, `/infill`,
+  `/tokenize`, `/rerank` and others, llama-swap's `/upstream/<model>/…`, and
+  paths you map yourself (see [Routes](#routes)).
 - **API key management** in a web GUI: create, revoke, rotate, and scope to
   models — a key's model set stays editable after it was issued, so widening
   or narrowing access does not mean handing out a new key. Keys are hashed
   (SHA-256); the plaintext is shown exactly once.
 - **Scoped keys reach their models and nothing else.** A key limited to
   certain models can't reach the default backend by leaving `model` out or
-  by calling an unknown `/v1/*` path. A key that reaches exactly one model
+  by calling an unknown path. A key that reaches exactly one model
   may leave `model` out, and its requests go to that model. A key with
   several models must name one, as with OpenAI (`400 missing_model`).
 - **Auth that never waits on the log.** Keys, grants and models are served
@@ -27,11 +30,13 @@ the common single-operator case:
   "Bodies dropped under load"); a normal shutdown writes what is queued.
 - **Exact usage metering**: inginx trusts the `usage` object your backend
   reports. For streams where the client didn't ask for usage, inginx injects
-  `stream_options.include_usage` upstream and silently strips the extra chunk
-  from the client stream — clients see a byte-compatible OpenAI stream,
-  you get exact token counts. Fallback: a bundled Qwen3 tokenizer estimate
-  (each request is marked `upstream` or `estimated`).
-- **Every response names its log row.** `/v1` responses carry
+  `stream_options.include_usage` upstream on `/v1/…` paths and silently strips
+  the extra chunk from the client stream — clients see a byte-compatible
+  OpenAI stream, you get exact token counts. Without a `usage` object,
+  llama-server's native counts are read (`tokens_evaluated` /
+  `tokens_predicted`, or `timings`). Fallback: a bundled Qwen3 tokenizer
+  estimate (each request is marked `upstream` or `estimated`).
+- **Every response names its log row.** API responses carry
   `x-request-id`, the id of the request's log row; open it at
   `/admin/logs/<id>`. The backend receives the same id. A client's own
   `x-request-id` is kept in the logged headers but not used.
@@ -96,11 +101,13 @@ $ ./target/release/inginx
 1. Open the setup URL, create the admin account (and enroll a passkey under
    *Settings* — until you do, login is password-only).
 2. *Backends* → add your backend, e.g. `http://10.0.0.5:9292/v1`
-   (the OpenAI-compatible base **including** `/v1`), then **Sync from
-   /models** to add its models. Edit aliases as you like — the alias is
-   the public model name. inginx keeps the list in step with the backend
-   (see below): new models are added, and the ones it no longer lists are
-   deleted, along with their key grants.
+   (the OpenAI-compatible base **including** `/v1`; without it, `/v1/unload`
+   reaches the backend's own `/unload`), then **Sync from /models** to add its
+   models.
+   They are listed on *Routes*, where you can edit their aliases — the alias
+   is the public model name. inginx keeps the list in step with the backend:
+   new models are added, and the ones it no longer lists are
+   [suspended](#suspended-models).
 3. *API Keys* → create a key, pick its models, copy the `sk_…` secret.
 4. Point any OpenAI client at inginx:
 
@@ -123,7 +130,7 @@ log_level = "info"
 upstream_timeout_secs = 300      # wait for upstream response headers (0 = none)
 upstream_stream_idle_secs = 120  # max silence inside a streaming response
 upstream_retry_on_5xx = true     # retry once when the backend answers 502/503
-api_auth_max_failures = 20       # failed /v1 keys from one IP before lockout
+api_auth_max_failures = 20       # failed API keys from one IP before lockout
 api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing
 model_sync_interval_secs = 600   # sync each backend's model list from /models (0 = off)
 log_queue_max_bytes = 268435456  # bodies waiting to be logged; beyond, rows keep usage but drop bodies
@@ -137,8 +144,9 @@ queue_max_waiting_bytes = 1073741824 # bodies of waiting requests, all backends
 Backends, models, keys, and retention are managed in the GUI and stored in
 the database.
 
-- With `admin_listen` set, the public listener serves **only** `/v1/*` and
-  the admin GUI is reachable solely on the admin listener.
+- With `admin_listen` set, the public listener serves **only** the API
+  [routes](#routes) and the admin GUI is reachable solely on the admin
+  listener.
 - inginx speaks plain HTTP; terminate TLS at your reverse proxy. Set
   `X-Forwarded-Proto: https` so WebAuthn derives the right origin (or set RP
   ID/origin under *Settings*).
@@ -150,21 +158,96 @@ the database.
   is retried once, before any byte has reached the client.
 - Each enabled backend's model list is synced from its `/models` at startup
   and every `model_sync_interval_secs`, one backend at a time — a single small
-  GET, which llama-swap and llama.cpp answer without loading a model. A
-  scheduled sync never empties a backend that has models: if it suddenly
-  lists none, the models are kept and the card shows why. The *Sync from
-  /models* button runs one at once and does exactly what the list says.
+  GET, which llama-swap and llama.cpp answer without loading a model. The
+  *Sync from /models* button on *Backends* runs one at once. What a sync does
+  with models that are gone is under [Suspended models](#suspended-models).
 - The model name is translated in both directions: requests are rewritten to
   the backend's own name (in JSON bodies and in multipart uploads), and
   responses — buffered and streamed — are mapped back to the alias, so a
   client never sees your file paths or quantization choices. The request log
-  keeps the backend's own words.
+  keeps the backend's own words. `/upstream/…` is the exception: its
+  responses are passed through unchanged.
 - Upstream failures that are not OpenAI-shaped (llama-swap answers a failed
   model start with plain text) are wrapped in `{"error": {...}}` on the way
   out, keeping the backend's own wording as the message. The untouched body
-  stays in the request log.
-- Failed `/v1` authentications are logged and rate-limited per source IP, on
+  stays in the request log. Again, `/upstream/…` errors pass as they are.
+- Failed API authentications are logged and rate-limited per source IP, on
   the same doubling lockout as the admin login.
+
+## Routes
+
+Every route below needs an API key. Requests are logged, metered and, where the
+backend has a concurrency limit, queued. *Routes* in the GUI lists the routes.
+
+`{base_url}` is the backend URL as you entered it. `{root}` is the same
+without the trailing `/v1`.
+
+| Client path | Backend URL |
+|---|---|
+| `/v1/*` | `{base_url}/*` |
+| `/completion`, `/completions`, `/infill`, `/embedding`, `/embeddings`, `/rerank`, `/reranking`, `/tokenize`, `/detokenize`, `/apply-template` | `{root}` + the same path |
+| `/upstream/<model>/*` (llama-swap) | `{root}/upstream/<backend model>/*` |
+
+`/v1/models` is answered by inginx itself. Anything else is a 404 unless a
+route mapping exposes it, so llama-swap's `/unload`, `/running` or `/logs`
+are not served.
+
+The model is picked as on `/v1`: the `model` field of the body. A restricted
+key may not name it in the query string (`400 invalid_query`). On
+`/upstream/<model>/…` the path names the model, by its alias. The body and
+the response then pass through unchanged, so a key that has a model can use
+everything that model's own server offers below this path.
+
+### Route mappings
+
+A mapping is a named set of rows `exposed path → backend path`. Create it
+under *Routes*, then assign it to a model: *Advanced* → *Custom route
+mapping*. A model uses at most one mapping.
+
+For example, if a backend serves System One at `/systemone` only, add the row
+
+```
+/v1/systemone  →  /systemone
+```
+
+Clients keep calling `/v1/systemone`; for that model the request goes to
+`{root}/systemone`.
+
+- The backend path starts at `{root}`, not at `{base_url}`.
+- A row is exact, or a prefix ending in `/*`. A `*` in the backend path takes
+  what the prefix left over: `/v1/decide/*` → `/decide/*`.
+- `{model}` in the backend path becomes the backend's model name.
+- The most specific row wins. Mapping rows come before the built-in routes.
+- Only paths change. Bodies are not converted, and the query string is kept.
+- `/admin`, `/v1/models` and `/*` cannot be exposed.
+- A mapping applies only when the model is known. Without a `model`, a key
+  for all models reaches the default backend on built-in routes, and gets
+  `400 missing_model` on a path only a mapping exposes.
+- A path that only other models' mappings expose is `404 model_not_found`.
+
+**Careful:** a row whose backend path is `/upstream/*`, `/*` or a control
+route such as `/unload` lets a restricted API key past its models.
+
+## Manual models
+
+*Routes* → *Add model* adds another public name for a backend model: alias,
+backend model (from the list the backend gave at its last sync), and
+optionally a route mapping. Several entries may point at one backend model,
+for example with different mappings. Sync never creates or deletes them.
+A model the backend does not list, such as a llama-swap `unlisted` one,
+cannot be added.
+
+## Suspended models
+
+A model is suspended when its backend no longer lists it, or when the
+backend's `/models` request fails. Clients don't see it: it is gone from
+`/v1/models`, and requests for it get `404 model_not_found`. *Routes* shows
+it with the reason. Alias, key grants and mapping are kept, and it is active
+again as soon as a sync finds it.
+
+A backend with a suspended model is asked again every 30 s. With
+`model_sync_interval_secs = 0` there is no automatic sync at all; use *Sync
+from /models*. Delete a suspended model on *Routes* if it is not coming back.
 
 ## Usage statistics
 
@@ -200,8 +283,10 @@ admin session required) produces:
 
 ## Notes
 
-- Voice maps and upstream paths were removed; recreate an upstream path as a
-  route mapping row.
+- Upgrading: voice maps and upstream paths are gone, without conversion.
+  Recreate an upstream path as a [route mapping](#route-mappings) row. The old
+  path was relative to the backend URL and the new one is relative to
+  `{root}`, so `/inference` becomes `/v1/inference`.
 - STT/TTS and other binary payloads are logged verbatim; retention keeps
   growth in check.
 - A request body of up to 512 MB is accepted (audio uploads).
