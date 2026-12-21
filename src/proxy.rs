@@ -137,7 +137,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
 /// most wants to see. The body is deliberately absent: the layer runs before
 /// it is read, so an unauthenticated caller still cannot make us buffer one.
 fn log_auth_failure(st: &AppState, endpoint: String, req_headers: String, error: &str) {
-    st.log.send(LogRecord {
+    st.log.send_rejected(LogRecord {
         id: ulid::Ulid::generate().to_string(),
         ts: now(),
         key_id: None,

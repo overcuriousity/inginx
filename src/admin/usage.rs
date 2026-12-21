@@ -3,7 +3,7 @@
 //! Every request adds a row to `usage_hourly` keyed by (key, model, hour), so
 //! every question the dashboard and the key pages ask — tokens per hour, per
 //! day, per week, split by key or by model — is a `GROUP BY` over one small
-//! table. The rollup is written by `logstore::insert_record`; nothing here
+//! table. The rollup is written by `logstore::write_batch`; nothing here
 //! touches the request bodies, which is why a year of statistics survives a
 //! retention policy that keeps only a week of payloads.
 

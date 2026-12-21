@@ -1231,3 +1231,31 @@ async fn out_of_band_edits_are_picked_up() {
     }
     panic!("an out-of-band revocation was never picked up");
 }
+
+#[tokio::test]
+async fn streamed_response_under_tiny_budget_keeps_its_row() {
+    let ctx = setup_with(|st| st.log = logstore::spawn_writer_with(st.db.clone(), 1).0).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({
+            "model":"m","stream":true,
+            "stream_options":{"include_usage":true},
+            "messages":[{"role":"user","content":"hello"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.text().await.unwrap().contains("[DONE]"));
+    wait_for_rows(&ctx.db, 1).await;
+    let (dropped, ct): (i64, i64) = ctx
+        .db
+        .call(|c| {
+            Ok(c.query_row("SELECT bodies_dropped, completion_tokens FROM requests", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })?)
+        })
+        .await
+        .unwrap();
+    assert_eq!((dropped, ct), (1, 3));
+}

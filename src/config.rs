@@ -19,6 +19,10 @@ pub struct Config {
     /// base64 image or a short audio clip; raise it for large transcription
     /// uploads, but know what each concurrent request then costs.
     pub max_body_bytes: usize,
+    /// Request and response bodies waiting to be written to the request log,
+    /// in bytes. When the writer falls this far behind, new rows are logged
+    /// without their bodies (marked "bodies dropped"); usage is always kept.
+    pub log_queue_max_bytes: usize,
     /// Failed admin logins from one address before it is locked out. The
     /// counter is per source IP and resets on a success.
     pub login_max_failures: u32,
@@ -73,6 +77,7 @@ impl Default for Config {
             db_path: PathBuf::from("inginx.db"),
             log_level: "info".into(),
             max_body_bytes: 32 * 1024 * 1024,
+            log_queue_max_bytes: crate::logstore::DEFAULT_QUEUE_MAX_BYTES,
             login_max_failures: 5,
             login_lockout_secs: 300,
             trust_proxy_headers: false,
