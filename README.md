@@ -44,7 +44,8 @@ $ curl -fsSL https://raw.githubusercontent.com/overcuriousity/inginx/main/instal
 It downloads the latest tagged release (falling back to the rolling `nightly`
 build of `main`), verifies its SHA-256, writes
 `/etc/systemd/system/inginx.service`, and runs `systemctl enable --now inginx`.
-Knobs:
+Run the same line again to update: it keeps your unit and data, replaces the
+binary, and restarts the service. Knobs:
 
 ```console
 $ curl -fsSL .../install.sh | sudo INGINX_CHANNEL=nightly bash   # track main
@@ -73,9 +74,11 @@ $ ./target/release/inginx
 1. Open the setup URL, create the admin account (and enroll a passkey under
    *Settings* — until you do, login is password-only).
 2. *Backends* → add your backend, e.g. `http://10.0.0.5:9292/v1`
-   (the OpenAI-compatible base **including** `/v1`), then **Import from
-   /models** to bulk-add its models. Edit aliases as you like — the alias is
-   the public model name.
+   (the OpenAI-compatible base **including** `/v1`), then **Sync from
+   /models** to add its models. Edit aliases as you like — the alias is
+   the public model name. inginx keeps the list in step with the backend
+   (see below): new models are added, and the ones it no longer lists are
+   deleted, along with their key grants.
 3. *API Keys* → create a key, pick its models, copy the `sk_…` secret.
 4. Point any OpenAI client at inginx:
 
@@ -100,6 +103,7 @@ upstream_stream_idle_secs = 120  # max silence inside a streaming response
 upstream_retry_on_5xx = true     # retry once when the backend answers 502/503
 api_auth_max_failures = 20       # failed /v1 keys from one IP before lockout
 api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing
+model_sync_interval_secs = 600   # sync each backend's model list from /models (0 = off)
 ```
 
 Backends, models, keys, and retention are managed in the GUI and stored in
@@ -116,6 +120,12 @@ the database.
   and never reaches the log at all. `upstream_retry_on_5xx` covers the other
   half of a model swapper's behaviour: a 502/503 that means "still starting"
   is retried once, before any byte has reached the client.
+- Each enabled backend's model list is synced from its `/models` at startup
+  and every `model_sync_interval_secs`, one backend at a time — a single small
+  GET, which llama-swap and llama.cpp answer without loading a model. A
+  scheduled sync never empties a backend that has models: if it suddenly
+  lists none, the models are kept and the card shows why. The *Sync from
+  /models* button runs one at once and does exactly what the list says.
 - The model name is translated in both directions: requests are rewritten to
   the backend's own name (in JSON bodies and in multipart uploads), and
   responses — buffered and streamed — are mapped back to the alias, so a

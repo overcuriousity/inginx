@@ -58,6 +58,11 @@ pub struct Config {
     /// the admin login, keyed the same way — see `ratelimit`.
     pub api_auth_max_failures: u32,
     pub api_auth_lockout_secs: u64,
+    /// How often every enabled backend's model list is synced from its
+    /// `/models`, in seconds; also once at startup. One small GET per backend
+    /// per pass — llama-swap answers it from its config without loading a
+    /// model. 0 disables it; the Sync button works either way.
+    pub model_sync_interval_secs: u64,
 }
 
 impl Default for Config {
@@ -76,6 +81,7 @@ impl Default for Config {
             upstream_retry_on_5xx: true,
             api_auth_max_failures: 20,
             api_auth_lockout_secs: 300,
+            model_sync_interval_secs: 600,
         }
     }
 }
@@ -99,6 +105,7 @@ mod tests {
         assert_eq!(c.listen.to_string(), "0.0.0.0:8080");
         assert!(c.admin_listen.is_none());
         assert_eq!(c.db_path, PathBuf::from("inginx.db"));
+        assert_eq!(c.model_sync_interval_secs, 600);
     }
 
     #[test]

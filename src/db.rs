@@ -15,7 +15,8 @@ pub fn now() -> i64 {
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS backends (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL,
-  upstream_api_key TEXT, enabled INTEGER NOT NULL DEFAULT 1, is_default INTEGER NOT NULL DEFAULT 0);
+  upstream_api_key TEXT, enabled INTEGER NOT NULL DEFAULT 1, is_default INTEGER NOT NULL DEFAULT 0,
+  last_sync_at INTEGER, last_sync_error TEXT);
 CREATE TABLE IF NOT EXISTS models (
   id INTEGER PRIMARY KEY, backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
   upstream_name TEXT NOT NULL, alias TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1,
@@ -72,6 +73,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("models", "voice_map", "TEXT"),
     ("models", "created_at", "INTEGER NOT NULL DEFAULT 0"),
     ("models", "upstream_path", "TEXT"),
+    ("backends", "last_sync_at", "INTEGER"),
+    ("backends", "last_sync_error", "TEXT"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {

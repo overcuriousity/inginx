@@ -7,7 +7,7 @@ use axum::{
     http::{header, StatusCode},
     response::{Html, IntoResponse, Response},
 };
-use maud::{html, Markup};
+use maud::{html, Html as Markup};
 use serde::Deserialize;
 
 const PAGE_SIZE: i64 = 100;

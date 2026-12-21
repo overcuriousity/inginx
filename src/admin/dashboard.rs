@@ -10,7 +10,7 @@ use axum::{
     response::{Html, IntoResponse, Redirect, Response},
     Form,
 };
-use maud::{html, Markup};
+use maud::{html, Html as Markup};
 use serde::Deserialize;
 
 // ---------------------------------------------------------------------------
