@@ -547,20 +547,33 @@ pub fn spawn_pruner(db: Db) {
     });
 }
 
-/// Returns the decompressed (request, response) bodies for a log row.
-pub async fn get_bodies(db: &Db, id: &str) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+/// A log row's bodies, decompressed.
+#[derive(Debug, Default)]
+pub struct Bodies {
+    pub req: Vec<u8>,
+    pub resp: Vec<u8>,
+    /// The writer was too far behind to keep them; see `LogWriter::send`.
+    pub dropped: bool,
+}
+
+/// Returns the decompressed bodies for a log row.
+pub async fn get_bodies(db: &Db, id: &str) -> Result<Option<Bodies>> {
     let id = id.to_string();
     db.call(move |c| {
         let row = c
-            .query_row("SELECT req_body, resp_body FROM requests WHERE id = ?1", [id], |r| {
-                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+            .query_row("SELECT req_body, resp_body, bodies_dropped FROM requests WHERE id = ?1", [id], |r| {
+                Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?, r.get::<_, i64>(2)? != 0))
             })
             .map(Some)
             .or_else(|e| match e {
                 rusqlite::Error::QueryReturnedNoRows => Ok(None),
                 e => Err(e),
             })?;
-        Ok(row.map(|(rq, rs)| (zstd::decode_all(&rq[..]).unwrap_or(rq), zstd::decode_all(&rs[..]).unwrap_or(rs))))
+        Ok(row.map(|(rq, rs, dropped)| Bodies {
+            req: zstd::decode_all(&rq[..]).unwrap_or(rq),
+            resp: zstd::decode_all(&rs[..]).unwrap_or(rs),
+            dropped,
+        }))
     })
     .await
 }
@@ -850,9 +863,9 @@ pub(crate) mod tests {
             .unwrap();
         assert_eq!((pt, n), (5, 1));
         let id: String = db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
-        let (rq, rs) = get_bodies(&db, &id).await.unwrap().unwrap();
-        assert_eq!(rq, b"request-payload");
-        assert_eq!(rs, b"response-payload");
+        let b = get_bodies(&db, &id).await.unwrap().unwrap();
+        assert_eq!(b.req, b"request-payload");
+        assert_eq!(b.resp, b"response-payload");
     }
 
     #[tokio::test]
@@ -926,8 +939,8 @@ pub(crate) mod tests {
         assert_eq!(scalar(&db, "SELECT count(*) FROM requests WHERE bodies_dropped = 1").await, 20);
         assert_eq!(scalar(&db, "SELECT sum(prompt_tokens) FROM usage_hourly").await, 20 * 5);
         let id: String = db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
-        let (rq, rs) = get_bodies(&db, &id).await.unwrap().unwrap();
-        assert!(rq.is_empty() && rs.is_empty());
+        let b = get_bodies(&db, &id).await.unwrap().unwrap();
+        assert!(b.req.is_empty() && b.resp.is_empty() && b.dropped);
     }
 
     #[tokio::test]
@@ -938,8 +951,8 @@ pub(crate) mod tests {
         wait_rows(&db, 1).await;
         assert_eq!(scalar(&db, "SELECT bodies_dropped FROM requests").await, 0);
         let id: String = db.call(|c| Ok(c.query_row("SELECT id FROM requests", [], |r| r.get(0))?)).await.unwrap();
-        let (rq, _) = get_bodies(&db, &id).await.unwrap().unwrap();
-        assert_eq!(rq, b"request-payload");
+        let b = get_bodies(&db, &id).await.unwrap().unwrap();
+        assert_eq!(b.req, b"request-payload");
     }
 
     #[tokio::test]

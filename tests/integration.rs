@@ -661,7 +661,7 @@ async fn rejected_requests_are_logged_and_then_throttled() {
     assert!(key_id.is_none());
     // The layer runs before the body is read, and that stays true: an
     // unauthenticated caller still cannot make us buffer a body.
-    let (req_body, _) = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap();
+    let req_body = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap().req;
     assert!(req_body.is_empty());
 }
 
@@ -826,7 +826,7 @@ async fn the_client_never_sees_the_backends_model_name() {
         .unwrap();
     let mut logged_upstream = false;
     for id in ids {
-        let (_, resp) = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap();
+        let resp = logstore::get_bodies(&ctx.db, &id).await.unwrap().unwrap().resp;
         if String::from_utf8_lossy(&resp).contains("m-upstream") {
             logged_upstream = true;
         }

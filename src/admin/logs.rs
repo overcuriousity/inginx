@@ -364,12 +364,18 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
         }
         div class="card" {
             h2 { span class="mono" { (endpoint) } }
-            h2 { "Request " a class="hint" href=(format!("/admin/logs/{id}/download?part=req")) { "(download)" } }
-            (render_payload(&bodies.0, &format!("/admin/logs/{id}/download?part=req")))
-            details { summary class="hint" { "Request headers" } pre class="payload" { (pretty_headers(&req_h)) } }
-            h2 { "Response " a class="hint" href=(format!("/admin/logs/{id}/download?part=resp")) { "(download)" } }
-            (render_payload(&bodies.1, &format!("/admin/logs/{id}/download?part=resp")))
-            details { summary class="hint" { "Response headers" } pre class="payload" { (pretty_headers(&resp_h)) } }
+            @if bodies.dropped {
+                p class="hint" { "Bodies dropped under load" }
+                details { summary class="hint" { "Request headers" } pre class="payload" { (pretty_headers(&req_h)) } }
+                details { summary class="hint" { "Response headers" } pre class="payload" { (pretty_headers(&resp_h)) } }
+            } @else {
+                h2 { "Request " a class="hint" href=(format!("/admin/logs/{id}/download?part=req")) { "(download)" } }
+                (render_payload(&bodies.req, &format!("/admin/logs/{id}/download?part=req")))
+                details { summary class="hint" { "Request headers" } pre class="payload" { (pretty_headers(&req_h)) } }
+                h2 { "Response " a class="hint" href=(format!("/admin/logs/{id}/download?part=resp")) { "(download)" } }
+                (render_payload(&bodies.resp, &format!("/admin/logs/{id}/download?part=resp")))
+                details { summary class="hint" { "Response headers" } pre class="payload" { (pretty_headers(&resp_h)) } }
+            }
         }
         a class="btn" href="/admin/logs" { "← Back to logs" }
     };
@@ -392,8 +398,8 @@ pub async fn log_download(
         Err(e) => return err500(e),
     };
     let (data, name) = match q.part.as_str() {
-        "req" => (bodies.0, format!("{id}-request.bin")),
-        _ => (bodies.1, format!("{id}-response.bin")),
+        "req" => (bodies.req, format!("{id}-request.bin")),
+        _ => (bodies.resp, format!("{id}-response.bin")),
     };
     (
         [
