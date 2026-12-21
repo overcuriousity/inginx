@@ -67,6 +67,19 @@ pub struct Config {
     /// per pass — llama-swap answers it from its config without loading a
     /// model. 0 disables it; the Sync button works either way.
     pub model_sync_interval_secs: u64,
+    /// How long a model's oldest queued request may wait before the queue
+    /// switches to it, and how long any queued request may wait before its
+    /// age beats the fairness order.
+    pub queue_switch_deadline_secs: u64,
+    /// Longest a request may wait in a queue before it gets 503. 0: no cap;
+    /// clients time out on their own.
+    pub queue_max_wait_secs: u64,
+    /// How far back a key's compute time counts for fairness.
+    pub queue_fairness_window_secs: u64,
+    /// Requests that may wait per backend before new ones get 429.
+    pub queue_max_waiting: usize,
+    /// Request bodies held by waiting requests, across all backends.
+    pub queue_max_waiting_bytes: usize,
 }
 
 impl Default for Config {
@@ -87,11 +100,26 @@ impl Default for Config {
             api_auth_max_failures: 20,
             api_auth_lockout_secs: 300,
             model_sync_interval_secs: 600,
+            queue_switch_deadline_secs: 30,
+            queue_max_wait_secs: 0,
+            queue_fairness_window_secs: 300,
+            queue_max_waiting: 256,
+            queue_max_waiting_bytes: 1024 * 1024 * 1024,
         }
     }
 }
 
 impl Config {
+    pub fn queue_config(&self) -> crate::queue::QueueConfig {
+        crate::queue::QueueConfig {
+            switch_deadline: std::time::Duration::from_secs(self.queue_switch_deadline_secs),
+            max_wait: (self.queue_max_wait_secs > 0).then(|| std::time::Duration::from_secs(self.queue_max_wait_secs)),
+            fairness_window: std::time::Duration::from_secs(self.queue_fairness_window_secs),
+            max_waiting: self.queue_max_waiting,
+            max_waiting_bytes: self.queue_max_waiting_bytes,
+        }
+    }
+
     pub fn load(path: &Path) -> Result<Config> {
         if !path.exists() {
             return Ok(Config::default());
@@ -126,5 +154,17 @@ mod tests {
         assert_eq!(c.listen.to_string(), "127.0.0.1:9000");
         assert_eq!(c.admin_listen.unwrap().to_string(), "127.0.0.1:9001");
         assert_eq!(c.db_path, PathBuf::from("/data/x.db"));
+    }
+
+    #[test]
+    fn queue_tunables_default_and_parse() {
+        let q = Config::default().queue_config();
+        assert_eq!(q.switch_deadline, std::time::Duration::from_secs(30));
+        assert!(q.max_wait.is_none());
+        assert_eq!(q.fairness_window, std::time::Duration::from_secs(300));
+        assert_eq!(q.max_waiting, 256);
+        assert_eq!(q.max_waiting_bytes, 1024 * 1024 * 1024);
+        let c: Config = toml::from_str("queue_max_wait_secs = 90\n").unwrap();
+        assert_eq!(c.queue_config().max_wait, Some(std::time::Duration::from_secs(90)));
     }
 }

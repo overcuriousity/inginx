@@ -14,6 +14,9 @@ pub struct Backend {
     pub last_sync_at: Option<i64>,
     /// Why the last sync failed; `None` once one succeeds.
     pub last_sync_error: Option<String>,
+    /// Requests sent to the backend at once; more wait in `queue`. `None`:
+    /// unlimited, no queue.
+    pub max_concurrent: Option<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -51,11 +54,12 @@ pub(crate) fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
         is_default: r.get::<_, i64>(5)? != 0,
         last_sync_at: r.get(6)?,
         last_sync_error: r.get(7)?,
+        max_concurrent: r.get(8)?,
     })
 }
 
 pub(crate) const BACKEND_COLS: &str =
-    "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, last_sync_error";
+    "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, last_sync_error, max_concurrent";
 
 pub(crate) fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
     Ok(Model {
@@ -190,6 +194,14 @@ pub async fn set_model_voice_map(db: &Db, model_id: i64, map: Option<String>) ->
 pub async fn set_model_upstream_path(db: &Db, model_id: i64, path: Option<String>) -> Result<()> {
     db.call(move |c| {
         c.execute("UPDATE models SET upstream_path = ?1 WHERE id = ?2", rusqlite::params![path, model_id])?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn set_backend_limit(db: &Db, backend_id: i64, limit: Option<u32>) -> Result<()> {
+    db.call(move |c| {
+        c.execute("UPDATE backends SET max_concurrent = ?1 WHERE id = ?2", rusqlite::params![limit, backend_id])?;
         Ok(())
     })
     .await

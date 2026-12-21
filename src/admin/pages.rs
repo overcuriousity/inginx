@@ -492,6 +492,15 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                                 hx-target="#backends-area" hx-swap="outerHTML" { "Make default" }
                         }
                     }
+                    form class="cell-form" hx-post=(format!("/admin/backends/{}/limit", b.id))
+                        hx-target="#backends-area" hx-swap="outerHTML" {
+                        label class="advanced-label" for=(format!("limit-{}", b.id)) { "Concurrency limit" }
+                        input type="number" min="1" max="64" name="max_concurrent" id=(format!("limit-{}", b.id))
+                            class="alias-input" placeholder="unlimited"
+                            value=[b.max_concurrent];
+                        button type="submit" class="ghost btn-sm" { "Save" }
+                    }
+                    p class="hint" { "Maximum concurrent requests to this backend; further requests are queued. Empty: unlimited, no queue. Backends sharing one server are scheduled independently." }
                     table class="grid" {
                         thead { tr {
                             th { "Alias (public)" } th { "Upstream name" }

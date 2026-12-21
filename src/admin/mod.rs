@@ -20,6 +20,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/backends", get(pages::backends_page).post(actions::add_backend))
         .route("/admin/backends/{id}/import", post(actions::import_backend))
         .route("/admin/backends/{id}/default", post(actions::make_default_backend))
+        .route("/admin/backends/{id}/limit", post(actions::set_backend_limit))
         .route("/admin/models/{id}/toggle", post(actions::toggle_model))
         .route("/admin/models/{id}/alias", post(actions::rename_model))
         .route("/admin/models/{id}/voices", post(actions::set_model_voices))
@@ -576,5 +577,26 @@ mod tests {
 
         let (_, html) = get_page(&app, "/admin/logs/KEPT", &cookie).await;
         assert!(!html.contains("Bodies dropped under load"));
+    }
+
+    #[tokio::test]
+    async fn backend_limit_is_set_and_cleared() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
+        let limit = |st: &AppState| st.db.catalog().unwrap().default_backend().unwrap().max_concurrent;
+
+        let (status, _) = post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=1", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(limit(&st), Some(1));
+
+        let (_, html) = post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=0", &cookie).await;
+        assert!(html.contains("Concurrency limit must be an integer from 1 to 64, or empty for unlimited."), "{html}");
+        assert_eq!(limit(&st), Some(1));
+
+        post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=", &cookie).await;
+        assert_eq!(limit(&st), None);
+
+        let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
+        assert!(page.contains("Concurrency limit"), "{page}");
     }
 }
