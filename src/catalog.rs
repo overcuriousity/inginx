@@ -1,11 +1,12 @@
 //! Everything a request needs to be authenticated and routed, held in memory.
 //!
 //! A `Catalog` is immutable. `Db` rebuilds it whenever a write touches keys,
-//! grants, models or backends, and swaps it in before that write returns, so
+//! grants, models, backends or route mappings, and swaps it in before that write returns, so
 //! a request never waits on SQLite and a revoked key never works again.
 
 use crate::keys::ApiKey;
 use crate::registry::{backend_from_row, model_from_row, Backend, Model, BACKEND_COLS, MODEL_COLS};
+use crate::routes::{load_maps, match_rows, RouteRow};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
@@ -19,10 +20,12 @@ struct StoredKey {
 pub struct Catalog {
     /// Non-revoked keys by SHA-256 hash. Expiry is checked per request.
     keys: HashMap<String, StoredKey>,
-    /// Enabled models on enabled backends, by alias.
+    /// Enabled, not suspended models on enabled backends, by alias.
     models: HashMap<String, (Model, Backend)>,
     default_backend: Option<Backend>,
     grants: HashMap<i64, HashSet<i64>>,
+    /// Rows of every route mapping, by mapping id.
+    route_maps: HashMap<i64, Vec<RouteRow>>,
 }
 
 impl Catalog {
@@ -52,7 +55,8 @@ impl Catalog {
         cat.default_backend = backends.first().cloned();
         let by_id: HashMap<i64, Backend> = backends.into_iter().map(|b| (b.id, b)).collect();
 
-        let mut stmt = c.prepare(&format!("SELECT {MODEL_COLS} FROM models WHERE enabled = 1"))?;
+        let mut stmt =
+            c.prepare(&format!("SELECT {MODEL_COLS} FROM models WHERE enabled = 1 AND suspended IS NULL"))?;
         for m in stmt.query_map([], model_from_row)? {
             let m = m?;
             if let Some(b) = by_id.get(&m.backend_id) {
@@ -65,6 +69,8 @@ impl Catalog {
             let (k, m) = g?;
             cat.grants.entry(k).or_default().insert(m);
         }
+
+        cat.route_maps = load_maps(c)?.into_iter().map(|m| (m.id, m.rows)).collect();
         Ok(cat)
     }
 
@@ -86,6 +92,16 @@ impl Catalog {
 
     pub fn allows(&self, key: &ApiKey, model_id: i64) -> bool {
         key.all_models || self.grants.get(&key.id).is_some_and(|g| g.contains(&model_id))
+    }
+
+    /// `None` if there is no such mapping.
+    pub fn route_rows(&self, map_id: i64) -> Option<&[RouteRow]> {
+        self.route_maps.get(&map_id).map(Vec::as_slice)
+    }
+
+    /// Whether any mapping exposes `path`, assigned to a model or not.
+    pub fn is_exposed(&self, path: &str) -> bool {
+        self.route_maps.values().any(|rows| match_rows(rows, path).is_some())
     }
 
     /// Sorted by alias, as `/v1/models` lists them.

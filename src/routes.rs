@@ -1,6 +1,11 @@
-//! Which backend URL a client path maps to. Pure: no database, no requests.
+//! Which backend URL a client path maps to, and the storage of route mappings.
+//! `plan` and what it calls are pure: no database, no requests.
 
+use crate::db::{unique_or, Db};
 use crate::proxy::path_is_safe;
+use anyhow::{anyhow, ensure, Result};
+use rusqlite::{params, Connection};
+use std::collections::HashMap;
 
 /// llama-server's own root routes, served as they are on `{root}<path>`.
 /// Control routes (`/unload`, `/running`, `/logs`, ...) must stay off this list.
@@ -184,4 +189,99 @@ fn url(base: &str, path: &str, query: Option<&str>) -> Plan {
         Some(q) => format!("{base}{path}?{q}"),
         None => format!("{base}{path}"),
     })
+}
+
+/// Every mapping by name, its rows by exposed path.
+pub(crate) fn load_maps(c: &Connection) -> Result<Vec<RouteMap>> {
+    let mut rows: HashMap<i64, Vec<RouteRow>> = HashMap::new();
+    let mut stmt = c.prepare("SELECT id, map_id, exposed, backend FROM route_map_rows ORDER BY exposed")?;
+    for row in stmt
+        .query_map([], |r| Ok(RouteRow { id: r.get(0)?, map_id: r.get(1)?, exposed: r.get(2)?, backend: r.get(3)? }))?
+    {
+        let row = row?;
+        rows.entry(row.map_id).or_default().push(row);
+    }
+    let mut stmt = c.prepare("SELECT id, name FROM route_maps ORDER BY name")?;
+    let maps = stmt.query_map([], |r| {
+        let id = r.get(0)?;
+        Ok(RouteMap { id, name: r.get(1)?, rows: rows.remove(&id).unwrap_or_default() })
+    })?;
+    Ok(maps.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn ensure_map(c: &Connection, id: i64) -> Result<()> {
+    let found: bool = c.query_row("SELECT EXISTS (SELECT 1 FROM route_maps WHERE id = ?1)", [id], |r| r.get(0))?;
+    ensure!(found, NO_MAP);
+    Ok(())
+}
+
+const NO_MAP: &str = "route mapping does not exist";
+const NAME_TAKEN: &str = "a route mapping with this name already exists";
+
+fn map_name(name: &str) -> Result<String> {
+    let name = name.trim();
+    ensure!(!name.is_empty(), "mapping name must not be empty");
+    Ok(name.to_string())
+}
+
+pub async fn list_maps(db: &Db) -> Result<Vec<RouteMap>> {
+    db.call(|c| load_maps(c)).await
+}
+
+pub async fn create_map(db: &Db, name: &str) -> Result<i64> {
+    let name = map_name(name)?;
+    db.call(move |c| {
+        c.execute("INSERT INTO route_maps (name) VALUES (?1)", [name]).map_err(|e| unique_or(e, NAME_TAKEN))?;
+        Ok(c.last_insert_rowid())
+    })
+    .await
+}
+
+pub async fn rename_map(db: &Db, id: i64, name: &str) -> Result<()> {
+    let name = map_name(name)?;
+    db.call(move |c| {
+        let n = c
+            .execute("UPDATE route_maps SET name = ?1 WHERE id = ?2", params![name, id])
+            .map_err(|e| unique_or(e, NAME_TAKEN))?;
+        ensure!(n > 0, NO_MAP);
+        Ok(())
+    })
+    .await
+}
+
+/// Deletes a mapping with its rows; its models are left without a mapping.
+pub async fn delete_map(db: &Db, id: i64) -> Result<()> {
+    db.call(move |c| {
+        let tx = c.transaction()?;
+        tx.execute("UPDATE models SET route_map_id = NULL WHERE route_map_id = ?1", [id])?;
+        let n = tx.execute("DELETE FROM route_maps WHERE id = ?1", [id])?;
+        ensure!(n > 0, NO_MAP);
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}
+
+pub async fn add_row(db: &Db, map_id: i64, exposed: &str, backend: &str) -> Result<i64> {
+    let (exposed, backend) = (exposed.trim().to_string(), backend.trim().to_string());
+    validate_row(&exposed, &backend).map_err(|e| anyhow!(e))?;
+    db.call(move |c| {
+        ensure_map(c, map_id)?;
+        c.execute(
+            "INSERT INTO route_map_rows (map_id, exposed, backend) VALUES (?1, ?2, ?3)",
+            params![map_id, exposed, backend],
+        )
+        .map_err(|e| unique_or(e, "this mapping already has a row for that exposed path"))?;
+        Ok(c.last_insert_rowid())
+    })
+    .await
+}
+
+pub async fn delete_row(db: &Db, row_id: i64) -> Result<()> {
+    db.call(move |c| {
+        let n = c.execute("DELETE FROM route_map_rows WHERE id = ?1", [row_id])?;
+        ensure!(n > 0, "mapping row does not exist");
+        Ok(())
+    })
+    .await
 }

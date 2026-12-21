@@ -17,6 +17,8 @@ pub struct Backend {
     /// Requests sent to the backend at once; more wait in `queue`. `None`:
     /// unlimited, no queue.
     pub max_concurrent: Option<u32>,
+    /// Model names the backend listed at its last successful sync.
+    pub listed_models: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,6 +31,11 @@ pub struct Model {
     /// Unix seconds. Reported as `created` on `/v1/models`, which some clients
     /// require to be present. Rows written before this column existed carry 0.
     pub created_at: i64,
+    /// Added by the operator, not by a sync.
+    pub manual: bool,
+    pub route_map_id: Option<i64>,
+    /// Why the model is hidden from clients; `None` while it is active.
+    pub suspended: Option<String>,
 }
 
 pub(crate) fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
@@ -42,11 +49,15 @@ pub(crate) fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
         last_sync_at: r.get(6)?,
         last_sync_error: r.get(7)?,
         max_concurrent: r.get(8)?,
+        listed_models: r
+            .get::<_, Option<String>>(9)?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default(),
     })
 }
 
-pub(crate) const BACKEND_COLS: &str =
-    "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, last_sync_error, max_concurrent";
+pub(crate) const BACKEND_COLS: &str = "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, \
+     last_sync_error, max_concurrent, listed_models";
 
 pub(crate) fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
     Ok(Model {
@@ -56,10 +67,14 @@ pub(crate) fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
         alias: r.get(3)?,
         enabled: r.get::<_, i64>(4)? != 0,
         created_at: r.get(5)?,
+        manual: r.get::<_, i64>(6)? != 0,
+        route_map_id: r.get(7)?,
+        suspended: r.get(8)?,
     })
 }
 
-pub(crate) const MODEL_COLS: &str = "id, backend_id, upstream_name, alias, enabled, created_at";
+pub(crate) const MODEL_COLS: &str =
+    "id, backend_id, upstream_name, alias, enabled, created_at, manual, route_map_id, suspended";
 
 pub async fn add_backend(
     db: &Db,
@@ -158,6 +173,19 @@ pub async fn set_model_alias(db: &Db, model_id: i64, alias: &str) -> Result<()> 
     let alias = alias.to_string();
     db.call(move |c| {
         c.execute("UPDATE models SET alias = ?1 WHERE id = ?2", rusqlite::params![alias, model_id])?;
+        Ok(())
+    })
+    .await
+}
+
+/// Assigns a route mapping to a model, or none.
+pub async fn set_model_route_map(db: &Db, model_id: i64, map_id: Option<i64>) -> Result<()> {
+    db.call(move |c| {
+        if let Some(id) = map_id {
+            crate::routes::ensure_map(c, id)?;
+        }
+        let n = c.execute("UPDATE models SET route_map_id = ?1 WHERE id = ?2", rusqlite::params![map_id, model_id])?;
+        anyhow::ensure!(n > 0, "model does not exist");
         Ok(())
     })
     .await

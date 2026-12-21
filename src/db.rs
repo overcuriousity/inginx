@@ -53,7 +53,7 @@ pub fn spawn_catalog_reload(db: Db, every: std::time::Duration) {
 }
 
 /// Tables the catalog is built from.
-const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends"];
+const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends", "route_maps", "route_map_rows"];
 
 fn open_conn(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -71,6 +71,14 @@ pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
+/// Replaces a UNIQUE violation with `message`, which the operator can read.
+pub(crate) fn unique_or(e: rusqlite::Error, message: &str) -> anyhow::Error {
+    match e.sqlite_error() {
+        Some(f) if f.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => anyhow::anyhow!("{message}"),
+        _ => e.into(),
+    }
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS backends (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL,
@@ -80,6 +88,10 @@ CREATE TABLE IF NOT EXISTS models (
   id INTEGER PRIMARY KEY, backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
   upstream_name TEXT NOT NULL, alias TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1,
   voice_map TEXT, created_at INTEGER NOT NULL DEFAULT 0, upstream_path TEXT);
+CREATE TABLE IF NOT EXISTS route_maps (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS route_map_rows (
+  id INTEGER PRIMARY KEY, map_id INTEGER NOT NULL REFERENCES route_maps(id) ON DELETE CASCADE,
+  exposed TEXT NOT NULL, backend TEXT NOT NULL, UNIQUE (map_id, exposed));
 CREATE TABLE IF NOT EXISTS api_keys (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL,
   all_models INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
@@ -137,6 +149,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("requests", "bodies_dropped", "INTEGER NOT NULL DEFAULT 0"),
     ("backends", "max_concurrent", "INTEGER"),
     ("requests", "queue_ms", "INTEGER"),
+    ("models", "manual", "INTEGER NOT NULL DEFAULT 0"),
+    ("models", "route_map_id", "INTEGER"),
+    ("models", "suspended", "TEXT"),
+    ("backends", "listed_models", "TEXT"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {
