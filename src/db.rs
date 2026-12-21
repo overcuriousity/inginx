@@ -56,7 +56,11 @@ pub fn spawn_catalog_reload(db: Db, every: std::time::Duration) {
 const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends"];
 
 fn open_conn(path: &Path) -> Result<Connection> {
-    let conn = Connection::open(path)?;
+    let mut conn = Connection::open(path)?;
+    // Two connections now write: a deferred transaction that reads and then
+    // writes would fail at once (SQLITE_BUSY_SNAPSHOT) if the other committed
+    // in between. Taking the write lock at BEGIN lets busy_timeout cover it.
+    conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")?;
     conn.busy_timeout(std::time::Duration::from_secs(5))?;
@@ -280,6 +284,31 @@ mod tests {
         assert_eq!(n, 0);
         // migrations are idempotent
         let _db2 = Db::open(&dir.path().join("t.db")).unwrap();
+    }
+
+    #[tokio::test]
+    async fn read_then_write_survives_a_log_commit_in_between() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let db = Db::open(&path).unwrap();
+        let other = path.clone();
+        db.call(move |c| {
+            let tx = c.transaction()?;
+            let _: i64 = tx.query_row("SELECT count(*) FROM api_keys", [], |r| r.get(0))?;
+            // The log writer commits on its own connection meanwhile.
+            let log = Connection::open(&other)?;
+            log.busy_timeout(std::time::Duration::ZERO)?;
+            let _ = log.execute("INSERT INTO settings (key, value) VALUES ('x', 'y')", []);
+            tx.execute(
+                "INSERT INTO api_keys (name, key_hash, key_prefix, all_models, created_at)
+                 VALUES ('k', 'h', 'p', 1, 0)",
+                [],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

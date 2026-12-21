@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct LogRecord {
     pub id: String,
     pub ts: i64,
@@ -176,14 +176,36 @@ pub(crate) struct Prepared {
     bodies_dropped: bool,
 }
 
+/// A record id that makes `prepare` panic, for testing the writer's fallback.
+#[cfg(test)]
+pub(crate) const PANIC_ON_PREPARE: &str = "panic-on-prepare";
+
 /// CPU work only; run it off the async threads.
 pub(crate) fn prepare(mut rec: LogRecord, bodies_dropped: bool) -> Prepared {
+    #[cfg(test)]
+    if rec.id == PANIC_ON_PREPARE && !bodies_dropped {
+        panic!("simulated failure while preparing a log record");
+    }
     let tools = if bodies_dropped { Extracted::default() } else { toolcalls::extract(&rec) };
     let req_z = compress(&rec.req_body);
     let resp_z = compress(&rec.resp_body);
     rec.req_body = Default::default();
     rec.resp_body = Default::default();
     Prepared { rec, req_z, resp_z, tools, bodies_dropped }
+}
+
+/// `prepare`, but a record whose bodies can't be prepared (a panic in
+/// compression or tool-call parsing) is still written, without them, so its
+/// row and usage survive.
+fn prepare_or_lean(rec: LogRecord, bodies_dropped: bool) -> Prepared {
+    let shell = LogRecord { req_body: Default::default(), resp_body: Default::default(), ..rec.clone() };
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| prepare(rec, bodies_dropped))) {
+        Ok(p) => p,
+        Err(_) => {
+            tracing::error!("log record {} could not be prepared; writing it without bodies", shell.id);
+            prepare(shell, true)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,9 +404,10 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
             if pending.is_empty() {
                 let Some(items) = rx.next_batch(&sh).await else { break };
                 let n_items = items.len();
+                let n_bytes: usize = items.iter().map(|i| i.2).sum();
                 // Compressed and parsed before the connection is taken.
                 match tokio::task::spawn_blocking(move || {
-                    items.into_iter().map(|(r, dropped, n)| (prepare(r, dropped), n)).collect::<Vec<_>>()
+                    items.into_iter().map(|(r, dropped, n)| (prepare_or_lean(r, dropped), n)).collect::<Vec<_>>()
                 })
                 .await
                 {
@@ -392,6 +415,7 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
                     Err(e) => {
                         tracing::error!("log preparation failed: {e}");
                         sh.queued.fetch_sub(n_items, Ordering::SeqCst);
+                        sh.release(n_bytes);
                         continue;
                     }
                 }
@@ -1060,6 +1084,24 @@ pub(crate) mod tests {
         assert!(drain.finish(std::time::Duration::from_millis(200)).await > 0);
         release.send(()).unwrap();
         h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_record_that_fails_to_prepare_keeps_its_usage_and_budget() {
+        let db = testdb().await;
+        let (w, _drain) = spawn_writer_with(db.clone(), DEFAULT_QUEUE_MAX_BYTES);
+        w.send(LogRecord { id: PANIC_ON_PREPARE.into(), ..rec(now()) });
+        w.send(rec(now()));
+        wait_rows(&db, 2).await;
+        assert_eq!(scalar(&db, "SELECT bodies_dropped FROM requests WHERE id = 'panic-on-prepare'").await, 1);
+        assert_eq!(scalar(&db, "SELECT sum(n_requests) FROM usage_hourly").await, 2);
+        for _ in 0..100 {
+            if w.0.reserved.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("reserved bytes leaked: {}", w.0.reserved.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
