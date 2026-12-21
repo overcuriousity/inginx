@@ -330,10 +330,7 @@ pub async fn settings_page(State(st): State<AppState>) -> Response {
                     tr {
                         td { "Passkey #" (id) }
                         td class="muted" { "enrolled " (super::pages::fmt_ts(*created)) }
-                        td { form class="inline" method="post" action=(format!("/admin/settings/passkeys/{id}/delete"))
-                                 data-confirm="Remove this passkey?" {
-                            button class="danger" { "Remove" }
-                        } }
+                        td { (passkey_remove_dialog(*id)) }
                     }
                 } }
             }
@@ -471,7 +468,49 @@ pub async fn change_password(State(st): State<AppState>, Form(f): Form<PasswordF
     }
 }
 
-pub async fn delete_passkey(State(st): State<AppState>, axum::extract::Path(id): axum::extract::Path<i64>) -> Response {
+/// The name a passkey is shown under, and the text typed to remove it.
+fn passkey_name(id: i64) -> String {
+    format!("Passkey #{id}")
+}
+
+/// Removing a passkey cannot be undone, so the button opens a dialog whose
+/// remove button enables only once the passkey's name is typed (manifest
+/// INT-02). `app.js` wires the dialog; `delete_passkey` checks the name again.
+fn passkey_remove_dialog(id: i64) -> Markup {
+    let name = passkey_name(id);
+    let dialog = format!("passkey-remove-{id}");
+    html! {
+        button type="button" class="danger" data-oc-dialog-open=(dialog) { "Remove" }
+        dialog id=(dialog) class="oc-dialog" aria-labelledby=(format!("{dialog}-title")) {
+            form class="oc-dialog__body" method="post" action=(format!("/admin/settings/passkeys/{id}/delete"))
+                data-oc-confirm-name=(name) {
+                h2 class="oc-dialog__title" id=(format!("{dialog}-title")) { "Remove " (name) }
+                p { "Signing in with this passkey stops working at once. This cannot be undone." }
+                label for=(format!("{dialog}-name")) { "Type " (name) " to confirm" }
+                input id=(format!("{dialog}-name")) name="name" autocomplete="off" autocapitalize="off"
+                    spellcheck="false" required;
+                div class="oc-dialog__actions" {
+                    button type="button" data-oc-dialog-close { "Cancel" }
+                    button type="submit" class="danger" disabled { "Remove " (name) }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct PasskeyDelete {
+    name: Option<String>,
+}
+
+pub async fn delete_passkey(
+    State(st): State<AppState>,
+    axum::extract::Path(id): axum::extract::Path<i64>,
+    Form(form): Form<PasskeyDelete>,
+) -> Response {
+    if form.name.as_deref() != Some(passkey_name(id).as_str()) {
+        return (axum::http::StatusCode::BAD_REQUEST, "Type the passkey's name exactly to remove it.").into_response();
+    }
     let res = st
         .db
         .call(move |c| {

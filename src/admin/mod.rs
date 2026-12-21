@@ -482,6 +482,55 @@ mod tests {
         assert!(body.contains("range-picker"), "{body}");
     }
 
+    /// The palette lives in its own file, loaded ahead of the stylesheet
+    /// that uses it.
+    #[tokio::test]
+    async fn tokens_load_before_the_stylesheet() {
+        let (_st, app, cookie) = logged_in().await;
+        let (_, body) = get_page(&app, "/admin", &cookie).await;
+        let tokens = body.find("/admin/assets/00-tokens.css").expect("tokens linked");
+        let css = body.find("/admin/assets/app.css").expect("stylesheet linked");
+        assert!(tokens < css, "{body}");
+    }
+
+    /// Removing a passkey cannot be undone, so it asks for the passkey's name
+    /// to be typed, and the server checks it too: the dialog is a speed bump
+    /// a script could skip.
+    #[tokio::test]
+    async fn removing_a_passkey_needs_its_name_typed() {
+        let (st, app, cookie) = logged_in().await;
+        let id: i64 = st
+            .db
+            .call(|c| {
+                c.execute("INSERT INTO webauthn_credentials (cred_json, created_at) VALUES ('{}', 0)", [])?;
+                Ok(c.last_insert_rowid())
+            })
+            .await
+            .unwrap();
+        let count = || async {
+            st.db
+                .call(|c| Ok(c.query_row("SELECT count(*) FROM webauthn_credentials", [], |r| r.get::<_, i64>(0))?))
+                .await
+                .unwrap()
+        };
+
+        let (_, body) = get_page(&app, "/admin/settings", &cookie).await;
+        assert!(!body.contains("data-confirm"), "no native confirm(): {body}");
+        assert!(body.contains(&format!("data-oc-confirm-name=\"Passkey #{id}\"")), "{body}");
+        assert!(body.contains("<dialog"), "{body}");
+
+        let path = format!("/admin/settings/passkeys/{id}/delete");
+        let (status, _) = post_form(&app, &path, "", &cookie).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        let (status, _) = post_form(&app, &path, "name=passkey+%231", &cookie).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "the name must match exactly");
+        assert_eq!(count().await, 1);
+
+        let (status, _) = post_form(&app, &path, &format!("name=Passkey+%23{id}"), &cookie).await;
+        assert!(status.is_redirection(), "{status}");
+        assert_eq!(count().await, 0);
+    }
+
     #[tokio::test]
     async fn assets_served() {
         let (_st, app, _cookie) = logged_in().await;
@@ -489,8 +538,12 @@ mod tests {
         // names a face nothing serves fails silently, in the one way nobody
         // notices until the page is in front of someone.
         for (file, ctype) in [
+            ("00-tokens.css", "text/css"),
             ("app.css", "text/css"),
             ("app.js", "text/javascript"),
+            ("htmx.min.js", "text/javascript"),
+            ("uplot.iife.min.js", "text/javascript"),
+            ("uplot.min.css", "text/css"),
             ("logo.svg", "image/svg+xml"),
             ("inter-400.woff2", "font/woff2"),
             ("inter-500.woff2", "font/woff2"),

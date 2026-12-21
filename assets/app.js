@@ -43,16 +43,35 @@
   });
 })();
 
-// `confirm()` before a destructive POST, without an inline handler. The form
-// carries `data-confirm="…question…"`; this asks it on submit and cancels the
-// submit if the answer is no. Replaces the `onclick="return confirm(...)"`
-// that the CSP now blocks.
+// Typed-name confirmation for actions that cannot be undone (manifest
+// INT-02), after oc-kit's dialog.js. `data-oc-dialog-open="<id>"` opens a
+// `<dialog>`; a form with `data-oc-confirm-name` enables its submit button
+// only while the typed text equals that name exactly. Closing resets it.
 (function () {
-  document.addEventListener('submit', function (e) {
-    var form = e.target.closest('form[data-confirm]');
-    if (!form) return;
-    if (!window.confirm(form.getAttribute('data-confirm'))) e.preventDefault();
+  document.addEventListener('click', function (e) {
+    var opener = e.target.closest('[data-oc-dialog-open]');
+    if (opener) {
+      var dialog = document.getElementById(opener.getAttribute('data-oc-dialog-open'));
+      if (dialog) dialog.showModal();
+      return;
+    }
+    var closer = e.target.closest('[data-oc-dialog-close]');
+    if (closer && closer.closest('dialog')) closer.closest('dialog').close();
   });
+  document.addEventListener('input', function (e) {
+    var form = e.target.closest('form[data-oc-confirm-name]');
+    if (!form) return;
+    var submit = form.querySelector('button[type="submit"]');
+    var name = form.getAttribute('data-oc-confirm-name');
+    if (submit) submit.disabled = !(name.length > 0 && e.target.value === name);
+  });
+  document.addEventListener('close', function (e) {
+    var form = e.target.querySelector && e.target.querySelector('form[data-oc-confirm-name]');
+    if (!form) return;
+    form.reset();
+    var submit = form.querySelector('button[type="submit"]');
+    if (submit) submit.disabled = true;
+  }, true);
 })();
 
 // The model picker: filter, live count, and the "All models" interlock. The
