@@ -6,141 +6,9 @@
    paper in light, cool slate in dark, a muted blue that becomes a muted teal,
    3px and 6px corners, Inter over JetBrains Mono.
 
-   One file rather than engram's numbered layers, because the admin is five
-   pages and a login — but in the same order the layers sort, so a rule is
-   where the cascade expects it: tokens, base, layout, components, pages. */
+   The tokens are in `00-tokens.css`, linked first; this file holds the rest,
+   in the order engram's layers sort: base, layout, components, pages. */
 
-/* ── Tokens ──────────────────────────────────────────────────────────────── */
-
-@font-face { font-family: Inter; font-weight: 400; font-display: swap;
-  src: url("/admin/assets/inter-400.woff2") format("woff2"); }
-@font-face { font-family: Inter; font-weight: 500; font-display: swap;
-  src: url("/admin/assets/inter-500.woff2") format("woff2"); }
-@font-face { font-family: Inter; font-weight: 600; font-display: swap;
-  src: url("/admin/assets/inter-600.woff2") format("woff2"); }
-@font-face { font-family: "JetBrains Mono"; font-weight: 400; font-display: swap;
-  src: url("/admin/assets/jetbrains-mono-400.woff2") format("woff2"); }
-
-:root {
-  --font-sans: "Inter", ui-sans-serif, system-ui, sans-serif;
-  --font-mono: "JetBrains Mono", ui-monospace, Consolas, monospace;
-
-  --text-xs: 0.75rem;
-  --text-sm: 0.8125rem;
-  --text-base: 0.875rem;
-  --text-md: 0.9375rem;
-  --text-lg: 1.125rem;
-  --text-xl: 1.375rem;
-  --text-2xl: 1.75rem;
-
-  --radius-sm: 3px;
-  --radius-md: 6px;
-
-  --color-bg-base: #f8f6f1;
-  --color-bg-surface: #f2f0ea;
-  --color-bg-elevated: #ffffff;
-  --color-bg-hover: #ece9e2;
-  --color-bg-active: #e2ded3;
-
-  --color-fg-primary: #2d2d2d;
-  --color-fg-secondary: #5a5a5a;
-  --color-fg-muted: #7a7a72;
-
-  --color-border: #ddd8cc;
-  --color-border-strong: #c9c3b4;
-  --color-border-subtle: #eae7de;
-
-  --color-accent: #3b6e91;
-  --color-accent-dim: rgba(59, 110, 145, 0.1);
-  --color-accent-muted: rgba(59, 110, 145, 0.25);
-  --color-accent-fg: #ffffff;
-
-  --color-danger: #b3382c;  --color-danger-dim: rgba(179, 56, 44, 0.1);
-  --color-warning: #9a6a1a; --color-warning-dim: rgba(154, 106, 26, 0.1);
-  --color-success: #2f7a4f; --color-success-dim: rgba(47, 122, 79, 0.1);
-
-  /* The categorical series palette, in fixed order and CVD-validated. The
-     charts assign by index and never reassign when a filter changes the
-     series count — the same rule Vestigo's visualizations follow. */
-  --viz-series-1: #2a78d6;
-  --viz-series-2: #1baf7a;
-  --viz-series-3: #eda100;
-  --viz-series-6: #e34948;
-
-  color-scheme: light;
-}
-
-/* Three states, two selectors. The system preference applies unless an
-   explicit light choice says otherwise; an explicit dark choice applies
-   whatever the system says. Light needs no block of its own — it is already on
-   bare `:root`, and `[data-theme="light"]` wins by excluding itself from the
-   media query. The declarations are written twice because CSS cannot give one
-   block two conditions; the two are adjacent so they change together. */
-@media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) {
-    --color-bg-base: #0e1015;
-    --color-bg-surface: #14171d;
-    --color-bg-elevated: #1b1e26;
-    --color-bg-hover: #262a34;
-    --color-bg-active: #2d3140;
-
-    --color-fg-primary: #e2e4ec;
-    --color-fg-secondary: #8b8fa8;
-    --color-fg-muted: #7d82a0;
-
-    --color-border: #232636;
-    --color-border-strong: #2e3244;
-    --color-border-subtle: #191c26;
-
-    --color-accent: #5aa8b0;
-    --color-accent-dim: rgba(90, 168, 176, 0.15);
-    --color-accent-muted: rgba(90, 168, 176, 0.35);
-    --color-accent-fg: #0e1015;
-
-    --color-danger: #e05252;  --color-danger-dim: rgba(224, 82, 82, 0.15);
-    --color-warning: #e8a839; --color-warning-dim: rgba(232, 168, 57, 0.15);
-    --color-success: #4caf7d; --color-success-dim: rgba(76, 175, 125, 0.15);
-
-    --viz-series-1: #3987e5;
-    --viz-series-2: #199e70;
-    --viz-series-3: #c98500;
-    --viz-series-6: #e66767;
-
-    color-scheme: dark;
-  }
-}
-
-:root[data-theme="dark"] {
-    --color-bg-base: #0e1015;
-    --color-bg-surface: #14171d;
-    --color-bg-elevated: #1b1e26;
-    --color-bg-hover: #262a34;
-    --color-bg-active: #2d3140;
-
-    --color-fg-primary: #e2e4ec;
-    --color-fg-secondary: #8b8fa8;
-    --color-fg-muted: #7d82a0;
-
-    --color-border: #232636;
-    --color-border-strong: #2e3244;
-    --color-border-subtle: #191c26;
-
-    --color-accent: #5aa8b0;
-    --color-accent-dim: rgba(90, 168, 176, 0.15);
-    --color-accent-muted: rgba(90, 168, 176, 0.35);
-    --color-accent-fg: #0e1015;
-
-    --color-danger: #e05252;  --color-danger-dim: rgba(224, 82, 82, 0.15);
-    --color-warning: #e8a839; --color-warning-dim: rgba(232, 168, 57, 0.15);
-    --color-success: #4caf7d; --color-success-dim: rgba(76, 175, 125, 0.15);
-
-    --viz-series-1: #3987e5;
-    --viz-series-2: #199e70;
-    --viz-series-3: #c98500;
-    --viz-series-6: #e66767;
-
-    color-scheme: dark;
-}
 
 /* ── Base ────────────────────────────────────────────────────────────────── */
 
@@ -269,7 +137,7 @@ button.ghost:hover, .btn-ghost:hover { background: var(--color-bg-hover); color:
 button.danger, .btn-danger {
   background: var(--color-danger-dim); color: var(--color-danger); border-color: var(--color-danger);
 }
-button.danger:hover, .btn-danger:hover { background: var(--color-danger); color: #fff; }
+button.danger:hover, .btn-danger:hover { background: var(--color-danger); color: var(--color-danger-fg); }
 .btn-sm { height: 32px; padding: 0 0.75rem; font-size: var(--text-xs); }
 
 input, select, textarea, .input {
@@ -358,6 +226,20 @@ table.grid td:last-child:has(button), table.grid td:last-child:has(form) { width
 .err { color: var(--color-danger); font-size: var(--text-sm); margin: 0.75rem 0 0; }
 .row { display: flex; gap: 0.5rem; align-items: center; }
 .stack { display: flex; flex-direction: column; gap: 0.75rem; }
+
+/* Typed-name confirmation dialog (`passkey_remove_dialog`). */
+.oc-dialog {
+  width: min(28rem, calc(100% - 2rem));
+  padding: 0;
+  border: 1px solid var(--color-border-strong);
+  border-radius: var(--radius-md);
+  background: var(--color-bg-elevated);
+  color: var(--color-fg-primary);
+}
+.oc-dialog::backdrop { background: var(--color-backdrop); }
+.oc-dialog__body { display: flex; flex-direction: column; gap: 0.75rem; padding: 1.25rem; }
+.oc-dialog__title { margin: 0; font-size: var(--text-lg); }
+.oc-dialog__actions { display: flex; justify-content: flex-end; gap: 0.5rem; }
 
 /* ── Pages ───────────────────────────────────────────────────────────────── */
 
