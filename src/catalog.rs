@@ -86,6 +86,23 @@ impl Catalog {
         self.models.get(alias).cloned()
     }
 
+    /// Splits `<alias>/<rest>`, still percent-encoded, at the shortest alias of
+    /// a model `key` may use. An alias may itself contain slashes.
+    pub fn split_alias<'a>(&self, key: &ApiKey, path: &'a str) -> Option<(&str, &'a str)> {
+        let decoded = urlencoding::decode(path).ok()?;
+        let alias = self
+            .models
+            .iter()
+            .filter(|(_, (m, _))| self.allows(key, m.id))
+            .map(|(alias, _)| alias.as_str())
+            .filter(|a| decoded.strip_prefix(a).is_some_and(|r| r.is_empty() || r.starts_with('/')))
+            .min_by_key(|a| a.len())?;
+        // `path_is_safe` has refused encoded slashes, so both forms have the
+        // same segments.
+        let segments = alias.matches('/').count() + 1;
+        Some((alias, path.splitn(segments + 1, '/').nth(segments).unwrap_or("")))
+    }
+
     pub fn default_backend(&self) -> Option<Backend> {
         self.default_backend.clone()
     }

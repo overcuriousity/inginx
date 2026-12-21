@@ -2,10 +2,12 @@ use crate::db::{now, Db};
 use crate::keys::ApiKey;
 use crate::logstore::{LogRecord, LogWriter};
 use crate::ratelimit::{client_ip, LoginThrottle, PeerAddr};
+use crate::routes::{self, Plan, PlanInput};
 use crate::{keys, metering, registry, route};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Extension, Request, State},
+    handler::Handler,
     http::{header, HeaderMap, Method, StatusCode, Uri},
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
@@ -70,19 +72,45 @@ impl AppState {
 
 pub fn router(state: AppState) -> Router {
     let limit = state.max_body_bytes;
-    Router::new()
+    let auth = from_fn_with_state(state.clone(), require_api_key);
+    let mut router = Router::new()
         .route("/v1/models", get(models_handler))
         .route("/v1/{*path}", any(proxy_handler))
+        .route("/upstream/{*rest}", any(proxy_handler));
+    for path in routes::BUILTIN_ROOT {
+        router = router.route(path, any(proxy_handler));
+    }
+    router
         // The order matters. `from_fn` middleware runs before the handler's
         // own extractors, so the key is checked while the request body is
         // still a stream on the wire — an unauthenticated caller is turned
         // away before a single byte of a body is buffered. The body limit is
         // the backstop for everyone who *is* authenticated.
-        .layer(from_fn_with_state(state.clone(), require_api_key))
+        .route_layer(auth.clone())
+        // Mapped paths change at runtime, so they are matched here. The last
+        // layer runs first: an unknown path is a 404 without an auth attempt.
+        .fallback(proxy_handler.layer(auth).layer(from_fn_with_state(state.clone(), require_mapped_path)))
         .layer(DefaultBodyLimit::max(limit))
-        // Outermost, so every `/v1` response carries an id, 401s included.
+        // Outermost, so every response carries an id, 401s included.
         .layer(axum::middleware::from_fn(assign_request_id))
         .with_state(state)
+}
+
+/// Lets a request through if some mapping exposes its path.
+async fn require_mapped_path(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    match st.db.catalog() {
+        Ok(cat) if cat.is_exposed(req.uri().path()) => next.run(req).await,
+        Ok(_) => path_not_found(),
+        Err(e) => lookup_failed(&e),
+    }
+}
+
+fn path_not_found() -> Response {
+    openai_error(StatusCode::NOT_FOUND, "Unknown request path", "not_found")
+}
+
+fn refused(r: route::Refusal) -> Response {
+    openai_error(r.status, &r.message, r.code)
 }
 
 pub const REQUEST_ID: &str = "x-request-id";
@@ -484,12 +512,6 @@ pub(crate) fn rewrite_model_sse(event: &[u8], upstream: &str, alias: &str) -> Op
     changed.then(|| out.into_bytes())
 }
 
-/// Where a request is sent under the backend's base URL: the client's own path
-/// with its `/v1` prefix removed.
-pub(crate) fn upstream_suffix(path_and_query: &str) -> &str {
-    path_and_query.strip_prefix("/v1").unwrap_or(path_and_query)
-}
-
 /// False for a path that would not stay where it was put when joined onto a
 /// base URL: a `.` or `..` segment, plain or percent-encoded, or a segment
 /// that decodes to contain `/` or `\` (which URL parsers treat as `/`).
@@ -500,6 +522,15 @@ pub(crate) fn path_is_safe(path: &str) -> bool {
     })
 }
 
+/// Whether the query has a `model` parameter, which some backends route by.
+fn query_names_model(query: &str) -> bool {
+    query
+        .split(['&', ';'])
+        .any(|pair| *urlencoding::decode_binary(pair.split('=').next().unwrap_or("").as_bytes()) == *b"model")
+}
+
+/// Serves every route but `/v1/models`: `/v1/...`, llama-server's root routes,
+/// `/upstream/<model>/...` and mapped paths.
 pub async fn proxy_handler(
     State(st): State<AppState>,
     Extension(key): Extension<ApiKey>,
@@ -524,22 +555,85 @@ pub async fn proxy_handler(
 
     // 2. Decide where the request goes. Scope rules live in `route`, which
     //    reads the body once: the model checked is the model forwarded.
+    let cat = match st.db.catalog() {
+        Ok(cat) => cat,
+        Err(e) => return lookup_failed(&e),
+    };
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let target = match route::route(&st.db, &key, &content_type, &body).await {
+    let mut upstream_rest = None;
+    let routed = match endpoint.strip_prefix("/upstream/") {
+        Some(path) => {
+            // One answer for unknown and ungranted models, naming neither.
+            let Some((alias, rest)) = cat.split_alias(&key, path) else {
+                return openai_error(
+                    StatusCode::NOT_FOUND,
+                    "The model in the request path does not exist or you do not have access to it.",
+                    "model_not_found",
+                );
+            };
+            upstream_rest = Some(rest);
+            route::route_named(&st.db, &key, alias, &body).await
+        }
+        None => route::route(&st.db, &key, &content_type, &body, endpoint.starts_with("/v1/")).await,
+    };
+    let target = match routed {
         Ok(Ok(t)) => t,
-        Ok(Err(refusal)) => return openai_error(refusal.status, &refusal.message, refusal.code),
+        Ok(Err(refusal)) => return refused(refusal),
         Err(e) => {
             tracing::error!("routing failed: {e}");
             return lookup_failed(&e);
         }
     };
-    let route::Target { alias: model_alias, upstream_model, backend, body: upstream_body, usage_injected } = target;
+    let route::Target {
+        alias: model_alias,
+        upstream_model,
+        route_map_id,
+        backend,
+        body: mut upstream_body,
+        usage_injected,
+    } = target;
+
+    let rows = route_map_id.and_then(|id| cat.route_rows(id));
+    let is_upstream = upstream_rest.is_some();
+    let mapped = rows.is_some_and(|rows| routes::match_rows(rows, &endpoint).is_some());
+    // Below `/upstream/<model>/` the backend goes by the path. Anywhere else
+    // it goes by the body or the query, which must not name another model.
+    if mapped || !is_upstream {
+        if !key.all_models && uri.query().is_some_and(query_names_model) {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "This key must name the model in the request body, not in the query string.",
+                "invalid_query",
+            );
+        }
+        if let (true, Some(model)) = (is_upstream, &upstream_model) {
+            upstream_body = match route::name_model(&key, &content_type, &body, model) {
+                Ok(Ok(b)) => b,
+                Ok(Err(refusal)) => return refused(refusal),
+                Err(e) => return lookup_failed(&e),
+            };
+        }
+    }
+    let plan = routes::plan(&PlanInput {
+        base_url: &backend.base_url,
+        path: &endpoint,
+        query: uri.query(),
+        upstream_model: upstream_model.as_deref(),
+        upstream_rest,
+        rows,
+        exposed_elsewhere: cat.is_exposed(&endpoint),
+    });
+    let url = match plan {
+        Plan::Url(url) => url,
+        Plan::NotThisModel => return refused(route::not_found(model_alias.as_deref().unwrap_or(""))),
+        Plan::MissingModel => {
+            return openai_error(StatusCode::BAD_REQUEST, "you must provide a model parameter", "missing_model")
+        }
+        Plan::NotServed => return path_not_found(),
+        Plan::UnsafePath => return openai_error(StatusCode::BAD_REQUEST, "Invalid request path", "invalid_path"),
+    };
 
     // 3. Forward
-    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(&endpoint);
-    let suffix = upstream_suffix(path_and_query);
-    let url = format!("{}{}", backend.base_url, suffix);
-
     let mut req = st.http.request(method.clone(), &url).body(upstream_body.clone());
     // Forward the client's headers except the ones that belong to this hop or
     // that we set ourselves. Only `Content-Type` and `Accept` used to survive,
@@ -641,7 +735,7 @@ pub async fn proxy_handler(
     if resp_content_type.starts_with("text/event-stream") {
         // Same mapping as the buffered path, applied per SSE event.
         let rename = match (&upstream_model, &log_base.model) {
-            (Some(up), Some(alias)) if up != alias => Some((up.clone(), alias.clone())),
+            (Some(up), Some(alias)) if up != alias && !is_upstream => Some((up.clone(), alias.clone())),
             _ => None,
         };
         return stream_response(
@@ -709,12 +803,12 @@ pub async fn proxy_handler(
     // `{"error": {...}}` and nothing else: llama-swap's plain-text 502 reached
     // callers as an unhandled exception rather than a message. Reshape it,
     // keeping the original text as the message — and note that the log above
-    // already holds the untouched body.
-    let client_body = if status.is_success() || looks_like_openai_error(&resp_body) {
+    // already holds the untouched body. `/upstream` answers pass as they are.
+    let client_body = if status.is_success() || is_upstream || looks_like_openai_error(&resp_body) {
         // The log above holds the upstream's own words; the client gets the
         // name it asked for.
         match (&upstream_model, &log_base.model) {
-            (Some(up), Some(alias)) if resp_content_type.starts_with("application/json") => {
+            (Some(up), Some(alias)) if !is_upstream && resp_content_type.starts_with("application/json") => {
                 rewrite_model_json(&resp_body, up, alias).map(Bytes::from).unwrap_or(resp_body)
             }
             _ => resp_body,
@@ -1062,12 +1156,6 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "upstream_error");
         assert!(v["error"]["message"].as_str().unwrap().contains("wound up in state stopped"));
-    }
-
-    #[test]
-    fn suffix_is_the_client_path_without_v1() {
-        assert_eq!(upstream_suffix("/v1/chat/completions"), "/chat/completions");
-        assert_eq!(upstream_suffix("/v1/models?limit=2"), "/models?limit=2");
     }
 
     #[test]
