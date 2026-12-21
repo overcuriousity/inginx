@@ -38,13 +38,61 @@ pub(crate) fn compress(data: &[u8]) -> Vec<u8> {
     zstd::encode_all(data, 3).unwrap_or_else(|_| data.to_vec())
 }
 
-pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools: &Extracted) -> Result<()> {
-    let mut tx = c.transaction()?;
+/// A record ready to write: bodies compressed and tool calls extracted, so
+/// the connection is held only for the inserts.
+pub(crate) struct Prepared {
+    /// The record with its bodies already moved into `req_z` / `resp_z`.
+    rec: LogRecord,
+    req_z: Vec<u8>,
+    resp_z: Vec<u8>,
+    tools: Extracted,
+    bodies_dropped: bool,
+}
+
+/// CPU work only; run it off the async threads.
+pub(crate) fn prepare(mut rec: LogRecord, bodies_dropped: bool) -> Prepared {
+    let tools = if bodies_dropped { Extracted::default() } else { toolcalls::extract(&rec) };
+    let req_z = compress(&rec.req_body);
+    let resp_z = compress(&rec.resp_body);
+    rec.req_body = Default::default();
+    rec.resp_body = Default::default();
+    Prepared { rec, req_z, resp_z, tools, bodies_dropped }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WriteOutcome {
+    Written,
+    /// Failed on its own for a reason of its own; logged and given up.
+    Discarded,
+    /// Failed because of the database, not the record: try again later.
+    Retry,
+}
+
+/// Errors that say the database is busy or unwritable right now, rather than
+/// that the record is bad.
+pub(crate) fn is_retryable(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::*;
+    match e.downcast_ref::<rusqlite::Error>() {
+        Some(rusqlite::Error::SqliteFailure(f, _)) => {
+            matches!(f.code, DatabaseBusy | DatabaseLocked | DiskFull | ReadOnly | SystemIoFailure | CannotOpen)
+        }
+        _ => false,
+    }
+}
+
+fn insert_parts(
+    tx: &mut rusqlite::Transaction,
+    rec: &LogRecord,
+    req_z: &[u8],
+    resp_z: &[u8],
+    tools: &Extracted,
+    bodies_dropped: bool,
+) -> Result<()> {
     tx.execute(
         "INSERT INTO requests (id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
             prompt_tokens, completion_tokens, usage_source, error, req_headers, resp_headers,
-            req_body, resp_body)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
+            req_body, resp_body, bodies_dropped)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
         rusqlite::params![
             rec.id,
             rec.ts,
@@ -60,8 +108,9 @@ pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools
             rec.error,
             rec.req_headers,
             rec.resp_headers,
-            compress(&rec.req_body),
-            compress(&rec.resp_body),
+            req_z,
+            resp_z,
+            bodies_dropped as i64,
         ],
     )?;
     let hour = rec.ts - rec.ts % 3600;
@@ -94,20 +143,74 @@ pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools
             }
         }
     }
+    Ok(())
+}
+
+/// Writes one record in its own transaction. For tests.
+#[cfg(test)]
+pub(crate) fn insert_record(c: &mut rusqlite::Connection, rec: &LogRecord, tools: &Extracted) -> Result<()> {
+    let mut tx = c.transaction()?;
+    insert_parts(&mut tx, rec, &compress(&rec.req_body), &compress(&rec.resp_body), tools, false)?;
     tx.commit()?;
     Ok(())
+}
+
+fn write_all(c: &mut rusqlite::Connection, batch: &[Prepared]) -> Result<()> {
+    let mut tx = c.transaction()?;
+    for p in batch {
+        insert_parts(&mut tx, &p.rec, &p.req_z, &p.resp_z, &p.tools, p.bodies_dropped)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Writes a batch in one transaction. If that fails, each record is written
+/// in its own, so one bad record cannot cost the others their usage rows.
+pub(crate) fn write_batch(c: &mut rusqlite::Connection, batch: &[Prepared]) -> Vec<WriteOutcome> {
+    if batch.len() > 1 && write_all(c, batch).is_ok() {
+        return vec![WriteOutcome::Written; batch.len()];
+    }
+    batch
+        .iter()
+        .map(|p| match write_all(c, std::slice::from_ref(p)) {
+            Ok(()) => WriteOutcome::Written,
+            Err(e) if is_retryable(&e) => {
+                tracing::warn!("log write for {} will be retried: {e}", p.rec.id);
+                WriteOutcome::Retry
+            }
+            Err(e) => {
+                tracing::error!("log record {} discarded: {e}", p.rec.id);
+                WriteOutcome::Discarded
+            }
+        })
+        .collect()
 }
 
 pub fn spawn_writer(db: Db) -> LogWriter {
     let (tx, mut rx) = mpsc::channel::<LogRecord>(1024);
     tokio::spawn(async move {
-        while let Some(rec) = rx.recv().await {
-            // Parsed before taking the connection: the writer shares it with key
-            // auth on the hot path, and parsing a large body is the slow part.
-            let tools = toolcalls::extract(&rec);
-            let res = db.call(move |c| insert_record(c, &rec, &tools)).await;
-            if let Err(e) = res {
-                tracing::error!("failed to write log record: {e}");
+        while let Some(first) = rx.recv().await {
+            let mut recs = vec![first];
+            while recs.len() < 64 {
+                match rx.try_recv() {
+                    Ok(r) => recs.push(r),
+                    Err(_) => break,
+                }
+            }
+            // Compressed and parsed before the connection is taken.
+            let batch = match tokio::task::spawn_blocking(move || {
+                recs.into_iter().map(|r| prepare(r, false)).collect::<Vec<_>>()
+            })
+            .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::error!("log preparation failed: {e}");
+                    continue;
+                }
+            };
+            if let Err(e) = db.call_log(move |c| Ok(write_batch(c, &batch))).await {
+                tracing::error!("failed to write log records: {e}");
             }
         }
     });
@@ -128,7 +231,7 @@ pub async fn prune(
     max_db_bytes: Option<i64>,
     usage_max_age_secs: Option<i64>,
 ) -> Result<u64> {
-    db.call(move |c| {
+    db.call_log(move |c| {
         let mut deleted = 0u64;
         if let Some(age) = max_age_secs {
             let cutoff = now() - age;
@@ -543,6 +646,56 @@ pub(crate) mod tests {
         let (rq, rs) = get_bodies(&db, &id).await.unwrap().unwrap();
         assert_eq!(rq, b"request-payload");
         assert_eq!(rs, b"response-payload");
+    }
+
+    #[tokio::test]
+    async fn a_bad_record_does_not_sink_its_batch() {
+        let db = testdb().await;
+        let t = now();
+        let batch: Vec<Prepared> = vec![
+            prepare(LogRecord { id: "A".into(), ..rec(t) }, false),
+            prepare(LogRecord { id: "A".into(), ..rec(t) }, false),
+            prepare(LogRecord { id: "B".into(), ..rec(t) }, false),
+        ];
+        let out = db.call_log(move |c| Ok(write_batch(c, &batch))).await.unwrap();
+        assert_eq!(out, vec![WriteOutcome::Written, WriteOutcome::Discarded, WriteOutcome::Written]);
+        assert_eq!(count(&db).await, 2);
+        assert_eq!(scalar(&db, "SELECT sum(n_requests) FROM usage_hourly").await, 2);
+    }
+
+    #[test]
+    fn busy_and_disk_errors_are_retryable() {
+        use rusqlite::ffi;
+        let e = |code| anyhow::Error::from(rusqlite::Error::SqliteFailure(ffi::Error::new(code), None));
+        assert!(is_retryable(&e(ffi::SQLITE_BUSY)));
+        assert!(is_retryable(&e(ffi::SQLITE_FULL)));
+        assert!(!is_retryable(&e(ffi::SQLITE_CONSTRAINT)));
+    }
+
+    #[tokio::test]
+    async fn log_writes_do_not_hold_the_main_connection() {
+        let db = testdb().await;
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel::<()>();
+        let holder = db.clone();
+        let h = tokio::spawn(async move {
+            holder
+                .call(move |_| {
+                    let _ = held_tx.send(());
+                    let _ = rx.recv();
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        });
+        held_rx.await.unwrap();
+        let r = rec(now());
+        let x = Extracted::default();
+        let write = db.call_log(move |c| insert_record(c, &r, &x));
+        tokio::time::timeout(std::time::Duration::from_secs(2), write).await.expect("log write waited").unwrap();
+        tx.send(()).unwrap();
+        h.await.unwrap();
+        assert_eq!(count(&db).await, 1);
     }
 
     #[tokio::test]

@@ -16,6 +16,10 @@ use std::{
 #[derive(Clone)]
 pub struct Db {
     conn: Arc<Mutex<Connection>>,
+    /// The request log's own connection, so a slow log write never holds up
+    /// the GUI or a catalog rebuild. No update hook: the log never touches
+    /// the catalog's tables.
+    log_conn: Arc<Mutex<Connection>>,
     catalog: Arc<RwLock<Arc<Catalog>>>,
     dirty: Arc<AtomicBool>,
     /// Set when a write was committed but the catalog could not be rebuilt
@@ -126,6 +130,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("models", "upstream_path", "TEXT"),
     ("backends", "last_sync_at", "INTEGER"),
     ("backends", "last_sync_error", "TEXT"),
+    ("requests", "bodies_dropped", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {
@@ -170,8 +175,10 @@ impl Db {
                 flag.store(true, Ordering::SeqCst);
             }
         }))?;
+        let log_conn = open_conn(path)?;
         Ok(Db {
             conn: Arc::new(Mutex::new(conn)),
+            log_conn: Arc::new(Mutex::new(log_conn)),
             catalog: Arc::new(RwLock::new(Arc::new(catalog))),
             dirty,
             stale: Arc::new(AtomicBool::new(false)),
@@ -202,6 +209,21 @@ impl Db {
         *self.catalog.write().unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(cat);
         self.stale.store(false, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Like `call`, on the log's own connection. For the log writer and the
+    /// pruner only.
+    pub async fn call_log<T, F>(&self, f: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&mut Connection) -> Result<T> + Send + 'static,
+    {
+        let conn = self.log_conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut conn = conn.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            f(&mut conn)
+        })
+        .await?
     }
 
     /// Rebuilds the catalog from the database. Success clears a stale
