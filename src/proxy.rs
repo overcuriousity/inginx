@@ -493,7 +493,7 @@ pub(crate) fn upstream_suffix(path_and_query: &str) -> &str {
 /// False for a path that would not stay where it was put when joined onto a
 /// base URL: a `.` or `..` segment, plain or percent-encoded, or a segment
 /// that decodes to contain `/` or `\` (which URL parsers treat as `/`).
-fn path_is_safe(path: &str) -> bool {
+pub(crate) fn path_is_safe(path: &str) -> bool {
     path.split('/').all(|segment| match urlencoding::decode(segment) {
         Ok(decoded) => decoded != "." && decoded != ".." && !decoded.contains(['/', '\\']),
         Err(_) => false,
