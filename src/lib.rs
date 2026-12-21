@@ -8,6 +8,7 @@ pub mod logstore;
 pub mod metering;
 pub mod multipart;
 pub mod proxy;
+pub mod queue;
 pub mod ratelimit;
 pub mod registry;
 pub mod route;
