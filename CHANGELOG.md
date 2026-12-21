@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.1] - 2026-12-21
+
 ### Security
 - A key limited to certain models could reach whatever the default backend serves by leaving `model` out, sending a body inginx could not parse, or calling an unknown `/v1/*` path. Such requests are now refused for scoped keys. The model checked against a key's grants is now always the model the backend receives, whatever the request's `Content-Type`.
 - Multipart uploads are now framed by their boundary, and the `model` field is read the way backends' form parsers read it. Before, a `filename="model"`, an unquoted `name=model` or a second `model` part let a scoped key's upload reach a model it was not granted. Two `model` parts are now refused (`400 invalid_body`).
@@ -15,10 +17,11 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - A streaming request whose `stream_options` is not an object no longer drops the connection with a panic; it is forwarded untouched and its usage estimated.
 
 ### Added
-- A backend can have a concurrency limit (backend card, "Concurrency limit"). Requests past it wait in a queue that keeps the model already loaded busy for as long as it has work, switches when another model's oldest request has waited 30 s, never runs two models at once, and serves the key with the least recent compute time first. A full queue answers `429 queue_full`; with `queue_max_wait_secs` set, a request that waits too long gets `503 queue_timeout`; both carry `Retry-After: 30`. Settings: `queue_switch_deadline_secs`, `queue_max_wait_secs`, `queue_fairness_window_secs`, `queue_max_waiting`, `queue_max_waiting_bytes`. Log rows record `queue_ms`; the backend card and dashboard show running, waiting and the hot model.
+- A backend can have a concurrency limit (backend card, "Concurrency limit"). Requests past it wait in a queue that keeps the model already loaded busy for as long as it has work, switches when another model's oldest request has waited 30 s (a model that takes over keeps the GPU at least that long), never runs two models at once, and serves the key with the least recent compute time first. A full queue answers `429 queue_full`; with `queue_max_wait_secs` set, a request that waits too long gets `503 queue_timeout`; both carry `Retry-After: 30`. Settings: `queue_switch_deadline_secs`, `queue_max_wait_secs`, `queue_fairness_window_secs`, `queue_max_waiting`, `queue_max_waiting_bytes`. Log rows record `queue_ms`; the backend card and dashboard show running, waiting and the hot model.
 - Every `/v1` response carries `x-request-id`, the id of its log row (`/admin/logs/<id>`), including 401s and errors. The backend receives the same id in place of any the client sent.
 - `log_queue_max_bytes` (default 256 MiB): bodies waiting to be logged. Rows past it are logged without bodies, shown as "Bodies dropped under load" and exported with `bodies_dropped`.
 - A key that reaches exactly one model may leave `model` out; its requests go to that model. A scoped key with several models gets `400 missing_model`, as with OpenAI.
+- `AIRGAP.md`: installing from an offline bundle.
 
 ### Changed
 - Keys, grants, models and backends are served from memory and reloaded on every change, and every 30 s for edits made outside inginx. A revoke applies from the next request. If a change can't be loaded, API requests get `503 catalog_unavailable` until it can.
@@ -28,9 +31,6 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - `examples/inginx.service` moved to `deploy/inginx.service`.
 - Removing a passkey asks for its name to be typed (`Passkey #3`) in a dialog, and the server checks the name, instead of a browser `confirm()` (manifest INT-02, INT-03).
 - Colours are defined only in `assets/00-tokens.css`; vendored htmx and uPlot moved to `assets/vendor/`. `oc-check` reports no findings and now fails CI instead of only warning.
-
-### Added
-- `AIRGAP.md`: installing from an offline bundle.
 
 ### Removed
 - The rolling `nightly` release and `INGINX_CHANNEL`.
