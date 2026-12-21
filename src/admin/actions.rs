@@ -169,7 +169,7 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
 }
 
 pub async fn import_backend(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    match registry::sync_models(&st.db, id, registry::SyncTrigger::Manual).await {
+    match registry::sync_models(&st.db, id).await {
         Ok(sync) => render_backends(&st, Some(sync_notice(&sync))).await,
         Err(e) => render_backends(&st, Some(format!("Sync failed: {e}"))).await,
     }
@@ -181,7 +181,9 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
     }
     let parts = [
         ("Added", &sync.added),
-        ("Removed", &sync.removed),
+        ("Suspended", &sync.suspended),
+        ("Resumed", &sync.resumed),
+        ("Removed duplicates", &sync.removed),
         ("Not added, name already used as an alias", &sync.clashed),
     ];
     parts

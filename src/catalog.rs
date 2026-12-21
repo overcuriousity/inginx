@@ -51,7 +51,9 @@ impl Catalog {
         let mut stmt = c.prepare(&format!(
             "SELECT {BACKEND_COLS} FROM backends WHERE enabled = 1 ORDER BY is_default DESC, id ASC"
         ))?;
-        let backends = stmt.query_map([], backend_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut backends = stmt.query_map([], backend_from_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+        // Cloned for every request, which never needs the list.
+        backends.iter_mut().for_each(|b| b.listed_models = Vec::new());
         cat.default_backend = backends.first().cloned();
         let by_id: HashMap<i64, Backend> = backends.into_iter().map(|b| (b.id, b)).collect();
 

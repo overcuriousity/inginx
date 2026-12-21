@@ -271,7 +271,11 @@ pub async fn make_default(db: &Db, backend_id: i64) -> Result<()> {
 #[derive(Debug, Default)]
 pub struct ModelSync {
     pub added: Vec<String>,
-    /// Gone from the backend's list, or a duplicate row for one name.
+    /// Active before, no longer listed.
+    pub suspended: Vec<String>,
+    /// Suspended before, listed again.
+    pub resumed: Vec<String>,
+    /// Duplicate synced rows for one name.
     pub removed: Vec<String>,
     /// Listed upstream but not added: the name is already another model's alias.
     pub clashed: Vec<String>,
@@ -279,47 +283,25 @@ pub struct ModelSync {
 
 impl ModelSync {
     pub fn is_noop(&self) -> bool {
-        self.added.is_empty() && self.removed.is_empty() && self.clashed.is_empty()
+        !self.changed() && self.clashed.is_empty()
     }
-}
 
-/// Who asked for a sync. A scheduled sync refuses to empty a backend that
-/// has models, because a backend that lists nothing for a moment — llama-swap
-/// mid-reload, say — would otherwise cost every model and its key grants.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncTrigger {
-    Manual,
-    Scheduled,
+    fn changed(&self) -> bool {
+        [&self.added, &self.suspended, &self.resumed, &self.removed].iter().any(|names| !names.is_empty())
+    }
 }
 
 /// Bounds the `/models` fetch, so a backend that accepts the connection and
 /// never answers cannot hold up the admin page or the sync loop.
 const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// Makes the backend's models match `{base_url}/models` and records the
-/// outcome on the backend. A model is matched by upstream name, so a renamed
-/// alias stays one row. New names are added with alias = upstream name; rows
-/// whose name the backend no longer lists are deleted, with their key grants.
-pub async fn sync_models(db: &Db, backend_id: i64, trigger: SyncTrigger) -> Result<ModelSync> {
-    let result = sync_models_inner(db, backend_id, trigger).await;
-    let error = result.as_ref().err().map(|e| format!("{e:#}"));
-    db.call(move |c| {
-        match error {
-            Some(e) => {
-                c.execute("UPDATE backends SET last_sync_error = ?1 WHERE id = ?2", rusqlite::params![e, backend_id])?
-            }
-            None => c.execute(
-                "UPDATE backends SET last_sync_at = ?1, last_sync_error = NULL WHERE id = ?2",
-                rusqlite::params![crate::db::now(), backend_id],
-            )?,
-        };
-        Ok(())
-    })
-    .await?;
-    result
-}
+/// How often a backend with a suspended model is asked again.
+const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
-async fn sync_models_inner(db: &Db, backend_id: i64, trigger: SyncTrigger) -> Result<ModelSync> {
+/// Fetches `{base_url}/models`, applies it to the backend's models and records
+/// the outcome on the backend. Models the backend does not list are suspended,
+/// all of them if the fetch fails; alias, grants, mapping and `enabled` stay.
+pub async fn sync_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
     let backend = db
         .call(move |c| {
             Ok(c.query_row(
@@ -329,87 +311,167 @@ async fn sync_models_inner(db: &Db, backend_id: i64, trigger: SyncTrigger) -> Re
             )?)
         })
         .await?;
+    match fetch_model_names(&backend).await {
+        Ok(names) => apply_model_list(db, backend_id, names).await,
+        Err(e) => {
+            record_sync_failure(db, backend_id, format!("{e:#}")).await?;
+            Err(e)
+        }
+    }
+}
 
+/// The names the backend lists, sorted and without duplicates.
+async fn fetch_model_names(backend: &Backend) -> Result<Vec<String>> {
     let mut req = reqwest::Client::new().get(format!("{}/models", backend.base_url)).timeout(SYNC_TIMEOUT);
     if let Some(k) = &backend.upstream_api_key {
         req = req.bearer_auth(k);
     }
     let body: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
-    let mut ids: Vec<String> = body["data"]
+    let mut names: Vec<String> = body["data"]
         .as_array()
         .context("upstream /models response has no data array")?
         .iter()
         .filter_map(|m| m["id"].as_str().map(String::from))
         .collect();
-    ids.sort();
-    ids.dedup();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
 
+// Every write to `models` or `backends` rebuilds the catalog, so both
+// functions below touch only rows whose value changes.
+
+async fn record_sync_failure(db: &Db, backend_id: i64, error: String) -> Result<()> {
+    db.call(move |c| {
+        let tx = c.transaction()?;
+        tx.execute(
+            "UPDATE models SET suspended = ?1 WHERE backend_id = ?2 AND suspended IS NOT ?1",
+            rusqlite::params![format!("backend unreachable: {error}"), backend_id],
+        )?;
+        tx.execute(
+            "UPDATE backends SET last_sync_error = ?1 WHERE id = ?2 AND last_sync_error IS NOT ?1",
+            rusqlite::params![error, backend_id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}
+
+async fn apply_model_list(db: &Db, backend_id: i64, names: Vec<String>) -> Result<ModelSync> {
     db.call(move |c| {
         let tx = c.transaction()?;
         let mut sync = ModelSync::default();
-        let existing: Vec<(i64, String)> = {
-            let mut stmt = tx.prepare("SELECT id, upstream_name FROM models WHERE backend_id = ?1 ORDER BY id")?;
-            let rows = stmt.query_map([backend_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        let existing: Vec<Model> = {
+            let mut stmt = tx.prepare(&format!("SELECT {MODEL_COLS} FROM models WHERE backend_id = ?1 ORDER BY id"))?;
+            let rows = stmt.query_map([backend_id], model_from_row)?;
             rows.collect::<rusqlite::Result<_>>()?
         };
-        if ids.is_empty() && !existing.is_empty() && trigger == SyncTrigger::Scheduled {
-            anyhow::bail!("backend listed no models; kept the {} known ones", existing.len());
-        }
-        let mut kept = std::collections::HashSet::new();
-        for (id, name) in existing {
+        let mut synced = std::collections::HashSet::new();
+        for m in existing {
             // Ordered by id, so the oldest row of a duplicated name is kept.
-            if ids.binary_search(&name).is_ok() && kept.insert(name.clone()) {
+            if !m.manual && !synced.insert(m.upstream_name.clone()) {
+                tx.execute("DELETE FROM models WHERE id = ?1", [m.id])?;
+                sync.removed.push(m.upstream_name);
                 continue;
             }
-            tx.execute("DELETE FROM models WHERE id = ?1", [id])?;
-            sync.removed.push(name);
+            let listed = names.binary_search(&m.upstream_name).is_ok();
+            let reason = (!listed).then(|| format!("backend no longer lists `{}`", m.upstream_name));
+            if reason == m.suspended {
+                continue;
+            }
+            tx.execute("UPDATE models SET suspended = ?1 WHERE id = ?2", rusqlite::params![reason, m.id])?;
+            if listed {
+                sync.resumed.push(m.upstream_name);
+            } else if m.suspended.is_none() {
+                sync.suspended.push(m.upstream_name);
+            }
         }
-        for id in ids.into_iter().filter(|id| !kept.contains(id)) {
+        tx.execute(
+            "UPDATE backends SET listed_models = ?1 WHERE id = ?2 AND listed_models IS NOT ?1",
+            rusqlite::params![serde_json::to_string(&names)?, backend_id],
+        )?;
+        for name in names.into_iter().filter(|name| !synced.contains(name)) {
             let n = tx.execute(
                 "INSERT OR IGNORE INTO models (backend_id, upstream_name, alias, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![backend_id, id, id, crate::db::now()],
+                rusqlite::params![backend_id, name, name, crate::db::now()],
             )?;
             if n > 0 {
-                sync.added.push(id);
+                sync.added.push(name);
             } else {
-                sync.clashed.push(id);
+                sync.clashed.push(name);
             }
         }
+        tx.execute(
+            "UPDATE backends SET last_sync_at = ?1, last_sync_error = NULL WHERE id = ?2",
+            rusqlite::params![crate::db::now(), backend_id],
+        )?;
         tx.commit()?;
         Ok(sync)
     })
     .await
 }
 
-/// One scheduled pass over every enabled backend, one at a time, so a
-/// backend sees a single `/models` request per pass.
+/// One pass over every enabled backend.
 pub async fn sync_all(db: &Db) {
-    let backends = match list_backends(db).await {
+    sync_pass(db, false).await
+}
+
+/// One pass over the enabled backends that have a suspended model.
+pub async fn sync_suspended(db: &Db) {
+    sync_pass(db, true).await
+}
+
+/// One backend at a time, so each sees a single `/models` request per pass.
+async fn sync_pass(db: &Db, recheck: bool) {
+    let backends = db
+        .call(move |c| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT {BACKEND_COLS} FROM backends WHERE enabled = 1 AND (?1 = 0 OR EXISTS
+                 (SELECT 1 FROM models WHERE backend_id = backends.id AND suspended IS NOT NULL)) ORDER BY id"
+            ))?;
+            let rows = stmt.query_map([recheck], backend_from_row)?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })
+        .await;
+    let backends = match backends {
         Ok(b) => b,
         Err(e) => {
             tracing::error!("model sync: cannot list backends: {e:#}");
             return;
         }
     };
-    for b in backends.into_iter().filter(|b| b.enabled) {
-        match sync_models(db, b.id, SyncTrigger::Scheduled).await {
-            Ok(s) if s.is_noop() => {}
+    for b in backends {
+        match sync_models(db, b.id).await {
+            // An alias clash persists, so re-checks do not repeat it.
+            Ok(s) if s.is_noop() || (recheck && !s.changed()) => {}
             Ok(s) => tracing::info!(
-                backend = %b.name, added = ?s.added, removed = ?s.removed, clashed = ?s.clashed,
-                "model sync changed the model list"
+                backend = %b.name, added = ?s.added, suspended = ?s.suspended, resumed = ?s.resumed,
+                removed = ?s.removed, clashed = ?s.clashed, "model sync changed the model list"
             ),
-            Err(e) => tracing::warn!(backend = %b.name, "model sync failed: {e:#}"),
+            Err(e) if b.last_sync_error.is_none() => {
+                tracing::warn!(backend = %b.name, "model sync failed, its models are suspended: {e:#}")
+            }
+            Err(e) => tracing::debug!(backend = %b.name, "model sync still failing: {e:#}"),
         }
     }
 }
 
-/// Syncs every enabled backend at startup and then every `interval`.
+/// Syncs every enabled backend at startup and then every `interval`; in
+/// between, re-checks those with a suspended model.
 pub fn spawn_model_sync(db: Db, interval: std::time::Duration) {
     tokio::spawn(async move {
         loop {
             sync_all(&db).await;
-            tokio::time::sleep(interval).await;
+            let done = tokio::time::Instant::now();
+            loop {
+                tokio::time::sleep(interval.saturating_sub(done.elapsed()).min(RECHECK_INTERVAL)).await;
+                if done.elapsed() >= interval {
+                    break;
+                }
+                sync_suspended(&db).await;
+            }
         }
     });
 }
@@ -481,21 +543,15 @@ mod tests {
         (format!("http://{addr}"), list)
     }
 
-    fn upstream_names(models: &[Model]) -> Vec<String> {
-        let mut v: Vec<String> = models.iter().map(|m| m.upstream_name.clone()).collect();
-        v.sort();
-        v
-    }
-
     #[tokio::test]
     async fn sync_models_dedups() {
         let db = testdb().await;
         let (url, _) = mock_upstream(&["qwen3-8b", "bge-m3"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
-        let mut sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
+        let mut sync = sync_models(&db, b).await.unwrap();
         sync.added.sort();
         assert_eq!(sync.added, vec!["bge-m3".to_string(), "qwen3-8b".to_string()]);
-        assert!(sync_models(&db, b, SyncTrigger::Manual).await.unwrap().is_noop());
+        assert!(sync_models(&db, b).await.unwrap().is_noop());
     }
 
     /// A renamed alias must not make the next import add the same upstream
@@ -505,30 +561,33 @@ mod tests {
         let db = testdb().await;
         let (url, _) = mock_upstream(&["qwen3-8b-q4"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
-        sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
+        sync_models(&db, b).await.unwrap();
         let id = list_models(&db).await.unwrap()[0].id;
         set_model_alias(&db, id, "qwen3").await.unwrap();
 
-        assert!(sync_models(&db, b, SyncTrigger::Manual).await.unwrap().is_noop());
+        assert!(sync_models(&db, b).await.unwrap().is_noop());
         let models = list_models(&db).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].alias, "qwen3");
     }
 
-    /// The model list follows the backend: what it stops listing is removed,
-    /// what it starts listing is added.
+    /// The model list follows the backend: what it stops listing is
+    /// suspended, what it starts listing is added.
     #[tokio::test]
     async fn sync_follows_upstream_changes() {
         let db = testdb().await;
         let (url, list) = mock_upstream(&["llama-3.1-8b", "bge-m3"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
-        sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
+        sync_models(&db, b).await.unwrap();
 
         *list.lock().unwrap() = vec!["llama-3.1-8b-instruct".into(), "bge-m3".into()];
-        let sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
+        let sync = sync_models(&db, b).await.unwrap();
         assert_eq!(sync.added, vec!["llama-3.1-8b-instruct".to_string()]);
-        assert_eq!(sync.removed, vec!["llama-3.1-8b".to_string()]);
-        assert_eq!(upstream_names(&list_models(&db).await.unwrap()), vec!["bge-m3", "llama-3.1-8b-instruct"]);
+        assert_eq!(sync.suspended, vec!["llama-3.1-8b".to_string()]);
+        let models = list_models(&db).await.unwrap();
+        assert_eq!(models.len(), 3);
+        let gone = models.iter().find(|m| m.upstream_name == "llama-3.1-8b").unwrap();
+        assert_eq!(gone.suspended.as_deref(), Some("backend no longer lists `llama-3.1-8b`"));
     }
 
     /// Only the synced backend's models are touched, and a name another
@@ -540,9 +599,9 @@ mod tests {
         let (url2, _) = mock_upstream(&["shared", "own"]).await;
         let b1 = add_backend(&db, "gpu1", &url1, None, true).await.unwrap();
         let b2 = add_backend(&db, "gpu2", &url2, None, false).await.unwrap();
-        sync_models(&db, b1, SyncTrigger::Manual).await.unwrap();
+        sync_models(&db, b1).await.unwrap();
 
-        let sync = sync_models(&db, b2, SyncTrigger::Manual).await.unwrap();
+        let sync = sync_models(&db, b2).await.unwrap();
         assert_eq!(sync.added, vec!["own".to_string()]);
         assert_eq!(sync.clashed, vec!["shared".to_string()]);
         assert!(sync.removed.is_empty());
@@ -560,44 +619,40 @@ mod tests {
         let keep = add_model(&db, b, "m", "renamed").await.unwrap();
         add_model(&db, b, "m", "m").await.unwrap();
 
-        let sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
+        let sync = sync_models(&db, b).await.unwrap();
         assert_eq!(sync.removed, vec!["m".to_string()]);
         let models = list_models(&db).await.unwrap();
         assert_eq!(models.len(), 1);
         assert_eq!(models[0].id, keep);
     }
 
-    /// A scheduled sync keeps a backend's models when it suddenly lists none
-    /// and records why; a manual sync does what it was asked.
+    /// An empty list suspends every model; none is deleted.
     #[tokio::test]
-    async fn scheduled_sync_keeps_models_when_upstream_lists_none() {
+    async fn empty_list_suspends() {
         let db = testdb().await;
         let (url, list) = mock_upstream(&["a", "b"]).await;
         let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
-        sync_models(&db, b, SyncTrigger::Scheduled).await.unwrap();
+        sync_models(&db, b).await.unwrap();
 
         list.lock().unwrap().clear();
-        let err = sync_models(&db, b, SyncTrigger::Scheduled).await.unwrap_err();
-        assert!(err.to_string().contains("listed no models"), "{err}");
-        assert_eq!(list_models(&db).await.unwrap().len(), 2);
-        let be = &list_backends(&db).await.unwrap()[0];
-        assert!(be.last_sync_error.as_deref().unwrap_or_default().contains("listed no models"));
-
-        let sync = sync_models(&db, b, SyncTrigger::Manual).await.unwrap();
-        assert_eq!(sync.removed.len(), 2);
-        assert!(list_models(&db).await.unwrap().is_empty());
+        let sync = sync_models(&db, b).await.unwrap();
+        assert_eq!(sync.suspended.len(), 2);
+        let models = list_models(&db).await.unwrap();
+        assert!(models.len() == 2 && models.iter().all(|m| m.suspended.is_some()));
         let be = &list_backends(&db).await.unwrap()[0];
         assert!(be.last_sync_error.is_none() && be.last_sync_at.is_some());
     }
 
-    /// An unreachable backend leaves its models alone and records the error.
+    /// An unreachable backend's models are suspended and the error is recorded.
     #[tokio::test]
-    async fn sync_against_unreachable_backend_keeps_models() {
+    async fn sync_against_unreachable_backend_suspends_models() {
         let db = testdb().await;
         let b = add_backend(&db, "gpu1", "http://127.0.0.1:1", None, true).await.unwrap();
         add_model(&db, b, "m", "m").await.unwrap();
-        assert!(sync_models(&db, b, SyncTrigger::Scheduled).await.is_err());
-        assert_eq!(list_models(&db).await.unwrap().len(), 1);
+        assert!(sync_models(&db, b).await.is_err());
+        let models = list_models(&db).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert!(models[0].suspended.as_deref().unwrap().starts_with("backend unreachable: "));
         let be = &list_backends(&db).await.unwrap()[0];
         assert!(be.last_sync_error.is_some() && be.last_sync_at.is_none());
     }
