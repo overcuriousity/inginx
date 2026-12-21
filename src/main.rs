@@ -1,5 +1,5 @@
 use anyhow::Result;
-use inginx::{admin, config, db, logstore, proxy, ratelimit};
+use inginx::{admin, config, db, logstore, proxy, ratelimit, registry};
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -40,6 +40,9 @@ async fn main() -> Result<()> {
     let db = db::Db::open(&cfg.db_path)?;
     let log = logstore::spawn_writer(db.clone());
     logstore::spawn_pruner(db.clone());
+    if cfg.model_sync_interval_secs > 0 {
+        registry::spawn_model_sync(db.clone(), std::time::Duration::from_secs(cfg.model_sync_interval_secs));
+    }
 
     // A connect timeout so a dead or black-holed backend cannot pin a request
     // task waiting for a TCP handshake that never completes. No total timeout:

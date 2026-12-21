@@ -129,9 +129,24 @@ if [ "${INGINX_NO_START:-0}" = "1" ]; then
   exit 0
 fi
 
-systemctl enable --now inginx
+# `enable --now` leaves a running service alone, so an update would keep
+# serving the old binary until the next restart. Restart it explicitly.
+UPDATED=0
+if systemctl is-active --quiet inginx; then
+  UPDATED=1
+  log "restarting inginx to run the new binary"
+  systemctl enable inginx
+  systemctl restart inginx
+else
+  systemctl enable --now inginx
+fi
 sleep 1
 systemctl is-active --quiet inginx || die "inginx failed to start; see: journalctl -u inginx -n 50"
+
+if [ "${UPDATED:-0}" = "1" ]; then
+  log "inginx $TAG is running"
+  exit 0
+fi
 
 log "inginx is running. First-run admin setup URL:"
 journalctl -u inginx --no-pager -n 200 2>/dev/null | grep -m1 'setup' || \

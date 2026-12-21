@@ -7,11 +7,11 @@ use axum::{
     middleware::Next,
     response::{Html, IntoResponse, Response},
 };
-use maud::{html, Markup, DOCTYPE};
+use maud::{html, Html as Markup, DOCTYPE};
 
 /// One Content-Security-Policy for the whole admin. It is strict because it
 /// can be: every script and style is a served, same-origin file, so nothing
-/// here needs `'unsafe-inline'` or a nonce. `script-src 'self'` is the load-
+/// here needs an inline allowance or a nonce. `script-src 'self'` is the load-
 /// bearing line — an injected `<script>` or `onclick` simply does not run —
 /// and it is only honest because the pages carry no inline script (the theme
 /// boot, the charts and the passkey buttons were all moved out to files for
@@ -87,6 +87,7 @@ pub fn head(title: &str) -> Markup {
             link rel="icon" href="/admin/assets/logo.svg" type="image/svg+xml";
             meta name="theme-color" content="#f8f6f1" media="(prefers-color-scheme: light)";
             meta name="theme-color" content="#0e1015" media="(prefers-color-scheme: dark)";
+            link rel="stylesheet" href="/admin/assets/00-tokens.css";
             link rel="stylesheet" href="/admin/assets/app.css";
             script src="/admin/assets/app.js" defer {}
         }
@@ -148,6 +149,7 @@ pub fn layout(title: &str, active: &str, body: Markup) -> Markup {
 
 pub async fn assets(Path(file): Path<String>) -> Response {
     let (bytes, ctype): (&'static [u8], &str) = match file.as_str() {
+        "00-tokens.css" => (include_bytes!("../../assets/00-tokens.css"), "text/css"),
         "app.css" => (include_bytes!("../../assets/app.css"), "text/css"),
         "app.js" => (include_bytes!("../../assets/app.js"), "text/javascript"),
         "boot.js" => (include_bytes!("../../assets/boot.js"), "text/javascript"),
@@ -157,10 +159,10 @@ pub async fn assets(Path(file): Path<String>) -> Response {
         "inter-500.woff2" => (include_bytes!("../../assets/fonts/inter-500.woff2"), "font/woff2"),
         "inter-600.woff2" => (include_bytes!("../../assets/fonts/inter-600.woff2"), "font/woff2"),
         "jetbrains-mono-400.woff2" => (include_bytes!("../../assets/fonts/jetbrains-mono-400.woff2"), "font/woff2"),
-        "htmx.min.js" => (include_bytes!("../../assets/htmx.min.js"), "text/javascript"),
+        "htmx.min.js" => (include_bytes!("../../assets/vendor/htmx.min.js"), "text/javascript"),
         "webauthn.js" => (include_bytes!("../../assets/webauthn.js"), "text/javascript"),
-        "uplot.iife.min.js" => (include_bytes!("../../assets/uplot.iife.min.js"), "text/javascript"),
-        "uplot.min.css" => (include_bytes!("../../assets/uplot.min.css"), "text/css"),
+        "uplot.iife.min.js" => (include_bytes!("../../assets/vendor/uplot.iife.min.js"), "text/javascript"),
+        "uplot.min.css" => (include_bytes!("../../assets/vendor/uplot.min.css"), "text/css"),
         _ => return StatusCode::NOT_FOUND.into_response(),
     };
     ([(header::CONTENT_TYPE, ctype.to_string()), (header::CACHE_CONTROL, "max-age=86400".to_string())], bytes)
@@ -442,6 +444,16 @@ pub async fn backend_up(http: &reqwest::Client, b: &crate::registry::Backend) ->
     matches!(req.send().await, Ok(r) if r.status().is_success())
 }
 
+/// "just now", "5 min ago", "3 h ago" or "2 days ago".
+fn ago(ts: i64) -> String {
+    match (crate::db::now() - ts).max(0) {
+        s if s < 60 => "just now".into(),
+        s if s < 3600 => format!("{} min ago", s / 60),
+        s if s < 86_400 => format!("{} h ago", s / 3600),
+        s => format!("{} days ago", s / 86_400),
+    }
+}
+
 pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Result<Markup> {
     let backends = crate::registry::list_backends(&st.db).await?;
     let models = crate::registry::list_models(&st.db).await?;
@@ -463,9 +475,17 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                         @if b.is_default { " " span class="badge badge-muted" { "default" } }
                         @if !b.enabled { " " span class="badge badge-danger" { "disabled" } }
                     }
+                    p class="hint" {
+                        @match (&b.last_sync_error, b.last_sync_at) {
+                            (Some(e), _) => { "Last model sync failed: " (e) }
+                            (None, Some(t)) => { "Models synced " (ago(t)) "." }
+                            (None, None) => { "Models not synced yet." }
+                        }
+                    }
                     div class="row backend-actions" {
                         button hx-post=(format!("/admin/backends/{}/import", b.id))
-                            hx-target="#backends-area" hx-swap="outerHTML" { "Import from /models" }
+                            hx-target="#backends-area" hx-swap="outerHTML"
+                            title="Add new models and delete those the backend no longer lists" { "Sync from /models" }
                         " "
                         @if !b.is_default {
                             button hx-post=(format!("/admin/backends/{}/default", b.id))
