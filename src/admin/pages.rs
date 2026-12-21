@@ -465,7 +465,8 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                     }
                     div class="row backend-actions" {
                         button hx-post=(format!("/admin/backends/{}/import", b.id))
-                            hx-target="#backends-area" hx-swap="outerHTML" { "Import from /models" }
+                            hx-target="#backends-area" hx-swap="outerHTML"
+                            title="Add new models and delete those the backend no longer lists" { "Sync from /models" }
                         " "
                         @if !b.is_default {
                             button hx-post=(format!("/admin/backends/{}/default", b.id))

@@ -273,9 +273,27 @@ pub async fn make_default(db: &Db, backend_id: i64) -> Result<()> {
     .await
 }
 
-/// Fetches `{base_url}/models`, inserts models not yet present (alias = upstream
-/// name), and returns the newly added upstream names.
-pub async fn import_models(db: &Db, backend_id: i64) -> Result<Vec<String>> {
+/// What one sync of a backend's model list changed, by upstream name.
+#[derive(Debug, Default)]
+pub struct ModelSync {
+    pub added: Vec<String>,
+    /// Gone from the backend's list, or a duplicate row for one name.
+    pub removed: Vec<String>,
+    /// Listed upstream but not added: the name is already another model's alias.
+    pub clashed: Vec<String>,
+}
+
+impl ModelSync {
+    pub fn is_noop(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.clashed.is_empty()
+    }
+}
+
+/// Makes the backend's models match `{base_url}/models`. A model is matched
+/// by upstream name, so a renamed alias stays one row. New names are added
+/// with alias = upstream name; rows whose name the backend no longer lists
+/// are deleted, with their key grants.
+pub async fn import_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
     let backend = db
         .call(move |c| {
             Ok(c.query_row(
@@ -291,28 +309,46 @@ pub async fn import_models(db: &Db, backend_id: i64) -> Result<Vec<String>> {
         req = req.bearer_auth(k);
     }
     let body: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
-    let ids: Vec<String> = body["data"]
+    let mut ids: Vec<String> = body["data"]
         .as_array()
         .context("upstream /models response has no data array")?
         .iter()
         .filter_map(|m| m["id"].as_str().map(String::from))
         .collect();
+    ids.sort();
+    ids.dedup();
 
     db.call(move |c| {
         let tx = c.transaction()?;
-        let mut added = Vec::new();
-        for id in ids {
+        let mut sync = ModelSync::default();
+        let existing: Vec<(i64, String)> = {
+            let mut stmt = tx.prepare("SELECT id, upstream_name FROM models WHERE backend_id = ?1 ORDER BY id")?;
+            let rows = stmt.query_map([backend_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        let mut kept = std::collections::HashSet::new();
+        for (id, name) in existing {
+            // Ordered by id, so the oldest row of a duplicated name is kept.
+            if ids.binary_search(&name).is_ok() && kept.insert(name.clone()) {
+                continue;
+            }
+            tx.execute("DELETE FROM models WHERE id = ?1", [id])?;
+            sync.removed.push(name);
+        }
+        for id in ids.into_iter().filter(|id| !kept.contains(id)) {
             let n = tx.execute(
                 "INSERT OR IGNORE INTO models (backend_id, upstream_name, alias, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
                 rusqlite::params![backend_id, id, id, crate::db::now()],
             )?;
             if n > 0 {
-                added.push(id);
+                sync.added.push(id);
+            } else {
+                sync.clashed.push(id);
             }
         }
         tx.commit()?;
-        Ok(added)
+        Ok(sync)
     })
     .await
 }
@@ -363,24 +399,110 @@ mod tests {
         assert_eq!(one[0].alias, "a");
     }
 
-    #[tokio::test]
-    async fn import_models_dedups() {
-        let db = testdb().await;
-        // mock upstream serving /models
+    /// Serves `/models` from a list the test can change between imports.
+    async fn mock_upstream(ids: &[&str]) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let list = std::sync::Arc::new(std::sync::Mutex::new(ids.iter().map(|s| s.to_string()).collect::<Vec<_>>()));
+        let served = list.clone();
         let app = axum::Router::new().route(
             "/models",
-            axum::routing::get(|| async {
-                axum::Json(serde_json::json!({"data":[{"id":"qwen3-8b"},{"id":"bge-m3"}]}))
+            axum::routing::get(move || {
+                let served = served.clone();
+                async move {
+                    let data: Vec<_> =
+                        served.lock().unwrap().iter().map(|id| serde_json::json!({ "id": id })).collect();
+                    axum::Json(serde_json::json!({ "data": data }))
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), list)
+    }
 
-        let b = add_backend(&db, "gpu1", &format!("http://{addr}"), None, true).await.unwrap();
-        let mut added = import_models(&db, b).await.unwrap();
-        added.sort();
-        assert_eq!(added, vec!["bge-m3".to_string(), "qwen3-8b".to_string()]);
-        assert!(import_models(&db, b).await.unwrap().is_empty());
+    fn upstream_names(models: &[Model]) -> Vec<String> {
+        let mut v: Vec<String> = models.iter().map(|m| m.upstream_name.clone()).collect();
+        v.sort();
+        v
+    }
+
+    #[tokio::test]
+    async fn import_models_dedups() {
+        let db = testdb().await;
+        let (url, _) = mock_upstream(&["qwen3-8b", "bge-m3"]).await;
+        let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        let mut sync = import_models(&db, b).await.unwrap();
+        sync.added.sort();
+        assert_eq!(sync.added, vec!["bge-m3".to_string(), "qwen3-8b".to_string()]);
+        assert!(import_models(&db, b).await.unwrap().is_noop());
+    }
+
+    /// A renamed alias must not make the next import add the same upstream
+    /// model a second time.
+    #[tokio::test]
+    async fn import_keeps_renamed_alias_single() {
+        let db = testdb().await;
+        let (url, _) = mock_upstream(&["qwen3-8b-q4"]).await;
+        let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        import_models(&db, b).await.unwrap();
+        let id = list_models(&db).await.unwrap()[0].id;
+        set_model_alias(&db, id, "qwen3").await.unwrap();
+
+        assert!(import_models(&db, b).await.unwrap().is_noop());
+        let models = list_models(&db).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].alias, "qwen3");
+    }
+
+    /// The model list follows the backend: what it stops listing is removed,
+    /// what it starts listing is added.
+    #[tokio::test]
+    async fn import_follows_upstream_changes() {
+        let db = testdb().await;
+        let (url, list) = mock_upstream(&["llama-3.1-8b", "bge-m3"]).await;
+        let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        import_models(&db, b).await.unwrap();
+
+        *list.lock().unwrap() = vec!["llama-3.1-8b-instruct".into(), "bge-m3".into()];
+        let sync = import_models(&db, b).await.unwrap();
+        assert_eq!(sync.added, vec!["llama-3.1-8b-instruct".to_string()]);
+        assert_eq!(sync.removed, vec!["llama-3.1-8b".to_string()]);
+        assert_eq!(upstream_names(&list_models(&db).await.unwrap()), vec!["bge-m3", "llama-3.1-8b-instruct"]);
+    }
+
+    /// Only the synced backend's models are touched, and a name another
+    /// backend already uses as an alias is reported instead of dropped.
+    #[tokio::test]
+    async fn import_reports_alias_clash_and_spares_other_backends() {
+        let db = testdb().await;
+        let (url1, _) = mock_upstream(&["shared"]).await;
+        let (url2, _) = mock_upstream(&["shared", "own"]).await;
+        let b1 = add_backend(&db, "gpu1", &url1, None, true).await.unwrap();
+        let b2 = add_backend(&db, "gpu2", &url2, None, false).await.unwrap();
+        import_models(&db, b1).await.unwrap();
+
+        let sync = import_models(&db, b2).await.unwrap();
+        assert_eq!(sync.added, vec!["own".to_string()]);
+        assert_eq!(sync.clashed, vec!["shared".to_string()]);
+        assert!(sync.removed.is_empty());
+        let models = list_models(&db).await.unwrap();
+        assert_eq!(models.iter().filter(|m| m.backend_id == b1).count(), 1);
+    }
+
+    /// Rows that earlier builds duplicated (same backend, same upstream name)
+    /// collapse to the oldest one, which keeps its alias and key grants.
+    #[tokio::test]
+    async fn import_collapses_existing_duplicates() {
+        let db = testdb().await;
+        let (url, _) = mock_upstream(&["m"]).await;
+        let b = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        let keep = add_model(&db, b, "m", "renamed").await.unwrap();
+        add_model(&db, b, "m", "m").await.unwrap();
+
+        let sync = import_models(&db, b).await.unwrap();
+        assert_eq!(sync.removed, vec!["m".to_string()]);
+        let models = list_models(&db).await.unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, keep);
     }
 }

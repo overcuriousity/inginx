@@ -73,9 +73,11 @@ $ ./target/release/inginx
 1. Open the setup URL, create the admin account (and enroll a passkey under
    *Settings* — until you do, login is password-only).
 2. *Backends* → add your backend, e.g. `http://10.0.0.5:9292/v1`
-   (the OpenAI-compatible base **including** `/v1`), then **Import from
-   /models** to bulk-add its models. Edit aliases as you like — the alias is
-   the public model name.
+   (the OpenAI-compatible base **including** `/v1`), then **Sync from
+   /models** to add its models. Edit aliases as you like — the alias is
+   the public model name. Sync again whenever the backend's models change:
+   new ones are added, and the ones it no longer lists are deleted, along
+   with their key grants.
 3. *API Keys* → create a key, pick its models, copy the `sk_…` secret.
 4. Point any OpenAI client at inginx:
 
