@@ -2,7 +2,7 @@ use crate::db::{now, Db};
 use crate::keys::ApiKey;
 use crate::logstore::{LogRecord, LogWriter};
 use crate::ratelimit::{client_ip, LoginThrottle, PeerAddr};
-use crate::{keys, metering, registry};
+use crate::{keys, metering, registry, route};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Extension, Request, State},
@@ -236,21 +236,6 @@ async fn models_handler(State(st): State<AppState>, Extension(key): Extension<Ap
     }
 }
 
-/// Extracts the `model` value from a JSON body, or from a multipart body by a
-/// cheap scan for the `model` field section.
-fn extract_model(body: &[u8], content_type: &str) -> Option<String> {
-    if content_type.starts_with("multipart/") {
-        let text = String::from_utf8_lossy(body);
-        let idx = text.find("name=\"model\"")?;
-        let rest = &text[idx..];
-        let blank = rest.find("\r\n\r\n").map(|i| i + 4).or_else(|| rest.find("\n\n").map(|i| i + 2))?;
-        let val = rest[blank..].lines().next()?.trim().trim_end_matches('\r');
-        return (!val.is_empty()).then(|| val.to_string());
-    }
-    let v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    v.get("model")?.as_str().map(String::from)
-}
-
 /// Headers that belong to this connection rather than to the request, plus the
 /// two we always set ourselves. `Authorization` is dropped because the client's
 /// inginx key means nothing upstream — the backend's own key, if any, is added
@@ -417,34 +402,6 @@ fn normalized_upstream_error(status: reqwest::StatusCode, body: &[u8]) -> Respon
     openai_error(status, &msg, "upstream_error")
 }
 
-/// Replaces the value of one multipart form field, returning the new body, or
-/// `None` when the field is absent or the body does not parse — in which case
-/// the caller forwards what the client sent.
-///
-/// Byte-level on purpose: the body holds an audio file, so it is not UTF-8,
-/// and a part carries no length prefix, which is what makes an in-place
-/// substitution of a different length safe.
-pub(crate) fn replace_multipart_field(body: &[u8], field: &str, value: &str) -> Option<Vec<u8>> {
-    let needle = format!("name=\"{field}\"");
-    let at = find_bytes(body, needle.as_bytes())?;
-    // The part's headers end at the first blank line after the disposition.
-    let rest = &body[at..];
-    let (offset, gap) = match (find_bytes(rest, b"\r\n\r\n"), find_bytes(rest, b"\n\n")) {
-        (Some(crlf), Some(lf)) if crlf <= lf => (crlf, 4),
-        (_, Some(lf)) => (lf, 2),
-        (Some(crlf), None) => (crlf, 4),
-        (None, None) => return None,
-    };
-    let start = at + offset + gap;
-    // The value runs to the delimiter that opens the next part.
-    let end = start + find_bytes(&body[start..], b"\r\n--").or_else(|| find_bytes(&body[start..], b"\n--"))?;
-    let mut out = Vec::with_capacity(body.len() + value.len());
-    out.extend_from_slice(&body[..start]);
-    out.extend_from_slice(value.as_bytes());
-    out.extend_from_slice(&body[end..]);
-    Some(out)
-}
-
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
@@ -563,6 +520,16 @@ pub(crate) fn upstream_suffix(
     }
 }
 
+/// False for a path that would not stay where it was put when joined onto a
+/// base URL: a `.` or `..` segment, plain or percent-encoded, or a segment
+/// that decodes to contain `/` or `\` (which URL parsers treat as `/`).
+fn path_is_safe(path: &str) -> bool {
+    path.split('/').all(|segment| match urlencoding::decode(segment) {
+        Ok(decoded) => decoded != "." && decoded != ".." && !decoded.contains(['/', '\\']),
+        Err(_) => false,
+    })
+}
+
 pub async fn proxy_handler(
     State(st): State<AppState>,
     Extension(key): Extension<ApiKey>,
@@ -577,62 +544,35 @@ pub async fn proxy_handler(
     // 1. Authenticate — done in `require_api_key` before the body was read;
     //    the resolved key arrives as an extension.
 
-    // 2. Resolve model -> backend
-    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let model_alias = extract_model(&body, &content_type);
-    let (upstream_model, voice_map, upstream_path, backend, model_alias) = match &model_alias {
-        Some(alias) => match registry::resolve(&st.db, alias).await {
-            Ok(Some((model, backend))) => match keys::key_allows_model(&st.db, &key, model.id).await {
-                Ok(true) => {
-                    (Some(model.upstream_name), model.voice_map, model.upstream_path, backend, Some(alias.clone()))
-                }
-                Ok(false) => {
-                    return openai_error(
-                        StatusCode::NOT_FOUND,
-                        &format!("The model `{alias}` does not exist or you do not have access to it."),
-                        "model_not_found",
-                    )
-                }
-                Err(e) => {
-                    tracing::error!("grant check failed: {e}");
-                    return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
-                }
-            },
-            Ok(None) => {
-                return openai_error(
-                    StatusCode::NOT_FOUND,
-                    &format!("The model `{alias}` does not exist or you do not have access to it."),
-                    "model_not_found",
-                )
-            }
-            Err(e) => {
-                tracing::error!("resolve failed: {e}");
-                return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
-            }
-        },
-        None => match registry::default_backend(&st.db).await {
-            Ok(Some(b)) => (None, None, None, b, None),
-            Ok(None) => return openai_error(StatusCode::BAD_GATEWAY, "No backend configured", "no_backend"),
-            Err(e) => {
-                tracing::error!("default backend lookup failed: {e}");
-                return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
-            }
-        },
-    };
+    // A dot segment, or a slash smuggled in percent-encoded, would be
+    // resolved when the path is appended to the backend's base URL, and
+    // climb out of it: `/v1/%2e%2e/unload` reaches llama-swap's own routes.
+    if !path_is_safe(&endpoint) {
+        return openai_error(StatusCode::BAD_REQUEST, "Invalid request path", "invalid_path");
+    }
 
-    // 3. Prepare and forward
-    let (mut upstream_body, usage_injected) = if content_type.starts_with("application/json") {
-        metering::prepare_upstream_body(&body, upstream_model.as_deref())
-    } else if content_type.starts_with("multipart/") {
-        // A transcription upload carries its model in a form field, not in
-        // JSON. The alias was resolved from it but never rewritten, so the
-        // backend was asked for inginx's public name — llama-swap answered
-        // "could not find suitable handler for gpgpu/whisper".
-        let rewritten = upstream_model.as_deref().and_then(|up| replace_multipart_field(&body, "model", up));
-        (rewritten.unwrap_or_else(|| body.to_vec()), false)
-    } else {
-        (body.to_vec(), false)
+    // 2. Decide where the request goes. Scope rules live in `route`, which
+    //    reads the body once: the model checked is the model forwarded.
+    let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let target = match route::route(&st.db, &key, &content_type, &body).await {
+        Ok(Ok(t)) => t,
+        Ok(Err(refusal)) => return openai_error(refusal.status, &refusal.message, refusal.code),
+        Err(e) => {
+            tracing::error!("routing failed: {e}");
+            return openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal");
+        }
     };
+    let route::Target {
+        alias: model_alias,
+        upstream_model,
+        voice_map,
+        upstream_path,
+        backend,
+        body: mut upstream_body,
+        usage_injected,
+    } = target;
+
+    // 3. Forward
     // Voice names are backend vocabulary, not protocol: Kokoro answers to
     // `af_alloy`, Piper to a language code, while every stock OpenAI client
     // asks for `alloy` and gets a 400. The per-model map is the translation.
@@ -1102,6 +1042,16 @@ mod tests {
     }
 
     #[test]
+    fn dot_segments_and_encoded_slashes_are_unsafe() {
+        for p in ["/v1/../x", "/v1/./x", "/v1/%2e%2e/x", "/v1/.%2E/x", "/v1/a%2Fb", "/v1/a%5cb", "/v1/a\\b"] {
+            assert!(!path_is_safe(p), "{p}");
+        }
+        for p in ["/v1/chat/completions", "/v1/models/", "/v1/files/file-abc.jsonl", "/v1/x..y"] {
+            assert!(path_is_safe(p), "{p}");
+        }
+    }
+
+    #[test]
     fn hop_by_hop_headers_are_not_forwarded() {
         for name in ["authorization", "Accept-Encoding", "connection", "content-length", "host", "cookie"] {
             assert!(is_hop_by_hop(name), "{name} should be dropped");
@@ -1196,34 +1146,6 @@ mod tests {
     }
 
     #[test]
-    fn multipart_model_field_is_rewritten() {
-        // The exact shape a transcription upload has: the model field, then a
-        // binary file part.
-        let b = b"--BOUND\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\ngpgpu/whisper\r\n--BOUND\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\x00\xff\r\n--BOUND--\r\n";
-        let out = replace_multipart_field(b, "model", "whisper").unwrap();
-        let text = String::from_utf8_lossy(&out);
-        assert!(text.contains("\r\n\r\nwhisper\r\n--BOUND"), "{text}");
-        assert!(!text.contains("gpgpu/whisper"));
-        // The binary part survives byte for byte.
-        assert!(out.windows(6).any(|w| w == b"RIFF\x00\xff"));
-        // And the rewritten body still parses as the model we just set.
-        assert_eq!(extract_model(&out, "multipart/form-data; boundary=BOUND"), Some("whisper".into()));
-    }
-
-    #[test]
-    fn multipart_without_the_field_is_left_alone() {
-        let b = b"--B\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ndata\r\n--B--\r\n";
-        assert!(replace_multipart_field(b, "model", "x").is_none());
-        assert!(replace_multipart_field(b"not multipart at all", "model", "x").is_none());
-    }
-
-    #[test]
-    fn extract_model_from_json() {
-        assert_eq!(extract_model(br#"{"model":"m1"}"#, "application/json"), Some("m1".into()));
-        assert_eq!(extract_model(b"junk", "application/json"), None);
-    }
-
-    #[test]
     fn sensitive_headers_are_redacted() {
         for name in [
             "authorization",
@@ -1249,11 +1171,5 @@ mod tests {
         assert!(!json.contains("sk-live-123"), "api key leaked: {json}");
         assert!(json.contains("***redacted***"));
         assert!(json.contains("application/json"), "safe header dropped");
-    }
-
-    #[test]
-    fn extract_model_from_multipart() {
-        let body = b"--X\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-1\r\n--X--\r\n";
-        assert_eq!(extract_model(body, "multipart/form-data; boundary=X"), Some("whisper-1".into()));
     }
 }
