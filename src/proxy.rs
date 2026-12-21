@@ -77,7 +77,29 @@ pub fn router(state: AppState) -> Router {
         // the backstop for everyone who *is* authenticated.
         .layer(from_fn_with_state(state.clone(), require_api_key))
         .layer(DefaultBodyLimit::max(limit))
+        // Outermost, so every `/v1` response carries an id, 401s included.
+        .layer(axum::middleware::from_fn(assign_request_id))
         .with_state(state)
+}
+
+pub const REQUEST_ID: &str = "x-request-id";
+
+/// The id of a request's log row, assigned when it arrives.
+#[derive(Clone, Debug)]
+pub struct RequestId(pub String);
+
+/// Gives the request an id and returns it as `x-request-id`, so a client
+/// reporting a problem can name the exact log row. Requests turned away
+/// before they are forwarded (a 404 for an unknown model) carry one too, but
+/// leave no row.
+async fn assign_request_id(mut req: Request, next: Next) -> Response {
+    let id = ulid::Ulid::generate().to_string();
+    req.extensions_mut().insert(RequestId(id.clone()));
+    let mut resp = next.run(req).await;
+    if let Ok(v) = header::HeaderValue::from_str(&id) {
+        resp.headers_mut().insert(REQUEST_ID, v);
+    }
+    resp
 }
 
 /// Pulls the bearer token, authenticates it, and stashes the resolved key for
@@ -108,9 +130,10 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
     }
     let endpoint = req.uri().path().to_string();
     let req_headers = headers_json(req.headers());
+    let request_id = req.extensions().get::<RequestId>().map(|r| r.0.clone()).unwrap_or_default();
     let Some(token) = bearer(req.headers()) else {
         st.api_throttle.on_failure(ip);
-        log_auth_failure(&st, endpoint, req_headers, "missing API key");
+        log_auth_failure(&st, request_id, endpoint, req_headers, "missing API key");
         return openai_error(StatusCode::UNAUTHORIZED, "Missing API key", "invalid_api_key");
     };
     match keys::authenticate(&st.db, token).await {
@@ -121,7 +144,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
         }
         Ok(None) => {
             st.api_throttle.on_failure(ip);
-            log_auth_failure(&st, endpoint, req_headers, "invalid API key");
+            log_auth_failure(&st, request_id, endpoint, req_headers, "invalid API key");
             openai_error(StatusCode::UNAUTHORIZED, "Invalid API key", "invalid_api_key")
         }
         Err(e) => {
@@ -136,9 +159,9 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
 /// stuffing against `/v1` invisible in the GUI — the one thing an operator
 /// most wants to see. The body is deliberately absent: the layer runs before
 /// it is read, so an unauthenticated caller still cannot make us buffer one.
-fn log_auth_failure(st: &AppState, endpoint: String, req_headers: String, error: &str) {
+fn log_auth_failure(st: &AppState, request_id: String, endpoint: String, req_headers: String, error: &str) {
     st.log.send_rejected(LogRecord {
-        id: ulid::Ulid::generate().to_string(),
+        id: request_id,
         ts: now(),
         key_id: None,
         model: None,
@@ -550,6 +573,7 @@ fn path_is_safe(path: &str) -> bool {
 pub async fn proxy_handler(
     State(st): State<AppState>,
     Extension(key): Extension<ApiKey>,
+    Extension(request_id): Extension<RequestId>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
@@ -611,7 +635,9 @@ pub async fn proxy_handler(
     // which silently dropped `User-Agent`, `OpenAI-Beta`, `X-Title` and the
     // rest — headers some backends route or meter on.
     for (name, value) in headers.iter() {
-        if is_hop_by_hop(name.as_str()) {
+        // Our id replaces any the client sent: it names the log row, so it
+        // has to be unique, and a client-chosen one need not be.
+        if is_hop_by_hop(name.as_str()) || name == REQUEST_ID {
             continue;
         }
         req = req.header(name, value);
@@ -619,9 +645,18 @@ pub async fn proxy_handler(
     if let Some(k) = &backend.upstream_api_key {
         req = req.bearer_auth(k);
     }
+    req = req.header(REQUEST_ID, &request_id.0);
 
     let req_headers = headers_json(&headers);
-    let log_base = LogBase { key_id: Some(key.id), model: model_alias, endpoint, req_headers, req_body: body, started };
+    let log_base = LogBase {
+        id: request_id.0,
+        key_id: Some(key.id),
+        model: model_alias,
+        endpoint,
+        req_headers,
+        req_body: body,
+        started,
+    };
 
     // Keep a second copy of the request for the swap-in-progress retry below.
     // `try_clone` returns None for a streaming body; ours is always in memory.
@@ -712,7 +747,7 @@ pub async fn proxy_handler(
     };
 
     st.log.send(LogRecord {
-        id: ulid::Ulid::generate().to_string(),
+        id: log_base.id.clone(),
         ts: now(),
         key_id: log_base.key_id,
         model: log_base.model.clone(),
@@ -757,6 +792,9 @@ pub async fn proxy_handler(
 }
 
 pub(crate) struct LogBase {
+    /// The log row's id, also returned to the client and sent upstream as
+    /// `x-request-id`.
+    pub id: String,
     pub key_id: Option<i64>,
     pub model: Option<String>,
     pub endpoint: String,
@@ -767,7 +805,7 @@ pub(crate) struct LogBase {
 
 fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
     st.log.send(LogRecord {
-        id: ulid::Ulid::generate().to_string(),
+        id: base.id,
         ts: now(),
         key_id: base.key_id,
         model: base.model,
@@ -984,7 +1022,7 @@ impl StreamTee {
             ),
         };
         Some(LogRecord {
-            id: ulid::Ulid::generate().to_string(),
+            id: base.id.clone(),
             ts: now(),
             key_id: base.key_id,
             model: base.model,

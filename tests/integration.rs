@@ -1352,3 +1352,101 @@ async fn load_keeps_every_usage_row() {
     assert_eq!((rows, usage), (200, 200));
     assert!(writer.max_reserved_bytes() <= BUDGET, "{}", writer.max_reserved_bytes());
 }
+
+fn request_id(resp: &reqwest::Response) -> String {
+    resp.headers().get("x-request-id").expect("x-request-id").to_str().unwrap().to_string()
+}
+
+async fn row_exists(db: &Db, id: &str) -> bool {
+    let id = id.to_string();
+    for _ in 0..200 {
+        let id = id.clone();
+        let n: i64 = db
+            .call(move |c| Ok(c.query_row("SELECT count(*) FROM requests WHERE id = ?1", [id], |r| r.get(0))?))
+            .await
+            .unwrap();
+        if n == 1 {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn responses_carry_the_log_row_id() {
+    let ctx = setup().await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"m","messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let id = request_id(&resp);
+    assert_eq!(id.len(), 26, "a ULID: {id}");
+    assert!(row_exists(&ctx.db, &id).await);
+}
+
+#[tokio::test]
+async fn streamed_responses_carry_the_log_row_id() {
+    let ctx = setup().await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"m","stream":true,"messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    let id = request_id(&resp);
+    resp.text().await.unwrap();
+    assert!(row_exists(&ctx.db, &id).await);
+}
+
+#[tokio::test]
+async fn rejected_requests_carry_an_id_too() {
+    let ctx = setup().await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth("sk_wrong")
+        .json(&serde_json::json!({"model":"m"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 401);
+    let id = request_id(&resp);
+    assert!(row_exists(&ctx.db, &id).await);
+}
+
+#[tokio::test]
+async fn failed_upstream_requests_carry_the_log_row_id() {
+    let ctx = setup().await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"nope"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    assert_eq!(request_id(&resp).len(), 26);
+}
+
+#[tokio::test]
+async fn backend_sees_the_same_request_id_and_client_ids_are_not_trusted() {
+    let ctx = setup().await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/v1/echo-headers", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .header("x-request-id", "client-chosen")
+        .json(&serde_json::json!({"model":"m"}))
+        .send()
+        .await
+        .unwrap();
+    let id = request_id(&resp);
+    assert_ne!(id, "client-chosen");
+    let seen: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(seen["x-request-id"], id.as_str());
+    assert!(row_exists(&ctx.db, &id).await);
+}

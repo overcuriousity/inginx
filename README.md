@@ -31,6 +31,10 @@ the common single-operator case:
   from the client stream — clients see a byte-compatible OpenAI stream,
   you get exact token counts. Fallback: a bundled Qwen3 tokenizer estimate
   (each request is marked `upstream` or `estimated`).
+- **Every response names its log row.** `/v1` responses carry
+  `x-request-id`, the id of the request's log row; open it at
+  `/admin/logs/<id>`. The backend receives the same id. A client's own
+  `x-request-id` is kept in the logged headers but not used.
 - **Full-fidelity request logging**: every request/response body stored
   verbatim (zstd-compressed) in SQLite, browsable in the GUI, with
   age/size-based retention and export as **native JSONL** or **OpenTelemetry
