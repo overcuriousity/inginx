@@ -99,6 +99,7 @@ pub fn layout(title: &str, active: &str, body: Markup) -> Markup {
         ("/admin", "Dashboard", "dashboard"),
         ("/admin/keys", "API Keys", "keys"),
         ("/admin/backends", "Backends", "backends"),
+        ("/admin/routes", "Routes", "routes"),
         ("/admin/logs", "Logs", "logs"),
         ("/admin/tools", "Tools", "tools"),
         ("/admin/settings", "Settings", "settings"),
@@ -491,10 +492,13 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                     }
                     p class="hint" {
                         @match (&b.last_sync_error, b.last_sync_at) {
-                            (Some(e), _) => { "Last model sync failed: " (e) }
+                            (Some(e), _) => { "Last model sync failed: " (e) "." }
                             (None, Some(t)) => { "Models synced " (ago(t)) "." }
                             (None, None) => { "Models not synced yet." }
                         }
+                        @let n = models.iter().filter(|m| m.backend_id == b.id).count();
+                        " " (n) @if n == 1 { " model" } @else { " models" } ", managed on "
+                        a href="/admin/routes#models" { "Routes" } "."
                     }
                     div class="row backend-actions" {
                         button hx-post=(format!("/admin/backends/{}/import", b.id))
@@ -516,41 +520,6 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                     }
                     (queue_load(st, b))
                     p class="hint" { "Maximum concurrent requests to this backend; further requests are queued. Empty: unlimited, no queue. Backends sharing one server are scheduled independently." }
-                    table class="grid" {
-                        thead { tr {
-                            th { "Alias (public)" } th { "Upstream name" }
-                            th { "Status" } th {}
-                        } }
-                        tbody {
-                            @for m in models.iter().filter(|m| m.backend_id == b.id) {
-                                tr {
-                                    td {
-                                        // The form submitted on Enter and had
-                                        // no other affordance, so an edited
-                                        // field looked saved when it was not.
-                                        // The button says what to press.
-                                        form class="cell-form" hx-post=(format!("/admin/models/{}/alias", m.id))
-                                            hx-target="#backends-area" hx-swap="outerHTML" {
-                                            input type="text" name="alias" value=(m.alias)
-                                                class="alias-input" title="The public model name";
-                                            button type="submit" class="ghost btn-sm" { "Save" }
-                                        }
-                                    }
-                                    td class="mono" { (m.upstream_name) }
-                                    td {
-                                        @if m.enabled { span class="badge badge-success" { "enabled" } }
-                                        @else { span class="badge badge-muted" { "disabled" } }
-                                    }
-                                    td {
-                                        button hx-post=(format!("/admin/models/{}/toggle", m.id))
-                                            hx-target="#backends-area" hx-swap="outerHTML" {
-                                            @if m.enabled { "Disable" } @else { "Enable" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }
