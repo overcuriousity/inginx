@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/overcuriousity/inginx/main/install.sh | sudo bash
 #
 # Environment:
-#   INGINX_VERSION=v0.1.0           pin an exact release tag (overrides channel)
+#   INGINX_VERSION=v2026.12.0       pin an exact release tag (default: the latest)
 #   INGINX_NO_SERVICE=1             install the binary only, no systemd unit
 #   INGINX_NO_START=1               install and enable the unit but do not start it
 #   INGINX_PREFIX=/usr/local/bin    install directory
@@ -121,9 +121,24 @@ if [ "${INGINX_NO_START:-0}" = "1" ]; then
   exit 0
 fi
 
-systemctl enable --now inginx
+# `enable --now` leaves a running service alone, so an update would keep
+# serving the old binary until the next restart. Restart it explicitly.
+UPDATED=0
+if systemctl is-active --quiet inginx; then
+  UPDATED=1
+  log "restarting inginx to run the new binary"
+  systemctl enable inginx
+  systemctl restart inginx
+else
+  systemctl enable --now inginx
+fi
 sleep 1
 systemctl is-active --quiet inginx || die "inginx failed to start; see: journalctl -u inginx -n 50"
+
+if [ "${UPDATED:-0}" = "1" ]; then
+  log "inginx $TAG is running"
+  exit 0
+fi
 
 log "inginx is running. First-run admin setup URL:"
 journalctl -u inginx --no-pager -n 200 2>/dev/null | grep -m1 'setup' || \

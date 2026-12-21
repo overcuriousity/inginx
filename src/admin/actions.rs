@@ -139,11 +139,27 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
 }
 
 pub async fn import_backend(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    match registry::import_models(&st.db, id).await {
-        Ok(added) if added.is_empty() => render_backends(&st, Some("No new models found.".into())).await,
-        Ok(added) => render_backends(&st, Some(format!("Imported {} models: {}", added.len(), added.join(", ")))).await,
-        Err(e) => render_backends(&st, Some(format!("Import failed: {e}"))).await,
+    match registry::sync_models(&st.db, id, registry::SyncTrigger::Manual).await {
+        Ok(sync) => render_backends(&st, Some(sync_notice(&sync))).await,
+        Err(e) => render_backends(&st, Some(format!("Sync failed: {e}"))).await,
     }
+}
+
+fn sync_notice(sync: &registry::ModelSync) -> String {
+    if sync.is_noop() {
+        return "Model list is up to date.".into();
+    }
+    let parts = [
+        ("Added", &sync.added),
+        ("Removed", &sync.removed),
+        ("Not added, name already used as an alias", &sync.clashed),
+    ];
+    parts
+        .iter()
+        .filter(|(_, names)| !names.is_empty())
+        .map(|(label, names)| format!("{label} ({}): {}.", names.len(), names.join(", ")))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub async fn make_default_backend(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
