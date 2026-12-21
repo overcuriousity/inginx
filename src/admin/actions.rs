@@ -56,10 +56,40 @@ pub async fn set_key_models(State(st): State<AppState>, Path(id): Path<i64>, Raw
     if !all_models && model_ids.is_empty() {
         return (axum::http::StatusCode::BAD_REQUEST, "select at least one model, or check All models").into_response();
     }
+    let before = match only_model(&st, id).await {
+        Ok(m) => m,
+        Err(e) => return err500(e),
+    };
     if let Err(e) = keys::set_models(&st.db, id, all_models, &model_ids).await {
         return err500(e);
     }
-    render_key_models(&st, id, Some("Saved.")).await
+    let after = match only_model(&st, id).await {
+        Ok(m) => m,
+        Err(e) => return err500(e),
+    };
+    // A key that reaches one model fills it in for clients that leave
+    // `model` out (see `route`). A save that ends that breaks those clients,
+    // so the operator hears about it here rather than from them.
+    let notice = match (before, after) {
+        (Some(was), now) if now.as_deref() != Some(was.as_str()) => {
+            format!("Saved. Clients that leave out \"model\" were sent to {was} — not any more.")
+        }
+        _ => "Saved.".to_string(),
+    };
+    render_key_models(&st, id, Some(&notice)).await
+}
+
+/// The alias of the one model a key reaches, when it reaches exactly one.
+async fn only_model(st: &AppState, id: i64) -> anyhow::Result<Option<String>> {
+    let Some(row) = key_row(&st.db, id).await? else {
+        return Ok(None);
+    };
+    if row.all_models {
+        return Ok(None);
+    }
+    let key = keys::ApiKey { id: row.id, name: row.name, all_models: row.all_models };
+    let mut models = crate::registry::models_for_key(&st.db, &key).await?;
+    Ok((models.len() == 1).then(|| models.remove(0).alias))
 }
 
 async fn render_key_models(st: &AppState, id: i64, notice: Option<&str>) -> Response {

@@ -258,6 +258,34 @@ mod tests {
         assert_eq!(all, 1);
     }
 
+    /// A key that reaches one model fills it in for clients that leave
+    /// `model` out. Widening it ends that, and the operator is told so.
+    #[tokio::test]
+    async fn widening_a_one_model_key_warns() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true).await.unwrap();
+        let m1 = crate::registry::add_model(&st.db, b, "qwen3-8b", "qwen3-8b").await.unwrap();
+        let m2 = crate::registry::add_model(&st.db, b, "bge-m3", "bge-m3").await.unwrap();
+        post_form(&app, "/admin/keys", &format!("name=test&model_ids={m1}"), &cookie).await;
+        let id: i64 = st.db.call(|c| Ok(c.query_row("SELECT id FROM api_keys", [], |r| r.get(0))?)).await.unwrap();
+        assert_eq!(crate::keys::model_ids(&st.db, id).await.unwrap(), vec![m1], "starts with one model");
+
+        let (status, body) =
+            post_form(&app, &format!("/admin/keys/{id}/models"), &format!("model_ids={m1}&model_ids={m2}"), &cookie)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("were sent to qwen3-8b"), "{body}");
+
+        // From two models to one: nothing was being filled in, nothing to warn about.
+        let (_, body) = post_form(&app, &format!("/admin/keys/{id}/models"), &format!("model_ids={m2}"), &cookie).await;
+        assert!(body.contains("Saved."), "{body}");
+        assert!(!body.contains("were sent to"), "{body}");
+
+        // One model to all models: model-less requests now go to the default backend.
+        let (_, body) = post_form(&app, &format!("/admin/keys/{id}/models"), "all_models=on", &cookie).await;
+        assert!(body.contains("were sent to bge-m3"), "{body}");
+    }
+
     /// Voice maps and upstream paths are set once and then forgotten, so they
     /// sit behind a per-row disclosure instead of taking two wide columns from
     /// every model.
