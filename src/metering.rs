@@ -6,13 +6,24 @@ pub struct Usage {
     pub completion_tokens: u32,
 }
 
-fn usage_from_value(v: &Value) -> Option<Usage> {
-    let u = v.get("usage")?;
-    if !u.is_object() {
-        return None;
-    }
+/// The OpenAI-style `usage` object.
+fn usage_from_object(u: &Value) -> Option<Usage> {
     let prompt = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64);
     let completion = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
+    usage_from_counts(prompt, completion)
+}
+
+/// llama-server's native counts. The top-level pair comes first: `prompt_n`
+/// leaves out prompt tokens served from the cache.
+fn usage_from_native(v: &Value) -> Option<Usage> {
+    let count = |o: &Value, key: &str| o.get(key).and_then(Value::as_u64);
+    usage_from_counts(count(v, "tokens_evaluated"), count(v, "tokens_predicted")).or_else(|| {
+        let t = v.get("timings")?;
+        usage_from_counts(count(t, "prompt_n"), count(t, "predicted_n"))
+    })
+}
+
+fn usage_from_counts(prompt: Option<u64>, completion: Option<u64>) -> Option<Usage> {
     if prompt.is_none() && completion.is_none() {
         return None;
     }
@@ -21,12 +32,17 @@ fn usage_from_value(v: &Value) -> Option<Usage> {
 
 pub fn extract_usage_json(body: &[u8]) -> Option<Usage> {
     let v: Value = serde_json::from_slice(body).ok()?;
-    usage_from_value(&v)
+    match v.get("usage").filter(|u| u.is_object()) {
+        Some(u) => usage_from_object(u),
+        None => usage_from_native(&v),
+    }
 }
 
 /// Scans SSE `data:` payloads from the end for a chunk carrying `usage`.
+/// Without one anywhere, the last chunk with native counts is used.
 pub fn extract_usage_sse(raw: &[u8]) -> Option<Usage> {
     let text = std::str::from_utf8(raw).ok()?;
+    let mut native = None;
     for line in text.lines().rev() {
         let Some(payload) = line.strip_prefix("data:") else {
             continue;
@@ -36,12 +52,17 @@ pub fn extract_usage_sse(raw: &[u8]) -> Option<Usage> {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            if let Some(u) = usage_from_value(&v) {
-                return Some(u);
+            match v.get("usage").filter(|u| u.is_object()) {
+                Some(u) => {
+                    if let Some(u) = usage_from_object(u) {
+                        return Some(u);
+                    }
+                }
+                None => native = native.or_else(|| usage_from_native(&v)),
             }
         }
     }
-    None
+    native
 }
 
 /// Rewrites `model` to the upstream name and, for streaming requests, injects
