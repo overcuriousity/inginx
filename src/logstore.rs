@@ -23,6 +23,9 @@ pub struct LogRecord {
     pub resp_headers: String,
     pub req_body: bytes::Bytes,
     pub resp_body: bytes::Bytes,
+    /// Time spent waiting for a backend's concurrency limit; `None` when the
+    /// backend has none.
+    pub queue_ms: Option<u32>,
 }
 
 /// Bodies above this many queued bytes are dropped; see `Config::log_queue_max_bytes`.
@@ -240,8 +243,8 @@ fn insert_parts(
     tx.execute(
         "INSERT INTO requests (id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
             prompt_tokens, completion_tokens, usage_source, error, req_headers, resp_headers,
-            req_body, resp_body, bodies_dropped)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+            req_body, resp_body, bodies_dropped, queue_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
         rusqlite::params![
             rec.id,
             rec.ts,
@@ -260,6 +263,7 @@ fn insert_parts(
             req_z,
             resp_z,
             bodies_dropped as i64,
+            rec.queue_ms,
         ],
     )?;
     let hour = rec.ts - rec.ts % 3600;
@@ -620,6 +624,7 @@ pub(crate) mod tests {
 
     fn rec(ts: i64) -> LogRecord {
         LogRecord {
+            queue_ms: None,
             id: ulid::Ulid::generate().to_string(),
             ts,
             key_id: Some(1),

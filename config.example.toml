@@ -10,3 +10,10 @@ upstream_retry_on_5xx = true     # retry once when the backend answers 502/503
 api_auth_max_failures = 20       # failed /v1 keys from one IP before lockout
 api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing
 model_sync_interval_secs = 600   # sync each backend's model list from /models (0 = off)
+
+# Queue for backends with a concurrency limit (set per backend in the GUI).
+# queue_switch_deadline_secs = 30      # oldest request of another model forces a switch after this
+# queue_max_wait_secs = 0              # 0 = wait as long as the client does
+# queue_fairness_window_secs = 300     # compute time per key counted over this window
+# queue_max_waiting = 256              # waiting requests per backend before 429
+# queue_max_waiting_bytes = 1073741824 # bodies of waiting requests, all backends

@@ -135,6 +135,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("backends", "last_sync_at", "INTEGER"),
     ("backends", "last_sync_error", "TEXT"),
     ("requests", "bodies_dropped", "INTEGER NOT NULL DEFAULT 0"),
+    ("backends", "max_concurrent", "INTEGER"),
+    ("requests", "queue_ms", "INTEGER"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {

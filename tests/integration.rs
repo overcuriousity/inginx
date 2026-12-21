@@ -76,9 +76,28 @@ async fn mock_flaky(
 async fn spawn_mock_upstream() -> SocketAddr {
     use axum::{routing::get, routing::post, Json, Router};
     let flaky_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let slow_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = Router::new()
         .route("/chat/completions", post(mock_chat))
         .route("/hang", post(mock_hang))
+        .route(
+            "/slow",
+            post({
+                let hits = slow_hits.clone();
+                move || async move {
+                    hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                    Json(serde_json::json!({"ok": true}))
+                }
+            }),
+        )
+        .route(
+            "/slow-hits",
+            get({
+                let hits = slow_hits.clone();
+                move || async move { hits.load(std::sync::atomic::Ordering::SeqCst).to_string() }
+            }),
+        )
         // A backend that speaks the OpenAI body at a path of its own.
         .route(
             "/inference",
@@ -1449,4 +1468,164 @@ async fn backend_sees_the_same_request_id_and_client_ids_are_not_trusted() {
     let seen: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(seen["x-request-id"], id.as_str());
     assert!(row_exists(&ctx.db, &id).await);
+}
+
+async fn limit_backend(ctx: &Ctx, n: Option<u32>) {
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::set_backend_limit(&ctx.db, b, n).await.unwrap();
+}
+
+async fn slow(ctx: &Ctx) -> reqwest::Response {
+    reqwest::Client::new()
+        .post(format!("http://{}/v1/slow", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"m"}))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn slow_hits(ctx: &Ctx) -> usize {
+    let b = registry::list_backends(&ctx.db).await.unwrap().remove(0);
+    reqwest::get(format!("{}/slow-hits", b.base_url)).await.unwrap().text().await.unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn unlimited_backend_runs_requests_concurrently() {
+    let ctx = setup().await;
+    // The first request pays a one-off connection cost; time the pair after it.
+    assert_eq!(slow(&ctx).await.status(), 200);
+    let t = std::time::Instant::now();
+    let (a, b) = tokio::join!(slow(&ctx), slow(&ctx));
+    assert_eq!((a.status(), b.status()), (reqwest::StatusCode::OK, reqwest::StatusCode::OK));
+    assert!(t.elapsed() < std::time::Duration::from_millis(550), "{:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn limited_backend_serialises_requests() {
+    let ctx = setup().await;
+    limit_backend(&ctx, Some(1)).await;
+    assert_eq!(slow(&ctx).await.status(), 200);
+    let t = std::time::Instant::now();
+    let (a, b) = tokio::join!(slow(&ctx), slow(&ctx));
+    assert_eq!((a.status(), b.status()), (reqwest::StatusCode::OK, reqwest::StatusCode::OK));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(600), "{:?}", t.elapsed());
+    wait_for_rows(&ctx.db, 3).await;
+    let max_q: i64 = ctx
+        .db
+        .call(|c| Ok(c.query_row("SELECT max(coalesce(queue_ms, 0)) FROM requests", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert!(max_q >= 250, "{max_q}");
+}
+
+#[tokio::test]
+async fn client_gone_while_waiting_never_takes_a_slot() {
+    let ctx = setup().await;
+    limit_backend(&ctx, Some(1)).await;
+    let first = slow(&ctx);
+    let impatient = async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        reqwest::Client::new()
+            .post(format!("http://{}/v1/slow", ctx.inginx))
+            .bearer_auth(&ctx.key)
+            .timeout(std::time::Duration::from_millis(50))
+            .json(&serde_json::json!({"model":"m"}))
+            .send()
+            .await
+    };
+    let (a, gone) = tokio::join!(first, impatient);
+    assert_eq!(a.status(), 200);
+    assert!(gone.is_err());
+    assert_eq!(slow(&ctx).await.status(), 200);
+    assert_eq!(slow_hits(&ctx).await, 2);
+}
+
+#[tokio::test]
+async fn slot_released_after_upstream_error_and_abandoned_stream() {
+    let ctx = setup_with(|st| st.upstream_timeout = Some(std::time::Duration::from_secs(1))).await;
+    limit_backend(&ctx, Some(1)).await;
+    let hung = reqwest::Client::new()
+        .post(format!("http://{}/v1/hang", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"m"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hung.status(), 504);
+
+    let mut stream = reqwest::Client::new()
+        .post(format!("http://{}/v1/chat/completions", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"m","stream":true,"messages":[]}))
+        .send()
+        .await
+        .unwrap();
+    let _ = stream.chunk().await.unwrap();
+    drop(stream);
+
+    let ok = tokio::time::timeout(std::time::Duration::from_secs(2), slow(&ctx)).await;
+    assert_eq!(ok.expect("the slot came back").status(), 200);
+}
+
+#[tokio::test]
+async fn queue_full_is_429_and_logged() {
+    let ctx = setup_with(|st| {
+        st.queues = inginx::queue::Queues::new(inginx::queue::QueueConfig { max_waiting: 0, ..Default::default() })
+    })
+    .await;
+    limit_backend(&ctx, Some(1)).await;
+    let (first, second) = tokio::join!(slow(&ctx), async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        slow(&ctx).await
+    });
+    assert_eq!(first.status(), 200);
+    assert_eq!(second.status(), 429);
+    assert_eq!(second.headers()["retry-after"], "30");
+    let id = request_id(&second);
+    let v: serde_json::Value = second.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "queue_full");
+    assert_eq!(v["error"]["message"], "Too many requests are waiting for this backend.");
+    assert!(row_exists(&ctx.db, &id).await);
+    assert_eq!(row_status(&ctx.db, &id).await, 429);
+}
+
+#[tokio::test]
+async fn queue_groups_by_upstream_model() {
+    let mut queues = None;
+    let ctx = setup_with(|st| queues = Some(st.queues.clone())).await;
+    limit_backend(&ctx, Some(1)).await;
+    assert_eq!(slow(&ctx).await.status(), 200);
+    let loads = queues.unwrap().loads();
+    assert_eq!(loads[0].hot.as_deref(), Some("m-upstream"));
+}
+
+#[tokio::test]
+async fn queue_timeout_is_503_and_logged() {
+    let ctx = setup_with(|st| {
+        st.queues = inginx::queue::Queues::new(inginx::queue::QueueConfig {
+            max_wait: Some(std::time::Duration::from_millis(100)),
+            ..Default::default()
+        })
+    })
+    .await;
+    limit_backend(&ctx, Some(1)).await;
+    let (first, second) = tokio::join!(slow(&ctx), async {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        slow(&ctx).await
+    });
+    assert_eq!(first.status(), 200);
+    assert_eq!(second.status(), 503);
+    assert_eq!(second.headers()["retry-after"], "30");
+    let id = request_id(&second);
+    let v: serde_json::Value = second.json().await.unwrap();
+    assert_eq!(v["error"]["code"], "queue_timeout");
+    assert_eq!(v["error"]["message"], "The backend is busy; the request waited too long in the queue.");
+    assert!(row_exists(&ctx.db, &id).await);
+    assert_eq!(row_status(&ctx.db, &id).await, 503);
+}
+
+async fn row_status(db: &Db, id: &str) -> i64 {
+    let id = id.to_string();
+    db.call(move |c| Ok(c.query_row("SELECT status FROM requests WHERE id = ?1", [id], |r| r.get(0))?)).await.unwrap()
 }

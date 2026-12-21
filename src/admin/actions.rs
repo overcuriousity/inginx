@@ -192,6 +192,33 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
         .join(" ")
 }
 
+pub async fn set_backend_limit(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
+    let fields = form_fields(&body);
+    let raw = fields.iter().find(|(k, _)| k == "max_concurrent").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    let limit = if raw.is_empty() {
+        None
+    } else {
+        match raw.parse::<u32>() {
+            Ok(n) if (1..=64).contains(&n) => Some(n),
+            _ => {
+                return render_backends(
+                    &st,
+                    Some("Concurrency limit must be an integer from 1 to 64, or empty for unlimited.".into()),
+                )
+                .await
+            }
+        }
+    };
+    match registry::set_backend_limit(&st.db, id, limit).await {
+        Ok(()) => {
+            // Requests already waiting follow the new limit now.
+            st.queues.set_limit(id, limit);
+            render_backends(&st, None).await
+        }
+        Err(e) => err500(e),
+    }
+}
+
 pub async fn make_default_backend(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
     match registry::make_default(&st.db, id).await {
         Ok(()) => render_backends(&st, None).await,
