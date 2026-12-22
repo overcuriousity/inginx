@@ -24,6 +24,31 @@ pub const BUILTIN_ROOT: &[&str] = &[
 
 const MODEL: &str = "{model}";
 
+/// llama-swap's operator routes and its routes to one fixed model's server,
+/// with all below them. They reach past the model a request names, so clients
+/// get there only through a mapping row that spells one out.
+const CONTROL: &[&str] = &[
+    "/unload",
+    "/running",
+    "/logs",
+    "/ui",
+    "/metrics",
+    "/comfyui",
+    "/audiocpp",
+    "/api/captures",
+    "/api/events",
+    "/api/hardware",
+    "/api/inflight",
+    "/api/mcp",
+    "/api/metrics",
+    "/api/models",
+    "/api/peers",
+    "/api/performance",
+    "/api/profiles",
+    "/api/tailcat",
+    "/api/version",
+];
+
 #[derive(Debug, Clone)]
 pub struct RouteRow {
     pub id: i64,
@@ -79,6 +104,36 @@ pub fn validate_row(exposed: &str, backend: &str) -> Result<(), String> {
         1 => Err("Backend path may contain * only if the exposed path ends in /*".into()),
         _ => Err("Backend path may contain only one *".into()),
     }
+}
+
+/// The path as servers may read it: decoded, without empty segments.
+fn segments(path: &str) -> Vec<String> {
+    let decoded = urlencoding::decode(path).unwrap_or_default();
+    decoded.split('/').filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+fn is_control(path: &str) -> bool {
+    let path = format!("/{}/", segments(path).join("/").to_ascii_lowercase());
+    CONTROL.iter().any(|c| path.starts_with(&format!("{c}/")))
+}
+
+/// Whether the path goes through `/upstream/` to anything but `model`.
+fn is_other_model(path: &str, model: Option<&str>) -> bool {
+    let segments = segments(path);
+    if !segments.first().is_some_and(|s| s.eq_ignore_ascii_case("upstream")) {
+        return false;
+    }
+    let own = self::segments(&encode_model(model.unwrap_or_default()));
+    own.is_empty() || !path.starts_with("/upstream/") || !segments[1..].starts_with(&own)
+}
+
+/// Whether a client may be sent to `path` by a mapping row. The operator
+/// decides what the row spells out; what the client puts in for `*` must not
+/// lead on to a control route or another model.
+fn row_allows(template: &str, path: &str, model: &str) -> bool {
+    let Some((before, _)) = template.split_once('*') else { return true };
+    let spelled_out = before.ends_with('/') && is_control(before);
+    !is_other_model(path, Some(model)) && (spelled_out || !is_control(path))
 }
 
 /// `base_url` without a trailing `/v1`.
@@ -165,17 +220,20 @@ pub fn plan(i: &PlanInput) -> Plan {
 
     if let (Some(model), Some(rows)) = (i.upstream_model, i.rows) {
         if let Some((row, star)) = match_rows(rows, i.path) {
-            return url(root, &render_backend(&row.backend, star, model), i.query);
+            let path = render_backend(&row.backend, star, model);
+            return url(root, &path, i.query, row_allows(&row.backend, &path, model));
         }
     }
     if let Some(rest) = i.path.strip_prefix("/v1/") {
-        return url(i.base_url, &format!("/{rest}"), i.query);
+        let path = format!("{}/{rest}", &i.base_url[root.len()..]);
+        // Without `/v1` in the base URL this is a path below the root.
+        return url(root, &path, i.query, !is_control(&path) && !is_other_model(&path, i.upstream_model));
     }
     if BUILTIN_ROOT.contains(&i.path) {
-        return url(root, i.path, i.query);
+        return url(root, i.path, i.query, true);
     }
     if let (Some(model), Some(rest)) = (i.upstream_model, i.upstream_rest) {
-        return url(root, &format!("/upstream/{}/{rest}", encode_model(model)), i.query);
+        return url(root, &format!("/upstream/{}/{rest}", encode_model(model)), i.query, true);
     }
     match (i.exposed_elsewhere, i.upstream_model) {
         (true, Some(_)) => Plan::NotThisModel,
@@ -184,14 +242,17 @@ pub fn plan(i: &PlanInput) -> Plan {
     }
 }
 
-fn url(base: &str, path: &str, query: Option<&str>) -> Plan {
+fn url(root: &str, path: &str, query: Option<&str>, allowed: bool) -> Plan {
     // Without the slash the path would extend the host name.
     if !path.starts_with('/') || !path_is_safe(path) {
         return Plan::UnsafePath;
     }
+    if !allowed {
+        return Plan::NotServed;
+    }
     Plan::Url(match query {
-        Some(q) => format!("{base}{path}?{q}"),
-        None => format!("{base}{path}"),
+        Some(q) => format!("{root}{path}?{q}"),
+        None => format!("{root}{path}"),
     })
 }
 
@@ -326,6 +387,59 @@ mod tests {
         assert!(validate_row("/v1/x", "x").is_err());
         assert!(validate_row("/v1/café", "/x").unwrap_err().contains("percent-encoded"));
         assert!(validate_row("/v1/caf%C3%A9", "/x").is_ok());
+    }
+
+    #[test]
+    fn a_row_reaches_what_the_operator_spelled_out() {
+        let rows = [
+            row("/stop", "/unload"),
+            row("/logs/*", "/logs/*"),
+            row("/peek", "/upstream/other/props"),
+            row("/own/*", "/upstream/{model}/*"),
+        ];
+        for (path, seen) in [
+            ("/stop", "http://h/unload"),
+            ("/logs/stream", "http://h/logs/stream"),
+            ("/peek", "http://h/upstream/other/props"),
+            ("/own/props", "http://h/upstream/up/props"),
+        ] {
+            assert_eq!(plan(&PlanInput { rows: Some(&rows), ..input(path) }), to(seen), "{path}");
+        }
+    }
+
+    /// Neither through `*` nor on a backend stored without `/v1`.
+    #[test]
+    fn clients_cannot_reach_control_routes_or_other_models() {
+        for path in ["/v1/unload", "/v1//unload", "/v1/%75nload", "/v1/api/models/unload", "/v1/upstream/other/x"] {
+            let bare = PlanInput { base_url: "http://h", ..input(path) };
+            assert_eq!(plan(&bare), Plan::NotServed, "{path}");
+            assert_eq!(plan(&PlanInput { upstream_model: None, ..bare }), Plan::NotServed, "{path}");
+        }
+        let bare = PlanInput { base_url: "http://h", ..input("/v1/upstream/up/props") };
+        assert_eq!(plan(&bare), to("http://h/upstream/up/props"));
+        // Below `/v1` the names mean nothing special.
+        assert_eq!(plan(&input("/v1/metrics")), to("http://h/v1/metrics"));
+
+        let rows = [row("/r/*", "/*"), row("/m/*", "/upstream/{model}*"), row("/a/*", "/api/*"), row("/u/*", "/un*")];
+        for path in [
+            "/r/unload",
+            "/r//unload",
+            "/r/UNLOAD",
+            "/r/%75nload",
+            "/r/logs/stream",
+            "/r/upstream",
+            "/r/upstream/other/x",
+            "/r//upstream/up/x",
+            "/m/-other/x",
+            "/a/models/unload/up",
+            "/r/comfyui/prompt",
+            "/u/load",
+        ] {
+            assert_eq!(plan(&PlanInput { rows: Some(&rows), ..input(path) }), Plan::NotServed, "{path}");
+        }
+        for (path, seen) in [("/r/upstream/up/x", "http://h/upstream/up/x"), ("/a/v2/chat", "http://h/api/v2/chat")] {
+            assert_eq!(plan(&PlanInput { rows: Some(&rows), ..input(path) }), to(seen), "{path}");
+        }
     }
 
     #[test]

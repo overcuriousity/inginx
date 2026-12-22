@@ -1894,6 +1894,31 @@ async fn control_routes_unreachable() {
     }
 }
 
+/// Broad `*` rows, and a backend URL without `/v1`.
+#[tokio::test]
+async fn mappings_and_bare_urls_cannot_pass_a_keys_models() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let scoped = scoped_key(&ctx, &["m"]).await;
+    let map = routes::list_maps(&ctx.db).await.unwrap()[0].id;
+    for (exposed, path) in [("/raw/*", "/*"), ("/up/*", "/upstream/*"), ("/stop", "/unload")] {
+        routes::add_row(&ctx.db, map, exposed, path).await.unwrap();
+    }
+    // Spelled out by the operator, for the mapping's own model only.
+    expect(&ctx, "POST", "/stop", Some(&scoped), r#"{"model":"m"}"#, 200, "").await;
+    assert_eq!(backend.one().uri, "/unload");
+    expect(&ctx, "POST", "/stop", Some(&ctx.key), r#"{"model":"other"}"#, 404, "model_not_found").await;
+    for key in [&scoped, &ctx.key] {
+        for path in ["/raw/unload", "/raw//unload", "/raw/api/models/unload", "/up/other-upstream/props"] {
+            expect(&ctx, "POST", path, Some(key), r#"{"model":"m"}"#, 404, "not_found").await;
+        }
+    }
+    ctx.db.call(|c| Ok(c.execute("UPDATE backends SET base_url = replace(base_url, '/v1', '')", [])?)).await.unwrap();
+    for path in ["/v1/unload", "/v1/upstream/other-upstream/props"] {
+        expect(&ctx, "POST", path, Some(&scoped), r#"{"model":"m"}"#, 404, "not_found").await;
+    }
+    assert!(backend.take().is_empty());
+}
+
 #[tokio::test]
 async fn unknown_root_path_is_404_and_not_throttled() {
     for merged in [false, true] {

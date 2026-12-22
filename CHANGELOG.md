@@ -24,8 +24,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 ### Security
 - A key limited to certain models that sends `model` in the query string now gets `400 invalid_query`, on `/v1` routes too: some backends route by it, past the model the key was checked for.
 - A key limited to certain models gets `404 model_not_found` on `/upstream/<model>/…` when the backend also lists a model whose name is a leading part of that model's name (`org` and `org/m`): llama-swap may take the request for the other model.
-- A route mapping row pointing at `/upstream/*`, `/*` or a control route such as `/unload` lets a restricted key past its models. inginx does not refuse such rows.
-- A backend URL should end in `/v1`. Without it, `/v1/unload` reaches the backend's own `/unload`.
+- Clients cannot reach llama-swap's control routes (`/unload`, `/running`, `/logs`, `/ui`, `/metrics`, its `/api/…` routes) or, through `/upstream/`, another model than the one checked, unless a route mapping row spells that path out; the `*` of a row never leads there. Before, `/v1/unload` reached `/unload` on a backend whose URL was stored without `/v1`.
 
 ## [2026.12.1] - 2026-12-21
 

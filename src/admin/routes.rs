@@ -249,8 +249,9 @@ async fn routes_area(st: &AppState, notice: Option<&str>) -> Result<Markup> {
                     code { "{model}" } " becomes the backend model. "
                     "Outside " code { "/v1" } " a mapped path needs a body that names the model; for GET, use "
                     code { "/upstream/<model>/..." } ". "
-                    "A backend path of " code { "/upstream/*" } ", " code { "/*" } " or a control route such as "
-                    code { "/unload" } " lets a restricted API key past its models."
+                    "Restricted keys can use what a row spells out, even " code { "/unload" } ". What clients fill in for "
+                    code { "*" } " cannot reach llama-swap's control routes or, through " code { "/upstream/" }
+                    ", another model."
                 }
                 form class="filters route-forms" hx-post="/admin/route-maps" {
                     div {

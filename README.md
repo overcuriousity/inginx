@@ -104,9 +104,8 @@ $ ./target/release/inginx
 1. Open the setup URL, create the admin account (and enroll a passkey under
    *Settings* — until you do, login is password-only).
 2. *Backends* → add your backend, e.g. `http://10.0.0.5:9292/v1`
-   (the OpenAI-compatible base **including** `/v1`; without it, `/v1/unload`
-   reaches the backend's own `/unload`), then **Sync from /models** to add its
-   models.
+   (the OpenAI-compatible base **including** `/v1`), then **Sync from
+   /models** to add its models.
    They are listed on *Routes*, where you can edit their aliases — the alias
    is the public model name. inginx keeps the list in step with the backend:
    new models are added, and the ones it no longer lists are
@@ -237,8 +236,13 @@ Clients keep calling `/v1/systemone`; for that model the request goes to
   `400 missing_model` on a path only a mapping exposes.
 - A path that only other models' mappings expose is `404 model_not_found`.
 
-**Careful:** a row whose backend path is `/upstream/*`, `/*` or a control
-route such as `/unload` lets a restricted API key past its models.
+You decide what a row spells out, and every key that has the model can use it:
+`/stop` → `/unload` lets those clients unload models. What a client fills in
+for `*` cannot go further than that. With `/raw/*` → `/*`, requests to
+llama-swap's control routes (`/unload`, `/running`, `/logs`, `/ui`, `/metrics`
+and its `/api/…` routes), to its `/comfyui` and `/audiocpp`, or through
+`/upstream/` to another model get a 404. inginx cannot know the control routes
+of other backends, so avoid broad `*` rows there.
 
 ## Manual models
 
