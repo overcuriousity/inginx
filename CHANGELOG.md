@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.3] - 2026-12-22
+
 ### Added
 - Electricity cost of inference: per request in the log, per model and key on the dashboard, and as a chart. It is GPU time × power × price per kWh, by default 250 W and 0.37, both editable in *Settings*. Requests logged before this version have no GPU time.
 - Tokens per second, time to first token and GPU time, per request and per model, and the cost per million input, output and mixed tokens per model.
