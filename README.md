@@ -291,6 +291,29 @@ The rollup is a few dozen bytes per key, model and hour, and it is pruned
 separately from the request bodies — *Settings* keeps it forever by default,
 so a year of statistics survives a week of payload retention.
 
+### Speed and cost
+
+inginx measures how long the backend works on each request and turns that into
+an electricity cost: GPU time × rated power × price per kWh. The defaults are
+250 W (an RX 6800 XT) and 0.37 per kWh (the BDEW average for German households
+in 2026). Change them under *Settings* → *Inference cost*; the new values also
+apply to earlier requests. No currency is shown: costs are in whatever the price
+per kWh is in.
+
+- The dashboard and key pages show cost and GPU time, and for each model
+  tokens/s, time to first token, and the cost per million input, output and mixed
+  tokens. The log shows the same per request, and its newest page updates itself
+  every two seconds.
+- One backend counts as one GPU at full rated power. Requests that run at the
+  same time share the time. If a backend works on one request at a time, set its
+  concurrency limit, or waiting requests are charged as if they were running.
+- Input and output are told apart by llama-server's `timings`, otherwise by the
+  first token of a streamed reply. A reply with neither has only a mixed price.
+  Without `timings`, input includes the time it takes to load a model.
+- Prices and tokens/s use only requests with exact token counts. Failed requests
+  cost nothing; requests from before this feature have no GPU time.
+- Idle power, the rest of the machine and hardware are not included.
+
 ## Retention & export
 
 *Settings* → retention prunes request logs hourly by max age and/or a total
@@ -303,6 +326,8 @@ admin session required) produces:
   OpenTelemetry GenAI semantic conventions (`gen_ai.request.model`,
   `gen_ai.usage.input_tokens`, prompt/completion span events, deterministic
   trace IDs).
+
+Both include the measured GPU, first-token and generation times.
 
 ## Notes
 

@@ -51,7 +51,7 @@
     { label: 'completion', stroke: tok('--viz-series-3'), width: 2 },
   ], [s.prompt_tokens, s.completion_tokens]);
   // Costs can be tiny: enough digits, and an axis wide enough for them.
-  const cost = (v) => (v == null ? '' : String(Number(v.toPrecision(2))));
+  const cost = (v) => (v == null ? '--' : String(Number(v.toPrecision(2))));
   mk('chart-cost', [
     { label: 'cost', stroke: tok('--viz-series-1'), width: 2, value: (u, v) => cost(v) },
   ], [s.cost], Object.assign({}, axisStyle, { size: 72, values: (u, ticks) => ticks.map(cost) }));

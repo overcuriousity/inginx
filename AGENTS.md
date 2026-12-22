@@ -25,6 +25,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/ma
 | SEC-12 | Rate limits cover admin login and failed API keys, not API traffic or bodies per route. | Not aligned yet. | planned |
 | SEC-14 | API keys are SHA-256 hashed with an `igx_` prefix, not `<prefix>_<id>.<secret>` with argon2. | Not aligned yet. | planned |
 | INT-03 | Delete confirmations use the browser's own `confirm()` via `hx-confirm`. | Not aligned yet. | planned |
+| LAY-15 | The live request log polls every 2 s instead of using SSE. | Simplest for one operator. | planned |
 | OPS-16 | Default `listen` is `0.0.0.0:8080`, not loopback. | Not aligned yet. | planned |
 | COD-06 | TOML only; no `INGINX__SECTION__KEY` overrides or `*_FILE` secrets. | Not aligned yet. | planned |
 | OPS-08 | `install.sh` downloads from the network and has no `--archive` mode or update/rollback. | Not aligned yet. | planned |
@@ -38,6 +39,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/ma
 
 - `src/proxy.rs` the OpenAI-compatible proxy; `src/admin/` the admin GUI (maud pages, auth, passkeys).
 - `src/routes.rs` which backend URL a client path maps to, and route mapping storage; `src/admin/routes.rs` the Routes page.
+- `src/gpu.rs` GPU time per request; `src/cost.rs` electricity rates and cost formulas.
 - `src/db.rs` SQLite; `src/logstore.rs` request log; `src/export.rs` JSONL and OTLP export; `src/ratelimit.rs` lockouts.
 - `assets/` CSS, JS, vendored htmx and uPlot. `tests/integration.rs` end-to-end tests.
 

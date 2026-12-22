@@ -147,7 +147,7 @@ fn breakdown_table(title: &str, rows: &[usage::Row], link: Option<&str>, rates: 
                     }
                     th class="num" { "GPU time" }
                     @if models {
-                        th class="num" { "1M input" } th class="num" { "1M output" } th class="num" { "1M mixed" }
+                        th class="num" { "Per 1M input" } th class="num" { "Per 1M output" } th class="num" { "Per 1M mixed" }
                     }
                     th class="num" { "Cost" }
                 } }
