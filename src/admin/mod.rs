@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/stats", get(dashboard::stats_api))
         .route("/admin/settings", get(dashboard::settings_page))
         .route("/admin/settings/retention", post(dashboard::save_retention))
+        .route("/admin/settings/cost", post(dashboard::save_cost))
         .route("/admin/settings/password", post(dashboard::change_password))
         .route("/admin/settings/rp", post(dashboard::save_rp))
         .route("/admin/settings/passkeys/{id}/delete", post(dashboard::delete_passkey))
@@ -784,5 +785,32 @@ mod tests {
         let (_, body) = get_page(&app, "/admin/routes", &cookie).await;
         assert!(body.contains(">suspended</span>"), "{body}");
         assert!(body.contains("the reason text"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn cost_settings_save_validate_and_reset() {
+        use crate::cost::{rates, Rates};
+        let (st, app, cookie) = logged_in().await;
+        let save = |form: &'static str| post_form(&app, "/admin/settings/cost", form, &cookie);
+
+        assert_eq!(save("gpu_watts=300&electricity_price_kwh=0,30").await.0, StatusCode::SEE_OTHER);
+        let saved = Rates { watts: 300.0, price_kwh: 0.3 };
+        assert_eq!(rates(&st.db).await.unwrap(), saved);
+        let (_, page) = get_page(&app, "/admin/settings", &cookie).await;
+        assert!(page.contains("Inference cost") && page.contains("value=\"300\""), "{page}");
+
+        for bad in ["0", "-1", "NaN"] {
+            for form in [
+                format!("gpu_watts={bad}&electricity_price_kwh=0.5"),
+                format!("gpu_watts=100&electricity_price_kwh={bad}"),
+            ] {
+                let (status, _) = post_form(&app, "/admin/settings/cost", &form, &cookie).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{form}");
+                assert_eq!(rates(&st.db).await.unwrap(), saved, "{form}");
+            }
+        }
+
+        assert_eq!(save("gpu_watts=&electricity_price_kwh=").await.0, StatusCode::SEE_OTHER);
+        assert_eq!(rates(&st.db).await.unwrap(), Rates::default());
     }
 }

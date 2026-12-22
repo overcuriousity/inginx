@@ -1,5 +1,6 @@
 use super::pages::{backend_up, err500, layout};
 use crate::admin::usage;
+use crate::cost;
 use crate::db::Db;
 use crate::logstore::{get_setting, set_setting};
 use crate::proxy::AppState;
@@ -286,7 +287,25 @@ pub async fn settings_page(State(st): State<AppState>) -> Response {
         .await
         .unwrap_or_default();
 
+    let rates = match cost::rates(&st.db).await {
+        Ok(r) => r,
+        Err(e) => return err500(e),
+    };
+
     let body = html! {
+        div class="card" {
+            h2 { "Inference cost" }
+            p class="hint" {
+                "Electricity only: the GPU counts at full rated power while a request runs. "
+                "Changing these values also applies to earlier requests." }
+            form method="post" action="/admin/settings/cost" {
+                label for="gpu-watts" { "GPU power (watts, empty = " (cost::DEFAULT_WATTS) ")" }
+                input id="gpu-watts" type="text" inputmode="decimal" name="gpu_watts" value=(rates.watts);
+                label for="price-kwh" { "Electricity price per kWh (empty = " (cost::DEFAULT_PRICE_KWH) ")" }
+                input id="price-kwh" type="text" inputmode="decimal" name="electricity_price_kwh" value=(rates.price_kwh);
+                button type="submit" class="primary" { "Save rates" }
+            }
+        }
         div class="card" {
             h2 { "Retention" }
             p class="hint" { "Database size: " (format!("{:.2} GB", db_bytes as f64 / 1e9))
@@ -367,6 +386,29 @@ pub async fn settings_page(State(st): State<AppState>) -> Response {
         }
     };
     Html(layout("Settings", "settings", body).into_string()).into_response()
+}
+
+#[derive(Deserialize)]
+pub struct CostForm {
+    gpu_watts: String,
+    electricity_price_kwh: String,
+}
+
+pub async fn save_cost(State(st): State<AppState>, Form(f): Form<CostForm>) -> Response {
+    let read = |s: &str, default: f64| match s.trim() {
+        "" => Some(default),
+        s => cost::parse_number(s).filter(|v| *v > 0.0),
+    };
+    let (Some(watts), Some(price_kwh)) =
+        (read(&f.gpu_watts, cost::DEFAULT_WATTS), read(&f.electricity_price_kwh, cost::DEFAULT_PRICE_KWH))
+    else {
+        return (axum::http::StatusCode::BAD_REQUEST, "GPU power and electricity price must be numbers above zero")
+            .into_response();
+    };
+    match cost::save_rates(&st.db, cost::Rates { watts, price_kwh }).await {
+        Ok(()) => Redirect::to("/admin/settings").into_response(),
+        Err(e) => err500(e),
+    }
 }
 
 #[derive(Deserialize)]
