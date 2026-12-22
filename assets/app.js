@@ -143,3 +143,31 @@
   wireAll();
   document.body.addEventListener('htmx:afterSwap', wireAll);
 })();
+
+// The live request log. htmx's own `every 2s` cannot skip hidden tabs here:
+// its trigger conditions need eval, which the Content-Security-Policy forbids.
+(function () {
+  var toggle = document.querySelector('[data-live-toggle]');
+  var error = document.querySelector('[data-live-error]');
+  if (!toggle || !error) return;
+  toggle.hidden = false;
+  var box = toggle.querySelector('input');
+  function isTable(e) { return e.target.matches && e.target.matches('[data-live]'); }
+
+  setInterval(function () {
+    var table = document.querySelector('[data-live]');
+    if (!table || !window.htmx || document.hidden || !box.checked) return;
+    if (table.classList.contains('htmx-request')) return;
+    // Replacing the rows would drop a selection someone is about to copy.
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed && table.contains(sel.anchorNode)) return;
+    window.htmx.trigger(table, 'poll');
+  }, 2000);
+
+  ['htmx:sendError', 'htmx:responseError', 'htmx:timeout'].forEach(function (name) {
+    document.addEventListener(name, function (e) { if (isTable(e)) error.hidden = false; });
+  });
+  document.addEventListener('htmx:beforeSwap', function (e) {
+    if (isTable(e) && e.detail.xhr.status < 400) error.hidden = true;
+  });
+})();

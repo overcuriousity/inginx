@@ -146,6 +146,11 @@ pub async fn require_session(
 ) -> Response {
     match session_state(&st.db, &headers).await {
         Some((_, true)) => next.run(req).await,
+        // htmx would follow a redirect and put the login page into whatever
+        // element asked; this moves the whole page there.
+        _ if headers.contains_key("hx-request") => {
+            (StatusCode::UNAUTHORIZED, [("HX-Redirect", "/admin/login")]).into_response()
+        }
         _ => Redirect::to("/admin/login").into_response(),
     }
 }

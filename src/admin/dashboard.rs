@@ -121,7 +121,7 @@ fn charts(stats_url: &str, bucket_secs: i64) -> Markup {
         }
         link rel="stylesheet" href="/admin/assets/uplot.min.css";
         script src="/admin/assets/uplot.iife.min.js" {}
-        script src="/admin/assets/dashboard.js" defer {}
+        script src=(super::pages::own_asset("dashboard.js")) defer {}
     }
 }
 

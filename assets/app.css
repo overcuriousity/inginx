@@ -269,6 +269,8 @@ table.grid td:last-child:has(button), table.grid td:last-child:has(form) { width
 }
 .filters label { margin: 0 0 0.25rem; }
 .filters input, .filters select { max-width: 11rem; }
+[data-live-toggle][hidden], [data-live-error][hidden] { display: none; }
+[data-live-error] { color: var(--color-warning); font-size: var(--text-sm); }
 
 .health-dot {
   display: inline-block; width: 8px; height: 8px; border-radius: 50%;

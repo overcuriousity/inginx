@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/route-maps/{id}/rows", post(routes::add_row))
         .route("/admin/route-rows/{id}/delete", post(routes::delete_row))
         .route("/admin/logs", get(logs::logs_page))
+        .route("/admin/logs/rows", get(logs::log_rows))
         .route("/admin/logs/{id}", get(logs::log_detail))
         .route("/admin/logs/{id}/download", get(logs::log_download))
         .route("/admin/tools", get(tools::tools_page))
@@ -864,5 +865,129 @@ mod tests {
         let (_, stats) = get_page(&app, "/admin/api/stats?range=24h", &cookie).await;
         let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
         assert!(stats["cost"].as_array().unwrap().iter().any(|v| v.as_f64().unwrap() > 0.19), "{stats}");
+    }
+
+    /// Logs a request straight into the database.
+    async fn log_request(st: &AppState, id: &str, status: u16, source: &'static str) {
+        use crate::logstore::tests::{chat_rec, log};
+        let empty = serde_json::json!({});
+        let rec = chat_rec(id, crate::db::now(), 1, status, empty.clone(), empty);
+        let gpu = crate::gpu::Measured {
+            prompt_ms: 100,
+            output_ms: 400,
+            unsplit_ms: 0,
+            first_token_ms: Some(80),
+            gen_ms: Some(500),
+        };
+        let usage = crate::metering::Usage { prompt_tokens: 10, completion_tokens: 20 };
+        log(&st.db, crate::logstore::LogRecord { usage, usage_source: source, gpu: Some(gpu), ..rec }).await;
+    }
+
+    /// The URL the live table polls, if it is live.
+    fn poll_url(html: &str) -> Option<String> {
+        let rest = html.split_once("hx-get=\"")?.1;
+        Some(rest.split_once('"')?.0.replace("&amp;", "&"))
+    }
+
+    #[tokio::test]
+    async fn live_rows_answer_only_when_changed() {
+        let (st, app, cookie) = logged_in().await;
+        log_request(&st, "01A", 200, "upstream").await;
+        let (_, page) = get_page(&app, "/admin/logs", &cookie).await;
+        let url = poll_url(&page).expect("the newest page is live");
+        assert_eq!(get_page(&app, &url, &cookie).await, (StatusCode::NO_CONTENT, String::new()));
+
+        log_request(&st, "01B", 200, "upstream").await;
+        let (status, rows) = get_page(&app, &url, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(rows.starts_with("<tbody"), "{rows}");
+        assert!(rows.find("/admin/logs/01B").unwrap() < rows.find("/admin/logs/01A").unwrap(), "{rows}");
+        let next = poll_url(&rows).unwrap();
+        assert_ne!(next, url);
+        assert_eq!(get_page(&app, &next, &cookie).await.0, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn live_rows_keep_filters() {
+        let (st, app, cookie) = logged_in().await;
+        let (_, page) = get_page(&app, "/admin/logs?status=5xx&model=m", &cookie).await;
+        let url = poll_url(&page).unwrap();
+        log_request(&st, "01A", 200, "upstream").await;
+        assert_eq!(get_page(&app, &url, &cookie).await.0, StatusCode::NO_CONTENT);
+        log_request(&st, "01B", 502, "upstream").await;
+        let (status, rows) = get_page(&app, &url, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(rows.contains("/admin/logs/01B") && !rows.contains("/admin/logs/01A"), "{rows}");
+    }
+
+    #[tokio::test]
+    async fn empty_filter_fields_mean_any() {
+        let (st, app, cookie) = logged_in().await;
+        log_request(&st, "01A", 200, "upstream").await;
+        log_request(&st, "01B", 502, "upstream").await;
+        // What the browser sends for a form with only the status chosen.
+        let (status, page) = get_page(&app, "/admin/logs?key=&model=&status=5xx&from=&to=", &cookie).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains("/admin/logs/01B") && !page.contains("/admin/logs/01A"), "{page}");
+        assert!(poll_url(&page).is_some());
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_open_ended_page_is_live() {
+        let (_, app, cookie) = logged_in().await;
+        for (query, live) in [("", true), ("?from=2026-01-01", true), ("?page=1", false), ("?to=2026-01-01", false)] {
+            let (_, page) = get_page(&app, &format!("/admin/logs{query}"), &cookie).await;
+            assert_eq!(poll_url(&page).is_some(), live, "{query}");
+            assert_eq!(page.contains("data-live-toggle"), live, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_session_redirects_htmx_as_a_whole() {
+        let (_, app, _) = logged_in().await;
+        let req = |htmx: bool| {
+            let mut b = axum::http::Request::builder().uri("/admin/logs/rows");
+            if htmx {
+                b = b.header("HX-Request", "true");
+            }
+            app.clone().oneshot(b.body(axum::body::Body::empty()).unwrap())
+        };
+        let r = req(true).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers()["HX-Redirect"], "/admin/login");
+        assert!(axum::body::to_bytes(r.into_body(), 1024).await.unwrap().is_empty());
+        let r = req(false).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/admin/login");
+    }
+
+    #[tokio::test]
+    async fn log_shows_speed_and_cost() {
+        let (st, app, cookie) = logged_in().await;
+        log_request(&st, "01A", 200, "upstream").await;
+        // 500 ms at 250 W and 0.37 per kWh.
+        let cost = ">0.000013<";
+        for path in ["/admin/logs", "/admin/logs/01A"] {
+            let (_, page) = get_page(&app, path, &cookie).await;
+            for want in ["40.0", "80 ms", cost] {
+                assert!(page.contains(want), "{path} lacks {want}: {page}");
+            }
+        }
+        let (_, detail) = get_page(&app, "/admin/logs/01A", &cookie).await;
+        assert!(detail.contains("input 100 ms") && detail.contains("output 400 ms"), "{detail}");
+
+        log_request(&st, "01B", 200, "estimated").await;
+        let (_, page) = get_page(&app, "/admin/logs/01B", &cookie).await;
+        assert!(page.contains(cost) && !page.contains("40.0"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn own_assets_are_linked_by_version() {
+        let (_, app, cookie) = logged_in().await;
+        let (_, page) = get_page(&app, "/admin", &cookie).await;
+        for file in ["app.css", "app.js", "dashboard.js"] {
+            let want = format!("/admin/assets/{file}?v={}\"", env!("CARGO_PKG_VERSION"));
+            assert!(page.contains(&want), "{want}");
+        }
     }
 }

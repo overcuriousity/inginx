@@ -88,10 +88,16 @@ pub fn head(title: &str) -> Markup {
             meta name="theme-color" content="#f8f6f1" media="(prefers-color-scheme: light)";
             meta name="theme-color" content="#0e1015" media="(prefers-color-scheme: dark)";
             link rel="stylesheet" href="/admin/assets/00-tokens.css";
-            link rel="stylesheet" href="/admin/assets/app.css";
-            script src="/admin/assets/app.js" defer {}
+            link rel="stylesheet" href=(own_asset("app.css"));
+            script src=(own_asset("app.js")) defer {}
         }
     }
+}
+
+/// Assets are cached for a day. The version in the URL makes an update load
+/// its own scripts and styles at once.
+pub fn own_asset(file: &str) -> String {
+    format!("/admin/assets/{file}?v={}", env!("CARGO_PKG_VERSION"))
 }
 
 pub fn layout(title: &str, active: &str, body: Markup) -> Markup {
