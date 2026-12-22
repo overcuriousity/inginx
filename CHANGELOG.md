@@ -8,10 +8,13 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 - llama-server's root routes (`/completion`, `/completions`, `/infill`, `/embedding`, `/embeddings`, `/rerank`, `/reranking`, `/tokenize`, `/detokenize`, `/apply-template`) and llama-swap's `/upstream/<model>/…` are served, with the same key checks, queue, logging and metering as `/v1`. With `admin_listen` set, the public listener serves them too.
 - Route mappings: named sets of `exposed path → backend path` rows, assigned per model on the new *Routes* page.
 - Manual models: more public names for a model the backend lists, each with its own route mapping.
-- llama-server's native token counts are used when a response has no `usage` object.
+- llama-server's native token counts are used when a response has no `usage` object. `/tokenize`, `/detokenize` and `/apply-template`, also below `/v1/` and `/upstream/<model>/`, are never estimated: without counts they are logged with zero usage and source `none`.
 
 ### Changed
-- A sync no longer deletes models the backend does not list, nor their key grants. It suspends them: hidden from clients and `404 model_not_found`, active again when listed. Models are also suspended while the backend's `/models` request fails, and when it lists none. A backend with a suspended model is asked again every 30 s. Duplicate synced entries are still removed.
+- A sync no longer deletes models the backend does not list, nor their key grants. It suspends them: hidden from clients and `404 model_not_found`, active again when listed. Models are also suspended when the backend's `/models` request fails twice in a row, until it succeeds, and when it lists none. A backend with a suspended model or a failed sync is asked again every 30 s. Duplicate synced entries are still removed.
+- A synced model that its backend no longer lists moves to another backend that lists it, with its alias, key grants and mapping.
+- Backends are synced at the same time instead of one after another, and never twice at once.
+- A restricted key that leaves `model` out must have exactly one model, counting suspended ones. If that one is suspended, the `404 model_not_found` says that none of the key's models is available now.
 - The model list moved from *Backends* to *Routes*.
 - `stream_options.include_usage` is injected only on `/v1/…` paths.
 
@@ -20,6 +23,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ### Security
 - A key limited to certain models that sends `model` in the query string now gets `400 invalid_query`, on `/v1` routes too: some backends route by it, past the model the key was checked for.
+- A key limited to certain models gets `404 model_not_found` on `/upstream/<model>/…` when the backend also lists a model whose name is a leading part of that model's name (`org` and `org/m`): llama-swap may take the request for the other model.
 - A route mapping row pointing at `/upstream/*`, `/*` or a control route such as `/unload` lets a restricted key past its models. inginx does not refuse such rows.
 - A backend URL should end in `/v1`. Without it, `/v1/unload` reaches the backend's own `/unload`.
 

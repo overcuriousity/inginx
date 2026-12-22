@@ -19,9 +19,10 @@ the common single-operator case:
   (SHA-256); the plaintext is shown exactly once.
 - **Scoped keys reach their models and nothing else.** A key limited to
   certain models can't reach the default backend by leaving `model` out or
-  by calling an unknown path. A key that reaches exactly one model
+  by calling an unknown path. A key with exactly one model
   may leave `model` out, and its requests go to that model. A key with
-  several models must name one, as with OpenAI (`400 missing_model`).
+  several models must name one, as with OpenAI (`400 missing_model`), also
+  while some of them are [suspended](#suspended-models).
 - **Auth that never waits on the log.** Keys, grants and models are served
   from memory; a revoke, rotate or grant change applies from the next
   request. If a change can't be loaded, API requests get
@@ -35,7 +36,9 @@ the common single-operator case:
   OpenAI stream, you get exact token counts. Without a `usage` object,
   llama-server's native counts are read (`tokens_evaluated` /
   `tokens_predicted`, or `timings`). Fallback: a bundled Qwen3 tokenizer
-  estimate (each request is marked `upstream` or `estimated`).
+  estimate (each request is marked `upstream` or `estimated`). `/tokenize`,
+  `/detokenize` and `/apply-template` run no model, so they count as zero
+  unless the backend reports something.
 - **Every response names its log row.** API responses carry
   `x-request-id`, the id of the request's log row; open it at
   `/admin/logs/<id>`. The backend receives the same id. A client's own
@@ -157,8 +160,8 @@ the database.
   half of a model swapper's behaviour: a 502/503 that means "still starting"
   is retried once, before any byte has reached the client.
 - Each enabled backend's model list is synced from its `/models` at startup
-  and every `model_sync_interval_secs`, one backend at a time — a single small
-  GET, which llama-swap and llama.cpp answer without loading a model. The
+  and every `model_sync_interval_secs`, all backends at once — a single small
+  GET each, which llama-swap and llama.cpp answer without loading a model. The
   *Sync from /models* button on *Backends* runs one at once. What a sync does
   with models that are gone is under [Suspended models](#suspended-models).
 - The model name is translated in both directions: requests are rewritten to
@@ -198,6 +201,11 @@ key may not name it in the query string (`400 invalid_query`). On
 the response then pass through unchanged, so a key that has a model can use
 everything that model's own server offers below this path.
 
+If several aliases fit the path, such as `org` and `org/m`, the longest one
+the key may use is taken. If the backend itself lists both `org` and `org/m`,
+llama-swap may read a path for `org/m` as one for `org`, so a restricted key
+gets `404 model_not_found` there; the other routes still work.
+
 ### Route mappings
 
 A mapping is a named set of rows `exposed path → backend path`. Create it
@@ -219,7 +227,11 @@ Clients keep calling `/v1/systemone`; for that model the request goes to
 - `{model}` in the backend path becomes the backend's model name.
 - The most specific row wins. Mapping rows come before the built-in routes.
 - Only paths change. Bodies are not converted, and the query string is kept.
-- `/admin`, `/v1/models` and `/*` cannot be exposed.
+- `/admin`, `/v1/models` and `/*` cannot be exposed. Write non-ASCII
+  characters in an exposed path percent-encoded, as clients send them.
+- A mapped path outside `/v1` needs a body that names the model, so it does
+  not work for GET. Use `/upstream/<model>/…` there, such as
+  `GET /upstream/<model>/props`.
 - A mapping applies only when the model is known. Without a `model`, a key
   for all models reaches the default backend on built-in routes, and gets
   `400 missing_model` on a path only a mapping exposes.
@@ -235,17 +247,24 @@ backend model (from the list the backend gave at its last sync), and
 optionally a route mapping. Several entries may point at one backend model,
 for example with different mappings. Sync never creates or deletes them.
 A model the backend does not list, such as a llama-swap `unlisted` one,
-cannot be added.
+cannot be added. An entry added while the backend's models are suspended as
+unreachable starts suspended too.
 
 ## Suspended models
 
-A model is suspended when its backend no longer lists it, or when the
-backend's `/models` request fails. Clients don't see it: it is gone from
+A model is suspended when its backend answers and no longer lists it, or when
+the backend's `/models` request fails twice in a row. One failure is only
+shown on *Backends*. Clients don't see a suspended model: it is gone from
 `/v1/models`, and requests for it get `404 model_not_found`. *Routes* shows
 it with the reason. Alias, key grants and mapping are kept, and it is active
 again as soon as a sync finds it.
 
-A backend with a suspended model is asked again every 30 s. With
+If another backend lists a model that its own backend no longer does, the
+entry moves there with alias, grants and mapping. This applies to synced
+entries that kept the backend's name as their alias, and not while the old
+backend is merely unreachable.
+
+A backend with a suspended model or a failed sync is asked again every 30 s. With
 `model_sync_interval_secs = 0` there is no automatic sync at all; use *Sync
 from /models*. Delete a suspended model on *Routes* if it is not coming back.
 
