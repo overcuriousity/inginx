@@ -4,6 +4,28 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- llama-server's root routes (`/completion`, `/completions`, `/infill`, `/embedding`, `/embeddings`, `/rerank`, `/reranking`, `/tokenize`, `/detokenize`, `/apply-template`) and llama-swap's `/upstream/<model>/…` are served, with the same key checks, queue, logging and metering as `/v1`. With `admin_listen` set, the public listener serves them too.
+- Route mappings: named sets of `exposed path → backend path` rows, assigned per model on the new *Routes* page.
+- Manual models: more public names for a model the backend lists, each with its own route mapping.
+- llama-server's native token counts are used when a response has no `usage` object. `/tokenize`, `/detokenize` and `/apply-template`, also below `/v1/` and `/upstream/<model>/`, are never estimated: without counts they are logged with zero usage and source `none`.
+
+### Changed
+- A sync no longer deletes models the backend does not list, nor their key grants. It suspends them: hidden from clients and `404 model_not_found`, active again when listed. Models are also suspended when the backend's `/models` request fails twice in a row, until it succeeds, and when it lists none. A backend with a suspended model or a failed sync is asked again every 30 s. Duplicate synced entries are still removed.
+- A synced model that its backend no longer lists moves to another backend that lists it, with its alias, key grants and mapping.
+- Backends are synced at the same time instead of one after another, and never twice at once.
+- A restricted key that leaves `model` out must have exactly one model, counting suspended ones. If that one is suspended, the `404 model_not_found` says that none of the key's models is available now.
+- The model list moved from *Backends* to *Routes*.
+- `stream_options.include_usage` is injected only on `/v1/…` paths.
+
+### Removed
+- Per-model voice maps and upstream paths. They are dropped without conversion. To recreate an upstream path, add a route mapping with the client's path (such as `/v1/audio/transcriptions`) as the exposed path and assign it to the model. The backend path now starts at the backend URL without `/v1`, so `/inference` becomes `/v1/inference`; `{path}` becomes `*`, as in `/v1/*` → `/v1/models/{model}/*`.
+
+### Security
+- A key limited to certain models that sends `model` in the query string now gets `400 invalid_query`, on `/v1` routes too: some backends route by it, past the model the key was checked for.
+- A key limited to certain models gets `404 model_not_found` on `/upstream/<model>/…` when the backend also lists a model whose name is a leading part of that model's name (`org` and `org/m`): llama-swap may take the request for the other model.
+- Clients cannot reach llama-swap's control routes (`/unload`, `/running`, `/logs`, `/ui`, `/metrics`, its `/api/…` routes) or, through `/upstream/`, another model than the one checked, unless a route mapping row spells that path out; the `*` of a row never leads there. Before, `/v1/unload` reached `/unload` on a backend whose URL was stored without `/v1`.
+
 ## [2026.12.1] - 2026-12-21
 
 ### Security

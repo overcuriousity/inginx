@@ -6,13 +6,24 @@ pub struct Usage {
     pub completion_tokens: u32,
 }
 
-fn usage_from_value(v: &Value) -> Option<Usage> {
-    let u = v.get("usage")?;
-    if !u.is_object() {
-        return None;
-    }
+/// The OpenAI-style `usage` object.
+fn usage_from_object(u: &Value) -> Option<Usage> {
     let prompt = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64);
     let completion = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
+    usage_from_counts(prompt, completion)
+}
+
+/// llama-server's native counts. The top-level pair comes first: `prompt_n`
+/// leaves out prompt tokens served from the cache.
+fn usage_from_native(v: &Value) -> Option<Usage> {
+    let count = |o: &Value, key: &str| o.get(key).and_then(Value::as_u64);
+    usage_from_counts(count(v, "tokens_evaluated"), count(v, "tokens_predicted")).or_else(|| {
+        let t = v.get("timings")?;
+        usage_from_counts(count(t, "prompt_n"), count(t, "predicted_n"))
+    })
+}
+
+fn usage_from_counts(prompt: Option<u64>, completion: Option<u64>) -> Option<Usage> {
     if prompt.is_none() && completion.is_none() {
         return None;
     }
@@ -21,12 +32,17 @@ fn usage_from_value(v: &Value) -> Option<Usage> {
 
 pub fn extract_usage_json(body: &[u8]) -> Option<Usage> {
     let v: Value = serde_json::from_slice(body).ok()?;
-    usage_from_value(&v)
+    match v.get("usage").filter(|u| u.is_object()) {
+        Some(u) => usage_from_object(u),
+        None => usage_from_native(&v),
+    }
 }
 
 /// Scans SSE `data:` payloads from the end for a chunk carrying `usage`.
+/// Without one anywhere, the last chunk with native counts is used.
 pub fn extract_usage_sse(raw: &[u8]) -> Option<Usage> {
     let text = std::str::from_utf8(raw).ok()?;
+    let mut native = None;
     for line in text.lines().rev() {
         let Some(payload) = line.strip_prefix("data:") else {
             continue;
@@ -36,12 +52,17 @@ pub fn extract_usage_sse(raw: &[u8]) -> Option<Usage> {
             continue;
         }
         if let Ok(v) = serde_json::from_str::<Value>(payload) {
-            if let Some(u) = usage_from_value(&v) {
-                return Some(u);
+            match v.get("usage").filter(|u| u.is_object()) {
+                Some(u) => {
+                    if let Some(u) = usage_from_object(u) {
+                        return Some(u);
+                    }
+                }
+                None => native = native.or_else(|| usage_from_native(&v)),
             }
         }
     }
-    None
+    native
 }
 
 /// Rewrites `model` to the upstream name and, for streaming requests, injects
@@ -258,5 +279,40 @@ mod tests {
         let (out, injected) = prepare_upstream_body(b, Some("x"));
         assert_eq!(out, b.to_vec());
         assert!(!injected);
+    }
+
+    fn counts(u: Option<Usage>) -> Option<(u32, u32)> {
+        u.map(|u| (u.prompt_tokens, u.completion_tokens))
+    }
+
+    #[test]
+    fn usage_from_native_completion() {
+        let b = br#"{"content":"x","tokens_evaluated":12,"tokens_predicted":5}"#;
+        assert_eq!(counts(extract_usage_json(b)), Some((12, 5)));
+    }
+
+    #[test]
+    fn usage_from_native_timings() {
+        let b = br#"{"timings":{"prompt_n":7,"predicted_n":3}}"#;
+        assert_eq!(counts(extract_usage_json(b)), Some((7, 3)));
+    }
+
+    #[test]
+    fn usage_object_wins_over_native() {
+        let b = br#"{"usage":{"prompt_tokens":1,"completion_tokens":2},"tokens_evaluated":12,"tokens_predicted":5}"#;
+        assert_eq!(counts(extract_usage_json(b)), Some((1, 2)));
+    }
+
+    #[test]
+    fn native_usage_from_last_sse_event() {
+        let raw =
+            b"data: {\"content\":\"a\"}\n\ndata: {\"stop\":true,\"tokens_evaluated\":4,\"tokens_predicted\":9}\n\n";
+        assert_eq!(counts(extract_usage_sse(raw)), Some((4, 9)));
+    }
+
+    #[test]
+    fn earlier_sse_usage_wins_over_later_native_counts() {
+        let raw = b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: {\"tokens_evaluated\":4,\"tokens_predicted\":9}\n\ndata: [DONE]\n\n";
+        assert_eq!(counts(extract_usage_sse(raw)), Some((1, 2)));
     }
 }

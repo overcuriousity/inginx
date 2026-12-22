@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use inginx::{db::Db, keys, logstore, proxy, registry};
+use inginx::{db::Db, keys, logstore, proxy, registry, routes};
 use std::net::SocketAddr;
 
 async fn spawn_app(app: axum::Router) -> SocketAddr {
@@ -98,14 +98,6 @@ async fn spawn_mock_upstream() -> SocketAddr {
                 move || async move { hits.load(std::sync::atomic::Ordering::SeqCst).to_string() }
             }),
         )
-        // A backend that speaks the OpenAI body at a path of its own.
-        .route(
-            "/inference",
-            post(|body: axum::body::Bytes| async move {
-                let seen = String::from_utf8_lossy(&body).contains("m-upstream");
-                Json(serde_json::json!({"text":"custom path", "model_rewritten": seen}))
-            }),
-        )
         // One chunk, then silence: a stream that stalls mid-flight.
         .route(
             "/stall",
@@ -133,18 +125,6 @@ async fn spawn_mock_upstream() -> SocketAddr {
                     axum::http::StatusCode::BAD_GATEWAY,
                     "unable to start process: process was already starting but wound up in state stopped",
                 )
-            }),
-        )
-        // Echoes the body back so a test can see what inginx forwarded.
-        // Echoes what it received. The model is reported under a second name
-        // as well, because the response's own `model` is mapped back to the
-        // alias on the way out.
-        .route(
-            "/audio/speech-echo",
-            post(|axum::Json(b): axum::Json<serde_json::Value>| async move {
-                let mut out = b.clone();
-                out["model_seen"] = b["model"].clone();
-                Json(out)
             }),
         )
         // Reports the model it was asked for, the way llama-swap would fail
@@ -589,26 +569,6 @@ async fn plain_text_upstream_error_is_reshaped_for_the_client() {
 }
 
 #[tokio::test]
-async fn voice_map_rewrites_the_forwarded_request() {
-    let ctx = setup().await;
-    registry::set_model_voice_map(&ctx.db, 1, Some(r#"{"alloy":"af_alloy"}"#.to_string())).await.unwrap();
-    let resp = reqwest::Client::new()
-        .post(format!("http://{}/v1/audio/speech-echo", ctx.inginx))
-        .bearer_auth(&ctx.key)
-        .json(&serde_json::json!({"model":"m","input":"hi","voice":"alloy"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(resp.status(), 200);
-    let echoed: serde_json::Value = resp.json().await.unwrap();
-    assert_eq!(echoed["voice"], "af_alloy");
-    // The backend was asked for its own model name...
-    assert_eq!(echoed["model_seen"], "m-upstream");
-    // ...and the client is answered with the alias it used.
-    assert_eq!(echoed["model"], "m");
-}
-
-#[tokio::test]
 async fn audio_upload_is_not_token_counted() {
     let ctx = setup().await;
     let form = reqwest::multipart::Form::new().text("model", "m").part(
@@ -853,25 +813,6 @@ async fn the_client_never_sees_the_backends_model_name() {
     assert!(logged_upstream, "the log is the record of what the backend actually said");
 }
 
-#[tokio::test]
-async fn a_model_can_be_pointed_at_its_own_upstream_path() {
-    // whisper.cpp on /inference: OpenAI body, non-OpenAI path.
-    let ctx = setup().await;
-    registry::set_model_upstream_path(&ctx.db, 1, Some("/inference".into())).await.unwrap();
-    let v: serde_json::Value = reqwest::Client::new()
-        .post(format!("http://{}/v1/audio/transcriptions", ctx.inginx))
-        .bearer_auth(&ctx.key)
-        .json(&serde_json::json!({"model":"m"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(v["text"], "custom path");
-    assert_eq!(v["model_rewritten"], true, "the alias is still translated");
-}
-
 /// OpenAI Decisions format: routed by `model` alias like any OpenAI body,
 /// metered from the upstream `usage.input_tokens`.
 #[tokio::test]
@@ -1092,18 +1033,32 @@ async fn omitted_model_streams_under_the_alias() {
 }
 
 /// Sends a request line exactly as written: an HTTP client would resolve the
-/// dot segments before they left the machine.
-async fn raw_post(addr: SocketAddr, path: &str, key: &str, body: &str) -> u16 {
+/// dot segments before they left the machine. Returns the status and the JSON
+/// body, null if it is not JSON.
+async fn raw_request(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    key: Option<&str>,
+    body: &str,
+) -> (u16, serde_json::Value) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let auth = key.map(|k| format!("Authorization: Bearer {k}\r\n")).unwrap_or_default();
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer {key}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "{method} {path} HTTP/1.1\r\nHost: x\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     s.write_all(req.as_bytes()).await.unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).await.unwrap();
-    out.split_whitespace().nth(1).unwrap().parse().unwrap()
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    let status = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    (status, serde_json::from_str(body).unwrap_or_default())
+}
+
+async fn raw_post(addr: SocketAddr, path: &str, key: &str, body: &str) -> u16 {
+    raw_request(addr, "POST", path, Some(key), body).await.0
 }
 
 /// A backend whose base URL has a path, as the README's `http://host/v1`
@@ -1628,4 +1583,614 @@ async fn queue_timeout_is_503_and_logged() {
 async fn row_status(db: &Db, id: &str) -> i64 {
     let id = id.to_string();
     db.call(move |c| Ok(c.query_row("SELECT status FROM requests WHERE id = ?1", [id], |r| r.get(0))?)).await.unwrap()
+}
+
+/// What the recording backend was asked for.
+#[derive(Clone, Debug)]
+struct Hit {
+    method: String,
+    uri: String,
+    body: String,
+}
+
+impl Hit {
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+
+/// llama-server's native stream: no `usage`, counts in the last event.
+const NATIVE_SSE: &str = concat!(
+    "data: {\"model\":\"m-upstream\",\"content\":\"Hi\",\"stop\":false}\n\n",
+    "data: {\"model\":\"m-upstream\",\"content\":\"\",\"stop\":true,\"tokens_evaluated\":7,\"tokens_predicted\":2}\n\n",
+);
+
+/// A backend that answers every path and records what it was asked. Only
+/// `/v1/models` is left out of the record: that is the sync, not a client.
+#[derive(Clone)]
+struct Recorder {
+    hits: std::sync::Arc<std::sync::Mutex<Vec<Hit>>>,
+    /// What `/v1/models` lists; `None` answers 500.
+    listed: std::sync::Arc<std::sync::Mutex<Option<Vec<&'static str>>>>,
+}
+
+impl Recorder {
+    async fn answer(self, method: axum::http::Method, uri: axum::http::Uri, body: String) -> axum::response::Response {
+        use axum::response::IntoResponse;
+        if uri.path() == "/v1/models" {
+            return match &*self.listed.lock().unwrap() {
+                Some(ids) => {
+                    let data: Vec<_> = ids.iter().map(|id| serde_json::json!({"id": id})).collect();
+                    axum::Json(serde_json::json!({"data": data})).into_response()
+                }
+                None => axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+            };
+        }
+        let stream = body.contains("\"stream\":true");
+        let uncounted = body.contains("\"uncounted\":true");
+        self.hits.lock().unwrap().push(Hit { method: method.to_string(), uri: uri.to_string(), body });
+        if stream {
+            let events = if uncounted { "data: {\"tokens\":[1,2]}\n\n" } else { NATIVE_SSE };
+            return ([("content-type", "text/event-stream")], events).into_response();
+        }
+        if uncounted {
+            return axum::Json(serde_json::json!({"tokens": [1, 2]})).into_response();
+        }
+        axum::Json(serde_json::json!({
+            "model": "m-upstream",
+            "usage": {"prompt_tokens": 5, "completion_tokens": 1}
+        }))
+        .into_response()
+    }
+
+    /// The requests since the last call.
+    fn take(&self) -> Vec<Hit> {
+        std::mem::take(&mut *self.hits.lock().unwrap())
+    }
+
+    /// The one request since the last call.
+    fn one(&self) -> Hit {
+        let hits = self.take();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        hits[0].clone()
+    }
+}
+
+const WHISPER: &str = "openai/whisper";
+
+/// Models `m`, `other` and `openai/whisper` on a recording backend registered
+/// with a `/v1` base URL. Only `m` uses the route mapping.
+async fn setup_routes(merged: bool, tweak: impl FnOnce(&mut proxy::AppState)) -> (Ctx, Recorder) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::open(&dir.path().join("t.db")).unwrap();
+    std::mem::forget(dir);
+    let backend = Recorder {
+        hits: Default::default(),
+        listed: std::sync::Arc::new(std::sync::Mutex::new(Some(vec![
+            "m-upstream",
+            "other-upstream",
+            "org/whisper:q4",
+        ]))),
+    };
+    let rec = backend.clone();
+    let upstream =
+        spawn_app(axum::Router::new().fallback(move |method, uri, body| rec.answer(method, uri, body))).await;
+    let b = registry::add_backend(&db, "rec", &format!("http://{upstream}/v1"), None, true).await.unwrap();
+    let m = registry::add_model(&db, b, "m-upstream", "m").await.unwrap();
+    registry::add_model(&db, b, "other-upstream", "other").await.unwrap();
+    registry::add_model(&db, b, "org/whisper:q4", WHISPER).await.unwrap();
+    let map = routes::create_map(&db, "map").await.unwrap();
+    for (exposed, path) in [
+        ("/v1/systemone", "/systemone"),
+        ("/sys1", "/systemone"),
+        ("/api/*", "/x/*"),
+        ("/upstream/m/chat", "/v1/chat/completions"),
+    ] {
+        routes::add_row(&db, map, exposed, path).await.unwrap();
+    }
+    registry::set_model_route_map(&db, m, Some(map)).await.unwrap();
+    let key = keys::create(&db, "test", true, &[], None).await.unwrap();
+    let mut state = proxy::AppState::for_test(db.clone(), logstore::spawn_writer(db.clone()), reqwest::Client::new());
+    tweak(&mut state);
+    let mut app = proxy::router(state.clone());
+    if merged {
+        app = app.merge(inginx::admin::router(state));
+    }
+    let inginx = spawn_app(app).await;
+    (Ctx { db, inginx, key }, backend)
+}
+
+/// Asserts the status and, for a refusal, the error code ("" to skip it).
+async fn expect(ctx: &Ctx, method: &str, path: &str, key: Option<&str>, body: &str, status: u16, code: &str) {
+    let (got, v) = raw_request(ctx.inginx, method, path, key, body).await;
+    assert_eq!(got, status, "{method} {path} {body}: {v}");
+    if !code.is_empty() {
+        assert_eq!(v["error"]["code"], code, "{method} {path} {body}: {v}");
+    }
+}
+
+/// Endpoint, model, prompt tokens, completion tokens and usage source.
+async fn usage_rows(db: &Db, n: i64) -> Vec<(String, String, i64, i64, String)> {
+    wait_for_rows(db, n).await;
+    db.call(|c| {
+        let mut stmt = c.prepare(
+            "SELECT endpoint, model, prompt_tokens, completion_tokens, usage_source FROM requests ORDER BY endpoint",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn root_routes_reach_backend_root() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    // Spelled out rather than taken from the code under test.
+    for path in [
+        "/completion",
+        "/completions",
+        "/infill",
+        "/embedding",
+        "/embeddings",
+        "/rerank",
+        "/reranking",
+        "/tokenize",
+        "/detokenize",
+        "/apply-template",
+    ] {
+        expect(&ctx, "POST", path, Some(&ctx.key), r#"{"model":"m","content":"x"}"#, 200, "").await;
+        let hit = backend.one();
+        assert_eq!(hit.uri, path);
+        assert_eq!(hit.json(), serde_json::json!({"model": "m-upstream", "content": "x"}));
+    }
+
+    // Native routes do not know `stream_options`; `/v1` still gets it.
+    for (path, injected) in [("/infill", false), ("/v1/chat/completions", true)] {
+        expect(&ctx, "POST", path, Some(&ctx.key), r#"{"model":"m","stream":true}"#, 200, "").await;
+        assert_eq!(backend.one().json().get("stream_options").is_some(), injected, "{path}");
+    }
+}
+
+#[tokio::test]
+async fn upstream_route_by_path() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let scoped = scoped_key(&ctx, &["m"]).await;
+    for key in [&ctx.key, &scoped] {
+        expect(&ctx, "GET", "/upstream/m/props?a=b", Some(key), "", 200, "").await;
+        let hit = backend.one();
+        assert_eq!((hit.method.as_str(), hit.uri.as_str()), ("GET", "/upstream/m-upstream/props?a=b"));
+    }
+    expect(&ctx, "DELETE", "/upstream/m/slots/1", Some(&scoped), "", 200, "").await;
+    assert_eq!(backend.one().method, "DELETE");
+
+    // The body goes through byte for byte.
+    let body = r#"{ "model": "m",  "stream":true }"#;
+    expect(&ctx, "POST", "/upstream/m/v1/chat/completions", Some(&scoped), body, 200, "").await;
+    let hit = backend.one();
+    assert_eq!(hit.uri, "/upstream/m-upstream/v1/chat/completions");
+    assert_eq!(hit.body, body);
+
+    // An alias is matched by whole segments.
+    expect(&ctx, "GET", "/upstream/mm/props", Some(&ctx.key), "", 404, "model_not_found").await;
+    let without_m = scoped_key(&ctx, &["other"]).await;
+    expect(&ctx, "GET", "/upstream/m/props", Some(&without_m), "", 404, "model_not_found").await;
+    assert!(backend.take().is_empty());
+}
+
+#[tokio::test]
+async fn upstream_alias_may_contain_a_slash() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let scoped = scoped_key(&ctx, &[WHISPER]).await;
+    for key in [&ctx.key, &scoped] {
+        expect(&ctx, "GET", "/upstream/openai/whisper/props", Some(key), "", 200, "").await;
+        assert_eq!(backend.one().uri, "/upstream/org/whisper:q4/props");
+    }
+
+    // The longest alias the key may use wins.
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::add_model(&ctx.db, b, "short-upstream", "openai").await.unwrap();
+    for key in [&ctx.key, &scoped] {
+        expect(&ctx, "GET", "/upstream/openai/whisper/props", Some(key), "", 200, "").await;
+        assert_eq!(backend.one().uri, "/upstream/org/whisper:q4/props");
+    }
+    expect(&ctx, "GET", "/upstream/openai/props", Some(&ctx.key), "", 200, "").await;
+    assert_eq!(backend.one().uri, "/upstream/short-upstream/props");
+    expect(&ctx, "GET", "/upstream/openai/props", Some(&scoped), "", 404, "model_not_found").await;
+    assert!(backend.take().is_empty());
+}
+
+/// llama-swap may read `/upstream/org/whisper:q4/...` as a request to `org`.
+#[tokio::test]
+async fn a_scoped_key_gets_no_ambiguous_upstream_path() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    let scoped = scoped_key(&ctx, &[WHISPER]).await;
+    let map = routes::create_map(&ctx.db, "whisper").await.unwrap();
+    routes::add_row(&ctx.db, map, "/whisper-props", "/upstream/{model}/props").await.unwrap();
+    let whisper = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == WHISPER).unwrap();
+    registry::set_model_route_map(&ctx.db, whisper.id, Some(map)).await.unwrap();
+    let body = format!(r#"{{"model":"{WHISPER}"}}"#);
+    let paths = ["/upstream/openai/whisper/props", "/whisper-props"];
+
+    for (listed, status, code) in [
+        (vec!["m-upstream", "org/whisper:q4"], 200, ""),
+        (vec!["m-upstream", "org/whisper:q4", "org"], 404, "model_not_found"),
+    ] {
+        *backend.listed.lock().unwrap() = Some(listed);
+        registry::sync_models(&ctx.db, b).await.unwrap();
+        for path in paths {
+            expect(&ctx, "POST", path, Some(&scoped), &body, status, code).await;
+            assert_eq!(backend.take().len(), usize::from(status == 200), "{path}");
+        }
+    }
+    // Elsewhere the body names the model, and an all-models key may use either.
+    expect(&ctx, "POST", "/infill", Some(&scoped), &body, 200, "").await;
+    expect(&ctx, "POST", paths[0], Some(&ctx.key), &body, 200, "").await;
+}
+
+#[tokio::test]
+async fn mapping_applies_to_its_model_only() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let key = Some(ctx.key.as_str());
+    for (path, model, seen) in [
+        ("/v1/systemone?x=1", "m", "/systemone?x=1"),
+        ("/v1/systemone?x=1", "other", "/v1/systemone?x=1"),
+        ("/sys1", "m", "/systemone"),
+        ("/api/a/b?x=1", "m", "/x/a/b?x=1"),
+    ] {
+        expect(&ctx, "POST", path, key, &format!(r#"{{"model":"{model}"}}"#), 200, "").await;
+        let hit = backend.one();
+        assert_eq!(hit.uri, seen, "{path} {model}");
+        assert_eq!(hit.json()["model"], format!("{model}-upstream"));
+    }
+    // Without a model a /v1 path goes to the default backend unmapped.
+    expect(&ctx, "POST", "/v1/systemone", key, "{}", 200, "").await;
+    assert_eq!(backend.one().uri, "/v1/systemone");
+
+    expect(&ctx, "POST", "/sys1", key, r#"{"model":"other"}"#, 404, "model_not_found").await;
+    expect(&ctx, "POST", "/sys1", key, "{}", 400, "missing_model").await;
+    expect(&ctx, "POST", "/sys1", key, "", 400, "missing_model").await;
+    assert!(backend.take().is_empty());
+}
+
+#[tokio::test]
+async fn one_backend_model_under_two_names_keeps_routes_and_grants_apart() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::sync_models(&ctx.db, b).await.unwrap();
+    registry::add_manual_model(&ctx.db, b, "m-upstream", "plain", None).await.unwrap();
+    let (m, plain) = (scoped_key(&ctx, &["m"]).await, scoped_key(&ctx, &["plain"]).await);
+
+    expect(&ctx, "POST", "/infill", Some(&plain), r#"{"model":"plain"}"#, 200, "").await;
+    assert_eq!(backend.one().json()["model"], "m-upstream");
+    expect(&ctx, "POST", "/sys1", Some(&plain), r#"{"model":"plain"}"#, 404, "model_not_found").await;
+    expect(&ctx, "POST", "/infill", Some(&plain), r#"{"model":"m"}"#, 404, "model_not_found").await;
+    expect(&ctx, "POST", "/infill", Some(&m), r#"{"model":"plain"}"#, 404, "model_not_found").await;
+    assert!(backend.take().is_empty());
+}
+
+#[tokio::test]
+async fn control_routes_unreachable() {
+    for merged in [false, true] {
+        let (ctx, backend) = setup_routes(merged, |_| {}).await;
+        for path in [
+            "/unload",
+            "/running",
+            "/health",
+            "/logs",
+            "/ui",
+            "/metrics",
+            "/props",
+            "/%75nload",
+            "//unload",
+            "/infill/../unload",
+        ] {
+            for method in ["GET", "POST"] {
+                expect(&ctx, method, path, Some(&ctx.key), r#"{"model":"m"}"#, 404, "not_found").await;
+            }
+        }
+        assert!(backend.take().is_empty());
+    }
+}
+
+/// Broad `*` rows, and a backend URL without `/v1`.
+#[tokio::test]
+async fn mappings_and_bare_urls_cannot_pass_a_keys_models() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let scoped = scoped_key(&ctx, &["m"]).await;
+    let map = routes::list_maps(&ctx.db).await.unwrap()[0].id;
+    for (exposed, path) in [("/raw/*", "/*"), ("/up/*", "/upstream/*"), ("/stop", "/unload")] {
+        routes::add_row(&ctx.db, map, exposed, path).await.unwrap();
+    }
+    // Spelled out by the operator, for the mapping's own model only.
+    expect(&ctx, "POST", "/stop", Some(&scoped), r#"{"model":"m"}"#, 200, "").await;
+    assert_eq!(backend.one().uri, "/unload");
+    expect(&ctx, "POST", "/stop", Some(&ctx.key), r#"{"model":"other"}"#, 404, "model_not_found").await;
+    for key in [&scoped, &ctx.key] {
+        for path in ["/raw/unload", "/raw//unload", "/raw/api/models/unload", "/up/other-upstream/props"] {
+            expect(&ctx, "POST", path, Some(key), r#"{"model":"m"}"#, 404, "not_found").await;
+        }
+    }
+    ctx.db.call(|c| Ok(c.execute("UPDATE backends SET base_url = replace(base_url, '/v1', '')", [])?)).await.unwrap();
+    for path in ["/v1/unload", "/v1/upstream/other-upstream/props"] {
+        expect(&ctx, "POST", path, Some(&scoped), r#"{"model":"m"}"#, 404, "not_found").await;
+    }
+    assert!(backend.take().is_empty());
+}
+
+#[tokio::test]
+async fn unknown_root_path_is_404_and_not_throttled() {
+    for merged in [false, true] {
+        let (ctx, backend) = setup_routes(merged, |_| {}).await;
+        // More than the 20 failures that lock an address out.
+        for _ in 0..30 {
+            expect(&ctx, "GET", "/favicon.ico", None, "", 404, "").await;
+        }
+        assert!(backend.take().is_empty());
+        expect(&ctx, "POST", "/infill", Some(&ctx.key), r#"{"model":"m"}"#, 200, "").await;
+        expect(&ctx, "POST", "/sys1", Some(&ctx.key), r#"{"model":"m"}"#, 200, "").await;
+        expect(&ctx, "GET", "/admin/login", None, "", if merged { 200 } else { 404 }, "").await;
+    }
+}
+
+#[tokio::test]
+async fn every_route_family_needs_a_key() {
+    for merged in [false, true] {
+        // Out of the way of the lockout, which would answer 429.
+        let (ctx, backend) = setup_routes(merged, |st| {
+            st.api_throttle =
+                std::sync::Arc::new(inginx::ratelimit::LoginThrottle::new(1000, std::time::Duration::from_secs(60)));
+            st.max_body_bytes = 1000;
+        })
+        .await;
+        let big = format!(r#"{{"model":"m","x":"{}"}}"#, "y".repeat(2000));
+        let mut paths = routes::BUILTIN_ROOT.to_vec();
+        paths.extend([
+            "/upstream/m/props",
+            "/upstream/ghost/props",
+            "/upstream/m/chat",
+            "/upstream/%2e%2e/unload",
+            "/v1/systemone",
+            "/sys1",
+            "/api/a",
+        ]);
+        for path in paths {
+            for key in [None, Some("igx_wrong")] {
+                // An oversized body is not even looked at.
+                for body in ["", r#"{"model":"m"}"#, &big] {
+                    expect(&ctx, "POST", path, key, body, 401, "invalid_api_key").await;
+                }
+                expect(&ctx, "GET", path, key, "", 401, "invalid_api_key").await;
+            }
+        }
+        assert!(backend.take().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn a_scoped_key_stays_in_scope_on_every_route_family() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    // Both ways round: `m` has the mapping, `other` does not.
+    let m = scoped_key(&ctx, &["m"]).await;
+    let other = scoped_key(&ctx, &["other"]).await;
+    let (names_m, names_other) = (r#"{"model":"m"}"#, r#"{"model":"other"}"#);
+
+    let mut paths = routes::BUILTIN_ROOT.to_vec();
+    paths.extend(["/v1/systemone", "/v1/rerank", "/sys1", "/api/a"]);
+    for path in paths {
+        expect(&ctx, "POST", path, Some(&m), names_other, 404, "model_not_found").await;
+        expect(&ctx, "POST", path, Some(&other), names_m, 404, "model_not_found").await;
+        // The backend's own name is not a way in either.
+        expect(&ctx, "POST", path, Some(&m), r#"{"model":"other-upstream"}"#, 404, "model_not_found").await;
+        expect(&ctx, "POST", path, Some(&m), "not json", 400, "invalid_body").await;
+    }
+    for path in ["/upstream/other/props", "/upstream/other-upstream/props", "/upstream/openai/whisper/props"] {
+        expect(&ctx, "GET", path, Some(&m), "", 404, "model_not_found").await;
+        expect(&ctx, "POST", path, Some(&m), names_m, 404, "model_not_found").await;
+    }
+    expect(&ctx, "POST", "/upstream/m/chat", Some(&other), names_other, 404, "model_not_found").await;
+    assert!(backend.take().is_empty());
+
+    // The answer does not tell whether the model exists.
+    let (_, ungranted) = raw_request(ctx.inginx, "GET", "/upstream/other/props", Some(&m), "").await;
+    let (_, unknown) = raw_request(ctx.inginx, "GET", "/upstream/ghost/props", Some(&m), "").await;
+    assert_eq!(ungranted, unknown);
+
+    // Of two `model` fields the one checked is the only one forwarded.
+    expect(&ctx, "POST", "/infill", Some(&m), r#"{"model":"other","model":"m"}"#, 200, "").await;
+    assert_eq!(backend.one().body, r#"{"model":"m-upstream"}"#);
+    expect(&ctx, "POST", "/infill", Some(&m), r#"{"model":"m","model":"other"}"#, 404, "model_not_found").await;
+    assert!(backend.take().is_empty());
+}
+
+#[tokio::test]
+async fn a_scoped_key_cannot_name_a_model_in_the_query() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let m = scoped_key(&ctx, &["m"]).await;
+    let body = r#"{"model":"m"}"#;
+    for path in ["/infill", "/v1/rerank", "/v1/systemone", "/sys1", "/api/a", "/upstream/m/chat"] {
+        for query in ["model=other-upstream", "x=1&model=other-upstream", "mod%65l=other-upstream", "x=1;model=a"] {
+            expect(&ctx, "POST", &format!("{path}?{query}"), Some(&m), body, 400, "invalid_query").await;
+        }
+    }
+    assert!(backend.take().is_empty());
+
+    // The path decides on unmapped /upstream, and an all-models key has no
+    // scope to leave.
+    expect(&ctx, "GET", "/upstream/m/props?model=x", Some(&m), "", 200, "").await;
+    assert_eq!(backend.one().uri, "/upstream/m-upstream/props?model=x");
+    expect(&ctx, "POST", "/infill?model=x", Some(&ctx.key), body, 200, "").await;
+    assert_eq!(backend.one().uri, "/infill?model=x");
+}
+
+/// The mapped backend path may route by body, which must then name the model
+/// of the client's path.
+#[tokio::test]
+async fn mapped_upstream_path_overrides_the_body_model() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let m = scoped_key(&ctx, &["m"]).await;
+    for body in [r#"{"model":"other-upstream"}"#, r#"{"model":"other"}"#, "{}"] {
+        expect(&ctx, "POST", "/upstream/m/chat", Some(&m), body, 200, "").await;
+        let hit = backend.one();
+        assert_eq!(hit.uri, "/v1/chat/completions");
+        assert_eq!(hit.body, r#"{"model":"m-upstream"}"#);
+    }
+    expect(&ctx, "POST", "/upstream/m/chat", Some(&m), "not json", 400, "invalid_body").await;
+    assert!(backend.take().is_empty());
+}
+
+#[tokio::test]
+async fn dot_segments_cannot_reach_control_routes() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let scoped = scoped_key(&ctx, &["m"]).await;
+    for key in [&ctx.key, &scoped] {
+        for path in [
+            "/upstream/%2e%2e/unload",
+            "/upstream/../unload",
+            "/upstream/m/%2e%2e/%2e%2e/unload",
+            "/upstream/m/../../unload",
+            "/upstream/m/..%2funload",
+            "/upstream/m/.%2E%2F..%2Funload",
+            "/upstream/m/..%5cunload",
+            "/api/%2e%2e/unload",
+            "/api/../unload",
+            "/api/m/%2e%2e/%2e%2e/unload",
+            "/api/..%2funload",
+            "/api/..%5cunload",
+        ] {
+            for method in ["GET", "POST"] {
+                expect(&ctx, method, path, Some(key), r#"{"model":"m"}"#, 400, "invalid_path").await;
+            }
+        }
+    }
+    assert!(backend.take().is_empty());
+}
+
+#[tokio::test]
+async fn suspended_model_is_gone_until_it_is_listed_again() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    let scoped = scoped_key(&ctx, &["m"]).await;
+    let requests = [
+        ("/v1/chat/completions", r#"{"model":"m"}"#),
+        ("/infill", r#"{"model":"m"}"#),
+        ("/sys1", r#"{"model":"m"}"#),
+        ("/upstream/m/props", ""),
+    ];
+    let listed = |v: serde_json::Value| -> Vec<String> {
+        v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap().to_string()).collect()
+    };
+
+    // No longer listed, then not answering.
+    for (list, left) in [(Some(vec!["other-upstream", "org/whisper:q4"]), vec![WHISPER, "other"]), (None, vec![])] {
+        *backend.listed.lock().unwrap() = list.clone();
+        // Failures count from the second in a row.
+        for _ in 0..2 {
+            assert_eq!(registry::sync_models(&ctx.db, b).await.is_ok(), list.is_some());
+        }
+        let (_, v) = raw_request(ctx.inginx, "GET", "/v1/models", Some(&ctx.key), "").await;
+        assert_eq!(listed(v), left);
+        for key in [&ctx.key, &scoped] {
+            for (path, body) in requests {
+                expect(&ctx, "POST", path, Some(key), body, 404, "model_not_found").await;
+            }
+        }
+        assert!(backend.take().is_empty());
+    }
+
+    // Back with its alias, grant and mapping.
+    *backend.listed.lock().unwrap() = Some(vec!["m-upstream", "other-upstream", "org/whisper:q4"]);
+    registry::sync_models(&ctx.db, b).await.unwrap();
+    let (_, v) = raw_request(ctx.inginx, "GET", "/v1/models", Some(&scoped), "").await;
+    assert_eq!(listed(v), ["m"]);
+    for (path, body) in requests {
+        expect(&ctx, "POST", path, Some(&scoped), body, 200, "").await;
+    }
+    let seen: Vec<String> = backend.take().into_iter().map(|h| h.uri).collect();
+    assert_eq!(seen, ["/v1/chat/completions", "/infill", "/systemone", "/upstream/m-upstream/props"]);
+}
+
+#[tokio::test]
+async fn upstream_answers_pass_unchanged_and_infill_gets_the_alias() {
+    let (ctx, _backend) = setup_routes(false, |_| {}).await;
+    let client = reqwest::Client::new();
+    let post = |path: &str, stream: bool| {
+        client
+            .post(format!("http://{}{path}", ctx.inginx))
+            .bearer_auth(&ctx.key)
+            .json(&serde_json::json!({"model": "m", "stream": stream}))
+            .send()
+    };
+    for (path, model) in [("/upstream/m/completion", "m-upstream"), ("/infill", "m")] {
+        let v: serde_json::Value = post(path, false).await.unwrap().json().await.unwrap();
+        assert_eq!(v["model"], model, "{path}");
+
+        let text = post(path, true).await.unwrap().text().await.unwrap();
+        let events: Vec<serde_json::Value> =
+            text.lines().filter_map(|l| l.strip_prefix("data: ")).map(|p| serde_json::from_str(p).unwrap()).collect();
+        assert_eq!(events.len(), 2, "{text}");
+        assert!(events.iter().all(|e| e["model"] == model), "{path}: {text}");
+        if path.starts_with("/upstream/") {
+            assert_eq!(text, NATIVE_SSE);
+        }
+    }
+}
+
+#[tokio::test]
+async fn rerank_and_systemone_metered() {
+    let (ctx, _backend) = setup_routes(false, |_| {}).await;
+    // `m` is mapped, `other` is not.
+    expect(&ctx, "POST", "/v1/rerank", Some(&ctx.key), r#"{"model":"other"}"#, 200, "").await;
+    expect(&ctx, "POST", "/v1/systemone", Some(&ctx.key), r#"{"model":"m"}"#, 200, "").await;
+    let row = |endpoint: &str, model: &str| (endpoint.to_string(), model.to_string(), 5, 1, "upstream".to_string());
+    assert_eq!(usage_rows(&ctx.db, 2).await, [row("/v1/rerank", "other"), row("/v1/systemone", "m")]);
+}
+
+#[tokio::test]
+async fn text_only_routes_are_not_estimated() {
+    let (ctx, _backend) = setup_routes(false, |_| {}).await;
+    let paths = ["/apply-template", "/detokenize", "/tokenize", "/upstream/other/tokenize", "/v1/tokenize"];
+    for stream in ["", r#","stream":true"#] {
+        let body = format!(r#"{{"model":"other","content":"one two three","uncounted":true{stream}}}"#);
+        for path in paths {
+            expect(&ctx, "POST", path, Some(&ctx.key), &body, 200, "").await;
+        }
+        expect(&ctx, "POST", "/v1/zzz", Some(&ctx.key), &body, 200, "").await;
+    }
+    let mut rows = usage_rows(&ctx.db, 12).await;
+    let estimated = rows.split_off(10);
+    assert!(estimated.iter().all(|r| r.0 == "/v1/zzz" && r.2 > 0 && r.4 == "estimated"), "{estimated:?}");
+    assert!(rows.iter().all(|r| (r.2, r.3, r.4.as_str()) == (0, 0, "none")), "{rows:?}");
+}
+
+#[tokio::test]
+async fn native_completion_stream_is_metered() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let resp = reqwest::Client::new()
+        .post(format!("http://{}/completion", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model": "m", "prompt": "a prompt", "stream": true}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(text.contains("\"tokens_predicted\":2"), "the last event reaches the client: {text}");
+    assert!(backend.one().json().get("stream_options").is_none());
+    assert_eq!(usage_rows(&ctx.db, 1).await, [("/completion".into(), "m".into(), 7, 2, "upstream".into())]);
+}
+
+#[tokio::test]
+async fn body_limit_covers_the_new_routes() {
+    for merged in [false, true] {
+        let (ctx, backend) = setup_routes(merged, |st| st.max_body_bytes = 1000).await;
+        let body = |pad: usize| format!(r#"{{"model":"m","x":"{}"}}"#, "y".repeat(pad));
+        for path in ["/sys1", "/api/a", "/infill", "/upstream/m/completion"] {
+            expect(&ctx, "POST", path, Some(&ctx.key), &body(2000), 413, "").await;
+            assert!(backend.take().is_empty(), "{path}");
+            expect(&ctx, "POST", path, Some(&ctx.key), &body(500), 200, "").await;
+            backend.one();
+        }
+    }
 }

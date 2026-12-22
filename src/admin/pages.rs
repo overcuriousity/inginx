@@ -99,6 +99,7 @@ pub fn layout(title: &str, active: &str, body: Markup) -> Markup {
         ("/admin", "Dashboard", "dashboard"),
         ("/admin/keys", "API Keys", "keys"),
         ("/admin/backends", "Backends", "backends"),
+        ("/admin/routes", "Routes", "routes"),
         ("/admin/logs", "Logs", "logs"),
         ("/admin/tools", "Tools", "tools"),
         ("/admin/settings", "Settings", "settings"),
@@ -491,15 +492,18 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                     }
                     p class="hint" {
                         @match (&b.last_sync_error, b.last_sync_at) {
-                            (Some(e), _) => { "Last model sync failed: " (e) }
+                            (Some(e), _) => { "Last model sync failed: " (e) "." }
                             (None, Some(t)) => { "Models synced " (ago(t)) "." }
                             (None, None) => { "Models not synced yet." }
                         }
+                        @let n = models.iter().filter(|m| m.backend_id == b.id).count();
+                        " " (n) @if n == 1 { " model" } @else { " models" } ", managed on "
+                        a href="/admin/routes#models" { "Routes" } "."
                     }
                     div class="row backend-actions" {
                         button hx-post=(format!("/admin/backends/{}/import", b.id))
                             hx-target="#backends-area" hx-swap="outerHTML"
-                            title="Add new models and delete those the backend no longer lists" { "Sync from /models" }
+                            title="Add new models and suspend those the backend no longer lists" { "Sync from /models" }
                         " "
                         @if !b.is_default {
                             button hx-post=(format!("/admin/backends/{}/default", b.id))
@@ -516,88 +520,6 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                     }
                     (queue_load(st, b))
                     p class="hint" { "Maximum concurrent requests to this backend; further requests are queued. Empty: unlimited, no queue. Backends sharing one server are scheduled independently." }
-                    table class="grid" {
-                        thead { tr {
-                            th { "Alias (public)" } th { "Upstream name" }
-                            th title="Voice map and upstream path — set once, if ever" { "Advanced" }
-                            th { "Status" } th {}
-                        } }
-                        tbody {
-                            @for m in models.iter().filter(|m| m.backend_id == b.id) {
-                                tr {
-                                    td {
-                                        // The form submitted on Enter and had
-                                        // no other affordance, so an edited
-                                        // field looked saved when it was not.
-                                        // The button says what to press.
-                                        form class="cell-form" hx-post=(format!("/admin/models/{}/alias", m.id))
-                                            hx-target="#backends-area" hx-swap="outerHTML" {
-                                            input type="text" name="alias" value=(m.alias)
-                                                class="alias-input" title="The public model name";
-                                            button type="submit" class="ghost btn-sm" { "Save" }
-                                        }
-                                    }
-                                    td class="mono" { (m.upstream_name) }
-                                    // Both of these are set once for the odd
-                                    // backend and then never touched again,
-                                    // so they cost two wide columns on every
-                                    // row to earn nothing. `<details>` folds
-                                    // them away without needing JavaScript;
-                                    // the dot marks a row that has one set, so
-                                    // a configured model is still visible
-                                    // while closed.
-                                    td {
-                                        details class="advanced" {
-                                            summary {
-                                                "Advanced"
-                                                @if m.voice_map.is_some() || m.upstream_path.is_some() {
-                                                    span class="advanced-dot" title="configured" { "•" }
-                                                }
-                                            }
-                                            // Backends name their voices their
-                                            // own way (Kokoro `af_alloy`, Piper
-                                            // by language), while OpenAI
-                                            // clients send `alloy`. One
-                                            // `from=to` list per model bridges
-                                            // that.
-                                            label class="advanced-label" { "Voice map" }
-                                            form class="cell-form" hx-post=(format!("/admin/models/{}/voices", m.id))
-                                                hx-target="#backends-area" hx-swap="outerHTML" {
-                                                input type="text" name="voice_map"
-                                                    value=(crate::proxy::format_voice_map(m.voice_map.as_deref()))
-                                                    class="alias-input voice-input" placeholder="alloy=af_alloy, nova=af_nova"
-                                                    title="Comma-separated from=to pairs. Rewrites the `voice` field of /v1/audio/speech before forwarding.";
-                                                button type="submit" class="ghost btn-sm" { "Save" }
-                                            }
-                                            // For a backend that speaks the
-                                            // OpenAI body at a path of its own
-                                            // — whisper.cpp on /inference, a
-                                            // service behind /api/v2/chat.
-                                            label class="advanced-label" { "Upstream path" }
-                                            form class="cell-form" hx-post=(format!("/admin/models/{}/path", m.id))
-                                                hx-target="#backends-area" hx-swap="outerHTML" {
-                                                input type="text" name="upstream_path"
-                                                    value=(m.upstream_path.clone().unwrap_or_default())
-                                                    class="alias-input voice-input" placeholder="(default) /chat/completions"
-                                                    title="Empty = the client's path without /v1. {model} and {path} are substituted.";
-                                                button type="submit" class="ghost btn-sm" { "Save" }
-                                            }
-                                        }
-                                    }
-                                    td {
-                                        @if m.enabled { span class="badge badge-success" { "enabled" } }
-                                        @else { span class="badge badge-muted" { "disabled" } }
-                                    }
-                                    td {
-                                        button hx-post=(format!("/admin/models/{}/toggle", m.id))
-                                            hx-target="#backends-area" hx-swap="outerHTML" {
-                                            @if m.enabled { "Disable" } @else { "Enable" }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
                 }
             }
         }

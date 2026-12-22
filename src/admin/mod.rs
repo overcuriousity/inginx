@@ -3,6 +3,7 @@ pub mod auth;
 pub mod dashboard;
 pub mod logs;
 pub mod pages;
+pub mod routes;
 pub mod tools;
 pub mod usage;
 
@@ -21,10 +22,17 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/backends/{id}/import", post(actions::import_backend))
         .route("/admin/backends/{id}/default", post(actions::make_default_backend))
         .route("/admin/backends/{id}/limit", post(actions::set_backend_limit))
-        .route("/admin/models/{id}/toggle", post(actions::toggle_model))
-        .route("/admin/models/{id}/alias", post(actions::rename_model))
-        .route("/admin/models/{id}/voices", post(actions::set_model_voices))
-        .route("/admin/models/{id}/path", post(actions::set_model_path))
+        .route("/admin/routes", get(routes::routes_page))
+        .route("/admin/models", post(routes::add_model))
+        .route("/admin/models/{id}/alias", post(routes::rename_model))
+        .route("/admin/models/{id}/toggle", post(routes::toggle_model))
+        .route("/admin/models/{id}/route-map", post(routes::set_model_route_map))
+        .route("/admin/models/{id}/delete", post(routes::delete_model))
+        .route("/admin/route-maps", post(routes::create_map))
+        .route("/admin/route-maps/{id}/rename", post(routes::rename_map))
+        .route("/admin/route-maps/{id}/delete", post(routes::delete_map))
+        .route("/admin/route-maps/{id}/rows", post(routes::add_row))
+        .route("/admin/route-rows/{id}/delete", post(routes::delete_row))
         .route("/admin/logs", get(logs::logs_page))
         .route("/admin/logs/{id}", get(logs::log_detail))
         .route("/admin/logs/{id}/download", get(logs::log_download))
@@ -287,22 +295,17 @@ mod tests {
         assert!(body.contains("were sent to bge-m3"), "{body}");
     }
 
-    /// Voice maps and upstream paths are set once and then forgotten, so they
-    /// sit behind a per-row disclosure instead of taking two wide columns from
-    /// every model.
+    /// With a second, suspended model a key never had `model` filled in.
     #[tokio::test]
-    async fn rare_model_settings_are_collapsed() {
+    async fn suspended_model_counts_for_the_one_model_warning() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true).await.unwrap();
-        crate::registry::add_model(&st.db, b, "kokoro", "kokoro-tts").await.unwrap();
-
-        let (status, body) = get_page(&app, "/admin/backends", &cookie).await;
-        assert_eq!(status, StatusCode::OK);
-        assert!(!body.contains("<th title=\"Rewrites"), "voice map is no longer a column: {body}");
-        assert!(body.contains("<summary>Advanced</summary>"), "{body}");
-        // Still reachable and still the same endpoints.
-        assert!(body.contains("voice_map"), "{body}");
-        assert!(body.contains("upstream_path"), "{body}");
+        let m1 = crate::registry::add_model(&st.db, b, "qwen3-8b", "qwen3-8b").await.unwrap();
+        let m2 = crate::registry::add_model(&st.db, b, "bge-m3", "bge-m3").await.unwrap();
+        crate::keys::create(&st.db, "k", false, &[m1, m2], None).await.unwrap();
+        st.db.call(move |c| Ok(c.execute("UPDATE models SET suspended = 'x' WHERE id = ?1", [m2])?)).await.unwrap();
+        let (_, body) = post_form(&app, "/admin/keys/1/models", "all_models=on", &cookie).await;
+        assert!(body.contains("Saved.") && !body.contains("were sent to"), "{body}");
     }
 
     #[tokio::test]
@@ -662,5 +665,121 @@ mod tests {
         post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=", &cookie).await;
         let served = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;
         assert!(served.expect("the waiter was released").unwrap());
+    }
+
+    /// A backend that has listed `a`, with no model rows.
+    async fn listed_backend(st: &AppState) -> i64 {
+        let b = crate::registry::add_backend(&st.db, "gpu1", "http://x", None, true).await.unwrap();
+        st.db
+            .call(move |c| Ok(c.execute(r#"UPDATE backends SET listed_models = '["a"]' WHERE id = ?1"#, [b])?))
+            .await
+            .unwrap();
+        b
+    }
+
+    async fn models(st: &AppState) -> Vec<crate::registry::Model> {
+        crate::registry::list_models(&st.db).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn routes_page_lists_builtins_models_and_maps() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu1", "http://x", None, true).await.unwrap();
+        crate::registry::add_model(&st.db, b, "qwen-up", "qwen-alias").await.unwrap();
+        crate::routes::create_map(&st.db, "speech-map").await.unwrap();
+        let (status, body) = get_page(&app, "/admin/routes", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        for text in ["/infill", "/upstream/", "qwen-alias", "speech-map", "href=\"/admin/routes\""] {
+            assert!(body.contains(text), "{text}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn backends_page_has_no_model_table() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu1", "http://x", None, true).await.unwrap();
+        crate::registry::add_model(&st.db, b, "m", "m").await.unwrap();
+        let (status, body) = get_page(&app, "/admin/backends", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(!body.contains("name=\"alias\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn assign_and_clear_route_map() {
+        let (st, app, cookie) = logged_in().await;
+        let b = listed_backend(&st).await;
+        let m = crate::registry::add_model(&st.db, b, "a", "a").await.unwrap();
+        let map = crate::routes::create_map(&st.db, "speech").await.unwrap();
+        let path = format!("/admin/models/{m}/route-map");
+        let assign = format!("custom_map=on&route_map_id={map}");
+
+        let (status, body) = post_form(&app, &path, &assign, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(models(&st).await[0].route_map_id, Some(map));
+        assert!(body.contains(&format!("<option value=\"{map}\" selected>speech</option>")), "{body}");
+
+        // The hidden select is submitted too: without the checkbox it clears.
+        let (status, _) = post_form(&app, &path, &format!("route_map_id={map}"), &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(models(&st).await[0].route_map_id, None);
+
+        post_form(&app, &path, &assign, &cookie).await;
+        post_form(&app, &path, "route_map_id=", &cookie).await;
+        assert_eq!(models(&st).await[0].route_map_id, None);
+
+        let (status, body) = post_form(&app, &path, "custom_map=on&route_map_id=999", &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("route mapping does not exist"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn bad_row_is_reported_inline() {
+        let (st, app, cookie) = logged_in().await;
+        let map = crate::routes::create_map(&st.db, "speech").await.unwrap();
+        let (status, body) =
+            post_form(&app, &format!("/admin/route-maps/{map}/rows"), "exposed=%2Fadmin%2Fx&backend=%2Fx", &cookie)
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("/admin belongs to inginx and cannot be mapped"), "{body}");
+        assert!(crate::routes::list_maps(&st.db).await.unwrap()[0].rows.is_empty());
+    }
+
+    #[tokio::test]
+    async fn add_manual_model_from_listed_names() {
+        let (st, app, cookie) = logged_in().await;
+        let b = listed_backend(&st).await;
+        let (status, _) = post_form(&app, "/admin/models", &format!("alias=mine&target={b}%3Aa"), &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        let rows = models(&st).await;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].manual && rows[0].alias == "mine" && rows[0].upstream_name == "a");
+
+        let (status, body) = post_form(&app, "/admin/models", &format!("alias=no&target={b}%3Az"), &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("does not list a model named z"), "{body}");
+        assert_eq!(models(&st).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn model_row_buttons_name_their_model() {
+        let (st, app, cookie) = logged_in().await;
+        let b = listed_backend(&st).await;
+        crate::registry::add_manual_model(&st.db, b, "a", "mine", None).await.unwrap();
+        crate::routes::create_map(&st.db, "speech").await.unwrap();
+        let (_, body) = get_page(&app, "/admin/routes", &cookie).await;
+        for label in ["Save alias of mine", "Save route mapping of mine", "Disable mine", "Delete mine"] {
+            assert!(body.contains(&format!("aria-label=\"{label}\"")), "{label}: {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn suspended_badge_shows_reason() {
+        let (st, app, cookie) = logged_in().await;
+        let b = listed_backend(&st).await;
+        crate::registry::add_model(&st.db, b, "a", "a").await.unwrap();
+        st.db.call(|c| Ok(c.execute("UPDATE models SET suspended = 'the reason text'", [])?)).await.unwrap();
+        let (_, body) = get_page(&app, "/admin/routes", &cookie).await;
+        assert!(body.contains(">suspended</span>"), "{body}");
+        assert!(body.contains("the reason text"), "{body}");
     }
 }

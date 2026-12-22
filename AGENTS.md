@@ -22,8 +22,9 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/ma
 | SEC-09 | No origin check; CSRF relies on SameSite. | Not aligned yet. | planned |
 | SEC-10 | No Host check (421). | Not aligned yet. | planned |
 | SEC-11 | `trust_proxy_headers` is a switch, not a `trusted_proxies` list. | Not aligned yet. | planned |
-| SEC-12 | Rate limits cover admin login and failed `/v1` keys, not API traffic or bodies per route. | Not aligned yet. | planned |
+| SEC-12 | Rate limits cover admin login and failed API keys, not API traffic or bodies per route. | Not aligned yet. | planned |
 | SEC-14 | API keys are SHA-256 hashed with an `igx_` prefix, not `<prefix>_<id>.<secret>` with argon2. | Not aligned yet. | planned |
+| INT-03 | Delete confirmations use the browser's own `confirm()` via `hx-confirm`. | Not aligned yet. | planned |
 | OPS-16 | Default `listen` is `0.0.0.0:8080`, not loopback. | Not aligned yet. | planned |
 | COD-06 | TOML only; no `INGINX__SECTION__KEY` overrides or `*_FILE` secrets. | Not aligned yet. | planned |
 | OPS-08 | `install.sh` downloads from the network and has no `--archive` mode or update/rollback. | Not aligned yet. | planned |
@@ -35,7 +36,8 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/ma
 
 ## Layout
 
-- `src/proxy/` the OpenAI-compatible proxy; `src/admin/` the admin GUI (maud pages, auth, passkeys).
+- `src/proxy.rs` the OpenAI-compatible proxy; `src/admin/` the admin GUI (maud pages, auth, passkeys).
+- `src/routes.rs` which backend URL a client path maps to, and route mapping storage; `src/admin/routes.rs` the Routes page.
 - `src/db.rs` SQLite; `src/logstore.rs` request log; `src/export.rs` JSONL and OTLP export; `src/ratelimit.rs` lockouts.
 - `assets/` CSS, JS, vendored htmx and uPlot. `tests/integration.rs` end-to-end tests.
 

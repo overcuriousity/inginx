@@ -2,10 +2,12 @@ use crate::db::{now, Db};
 use crate::keys::ApiKey;
 use crate::logstore::{LogRecord, LogWriter};
 use crate::ratelimit::{client_ip, LoginThrottle, PeerAddr};
+use crate::routes::{self, Plan, PlanInput};
 use crate::{keys, metering, registry, route};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Extension, Request, State},
+    handler::Handler,
     http::{header, HeaderMap, Method, StatusCode, Uri},
     middleware::{from_fn_with_state, Next},
     response::{IntoResponse, Response},
@@ -70,19 +72,45 @@ impl AppState {
 
 pub fn router(state: AppState) -> Router {
     let limit = state.max_body_bytes;
-    Router::new()
+    let auth = from_fn_with_state(state.clone(), require_api_key);
+    let mut router = Router::new()
         .route("/v1/models", get(models_handler))
         .route("/v1/{*path}", any(proxy_handler))
+        .route("/upstream/{*rest}", any(proxy_handler));
+    for path in routes::BUILTIN_ROOT {
+        router = router.route(path, any(proxy_handler));
+    }
+    router
         // The order matters. `from_fn` middleware runs before the handler's
         // own extractors, so the key is checked while the request body is
         // still a stream on the wire — an unauthenticated caller is turned
         // away before a single byte of a body is buffered. The body limit is
         // the backstop for everyone who *is* authenticated.
-        .layer(from_fn_with_state(state.clone(), require_api_key))
+        .route_layer(auth.clone())
+        // Mapped paths change at runtime, so they are matched here. The last
+        // layer runs first: an unknown path is a 404 without an auth attempt.
+        .fallback(proxy_handler.layer(auth).layer(from_fn_with_state(state.clone(), require_mapped_path)))
         .layer(DefaultBodyLimit::max(limit))
-        // Outermost, so every `/v1` response carries an id, 401s included.
+        // Outermost, so every response carries an id, 401s included.
         .layer(axum::middleware::from_fn(assign_request_id))
         .with_state(state)
+}
+
+/// Lets a request through if some mapping exposes its path.
+async fn require_mapped_path(State(st): State<AppState>, req: Request, next: Next) -> Response {
+    match st.db.catalog() {
+        Ok(cat) if cat.is_exposed(req.uri().path()) => next.run(req).await,
+        Ok(_) => path_not_found(),
+        Err(e) => lookup_failed(&e),
+    }
+}
+
+fn path_not_found() -> Response {
+    openai_error(StatusCode::NOT_FOUND, "Unknown request path", "not_found")
+}
+
+fn refused(r: route::Refusal) -> Response {
+    openai_error(r.status, &r.message, r.code)
 }
 
 pub const REQUEST_ID: &str = "x-request-id";
@@ -305,57 +333,6 @@ fn is_hop_by_hop(name: &str) -> bool {
     DENY.contains(&n.as_str())
 }
 
-/// Rewrites the `voice` field of an audio request through a model's map.
-/// `map` is a JSON object of `client name -> backend name`; anything else
-/// (a malformed map, a body that is not an object, a voice with no entry) is
-/// left alone, so a bad map degrades to today's behaviour rather than breaking
-/// every request.
-pub(crate) fn apply_voice_map(body: &[u8], map: &str) -> Option<Vec<u8>> {
-    let table = serde_json::from_str::<serde_json::Value>(map).ok()?;
-    let table = table.as_object()?;
-    let mut v: serde_json::Value = serde_json::from_slice(body).ok()?;
-    let current = v.get("voice")?.as_str()?.to_string();
-    let mapped = table.get(&current)?.as_str()?;
-    if mapped == current {
-        return None;
-    }
-    v.as_object_mut()?.insert("voice".into(), serde_json::Value::String(mapped.to_string()));
-    serde_json::to_vec(&v).ok()
-}
-
-/// Parses the admin form's `alloy=af_alloy, nova=af_nova` into the JSON object
-/// stored on the model. An empty input clears the map.
-pub fn parse_voice_map(input: &str) -> Result<Option<String>, String> {
-    let mut map = serde_json::Map::new();
-    for pair in input.split([',', '\n']) {
-        let pair = pair.trim();
-        if pair.is_empty() {
-            continue;
-        }
-        let (from, to) = pair.split_once('=').ok_or_else(|| format!("expected `from=to`, got `{pair}`"))?;
-        let (from, to) = (from.trim(), to.trim());
-        if from.is_empty() || to.is_empty() {
-            return Err(format!("expected `from=to`, got `{pair}`"));
-        }
-        map.insert(from.to_string(), serde_json::Value::String(to.to_string()));
-    }
-    if map.is_empty() {
-        return Ok(None);
-    }
-    Ok(Some(serde_json::Value::Object(map).to_string()))
-}
-
-/// Renders a stored voice map back into the form's `from=to, from=to` shape.
-pub fn format_voice_map(map: Option<&str>) -> String {
-    let Some(raw) = map else {
-        return String::new();
-    };
-    let Ok(serde_json::Value::Object(obj)) = serde_json::from_str::<serde_json::Value>(raw) else {
-        return raw.to_string();
-    };
-    obj.iter().filter_map(|(k, v)| v.as_str().map(|s| format!("{k}={s}"))).collect::<Vec<_>>().join(", ")
-}
-
 /// Why a request never produced a response. The two cases want different
 /// status codes: a backend we could not reach is a 502, a backend that took
 /// the request and went quiet is a 504 — and telling them apart in the log is
@@ -535,45 +512,42 @@ pub(crate) fn rewrite_model_sse(event: &[u8], upstream: &str, alias: &str) -> Op
     changed.then(|| out.into_bytes())
 }
 
-/// Where a request is sent under the backend's base URL.
-///
-/// By default that is the client's own path with its `/v1` prefix removed,
-/// which is what an OpenAI-compatible backend expects. A model may override
-/// it, which is how a backend that speaks the OpenAI *body* at a path of its
-/// own choosing — whisper.cpp on `/inference`, a service behind `/api/v2/chat`
-/// — is reached without any translation. Two placeholders are substituted:
-/// `{model}` (the upstream model name) and `{path}` (the default suffix,
-/// query string included), so an override can extend the default rather than
-/// replace it.
-pub(crate) fn upstream_suffix(
-    path_and_query: &str,
-    override_path: Option<&str>,
-    upstream_model: Option<&str>,
-) -> String {
-    let default = path_and_query.strip_prefix("/v1").unwrap_or(path_and_query).to_string();
-    let Some(template) = override_path.map(str::trim).filter(|t| !t.is_empty()) else {
-        return default;
-    };
-    let rendered = template.replace("{path}", &default).replace("{model}", upstream_model.unwrap_or_default());
-    // A backend URL is `base + suffix`, so the suffix must start with a
-    // slash however the operator typed it.
-    if rendered.starts_with('/') {
-        rendered
-    } else {
-        format!("/{rendered}")
-    }
-}
-
 /// False for a path that would not stay where it was put when joined onto a
 /// base URL: a `.` or `..` segment, plain or percent-encoded, or a segment
 /// that decodes to contain `/` or `\` (which URL parsers treat as `/`).
-fn path_is_safe(path: &str) -> bool {
+pub(crate) fn path_is_safe(path: &str) -> bool {
     path.split('/').all(|segment| match urlencoding::decode(segment) {
         Ok(decoded) => decoded != "." && decoded != ".." && !decoded.contains(['/', '\\']),
         Err(_) => false,
     })
 }
 
+/// Whether the route only converts text: no model evaluates a token, so the
+/// request's size says nothing about usage.
+fn is_text_only_route(endpoint: &str, upstream_rest: Option<&str>) -> bool {
+    let served = upstream_rest.is_some() || endpoint.starts_with("/v1/") || routes::BUILTIN_ROOT.contains(&endpoint);
+    let last = upstream_rest.unwrap_or(endpoint).rsplit('/').next();
+    served && matches!(last, Some("tokenize" | "detokenize" | "apply-template"))
+}
+
+/// One answer for every model a path may not name, naming none.
+fn path_model_not_found() -> Response {
+    openai_error(
+        StatusCode::NOT_FOUND,
+        "The model in the request path does not exist or you do not have access to it.",
+        "model_not_found",
+    )
+}
+
+/// Whether the query has a `model` parameter, which some backends route by.
+fn query_names_model(query: &str) -> bool {
+    query
+        .split(['&', ';'])
+        .any(|pair| *urlencoding::decode_binary(pair.split('=').next().unwrap_or("").as_bytes()) == *b"model")
+}
+
+/// Serves every route but `/v1/models`: `/v1/...`, llama-server's root routes,
+/// `/upstream/<model>/...` and mapped paths.
 pub async fn proxy_handler(
     State(st): State<AppState>,
     Extension(key): Extension<ApiKey>,
@@ -598,41 +572,89 @@ pub async fn proxy_handler(
 
     // 2. Decide where the request goes. Scope rules live in `route`, which
     //    reads the body once: the model checked is the model forwarded.
+    let cat = match st.db.catalog() {
+        Ok(cat) => cat,
+        Err(e) => return lookup_failed(&e),
+    };
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
-    let target = match route::route(&st.db, &key, &content_type, &body).await {
+    let mut upstream_rest = None;
+    let routed = match endpoint.strip_prefix("/upstream/") {
+        Some(path) => {
+            let Some((alias, rest)) = cat.split_alias(&key, path) else {
+                return path_model_not_found();
+            };
+            upstream_rest = Some(rest);
+            route::route_named(&st.db, &key, alias, &body).await
+        }
+        None => route::route(&st.db, &key, &content_type, &body, endpoint.starts_with("/v1/")).await,
+    };
+    let target = match routed {
         Ok(Ok(t)) => t,
-        Ok(Err(refusal)) => return openai_error(refusal.status, &refusal.message, refusal.code),
+        Ok(Err(refusal)) => return refused(refusal),
         Err(e) => {
             tracing::error!("routing failed: {e}");
             return lookup_failed(&e);
         }
     };
     let route::Target {
+        model_id,
         alias: model_alias,
         upstream_model,
-        voice_map,
-        upstream_path,
+        route_map_id,
         backend,
         body: mut upstream_body,
         usage_injected,
     } = target;
 
-    // 3. Forward
-    // Voice names are backend vocabulary, not protocol: Kokoro answers to
-    // `af_alloy`, Piper to a language code, while every stock OpenAI client
-    // asks for `alloy` and gets a 400. The per-model map is the translation.
-    if let Some(map) = voice_map.as_deref() {
-        if content_type.starts_with("application/json") {
-            if let Some(rewritten) = apply_voice_map(&upstream_body, map) {
-                upstream_body = Bytes::from(rewritten);
-            }
+    let rows = route_map_id.and_then(|id| cat.route_rows(id));
+    let is_upstream = upstream_rest.is_some();
+    let mapped = rows.is_some_and(|rows| routes::match_rows(rows, &endpoint).is_some());
+    // Below `/upstream/<model>/` the backend goes by the path. Anywhere else
+    // it goes by the body or the query, which must not name another model.
+    if mapped || !is_upstream {
+        if !key.all_models && uri.query().is_some_and(query_names_model) {
+            return openai_error(
+                StatusCode::BAD_REQUEST,
+                "This key must name the model in the request body, not in the query string.",
+                "invalid_query",
+            );
+        }
+        if let (true, Some(model)) = (is_upstream, &upstream_model) {
+            upstream_body = match route::name_model(&key, &content_type, &body, model) {
+                Ok(Ok(b)) => b,
+                Ok(Err(refusal)) => return refused(refusal),
+                Err(e) => return lookup_failed(&e),
+            };
         }
     }
+    let plan = routes::plan(&PlanInput {
+        base_url: &backend.base_url,
+        path: &endpoint,
+        query: uri.query(),
+        upstream_model: upstream_model.as_deref(),
+        upstream_rest,
+        rows,
+        exposed_elsewhere: cat.is_exposed(&endpoint),
+    });
+    let url = match plan {
+        Plan::Url(url) => url,
+        Plan::NotThisModel => return refused(route::not_found(model_alias.as_deref().unwrap_or(""))),
+        Plan::MissingModel => {
+            return openai_error(StatusCode::BAD_REQUEST, "you must provide a model parameter", "missing_model")
+        }
+        Plan::NotServed => return path_not_found(),
+        Plan::UnsafePath => return openai_error(StatusCode::BAD_REQUEST, "Invalid request path", "invalid_path"),
+    };
 
-    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or(&endpoint);
-    let suffix = upstream_suffix(path_and_query, upstream_path.as_deref(), upstream_model.as_deref());
-    let url = format!("{}{}", backend.base_url, suffix);
+    // Checked on the backend's URL, so mapped paths are covered too.
+    if !key.all_models
+        && model_id.is_some_and(|id| cat.has_ambiguous_path(id))
+        && url[routes::backend_root(&backend.base_url).len()..].starts_with("/upstream/")
+    {
+        return path_model_not_found();
+    }
 
+    // 3. Forward
     let mut req = st.http.request(method.clone(), &url).body(upstream_body.clone());
     // Forward the client's headers except the ones that belong to this hop or
     // that we set ourselves. Only `Content-Type` and `Accept` used to survive,
@@ -653,6 +675,7 @@ pub async fn proxy_handler(
 
     let req_headers = headers_json(&headers);
     let mut log_base = LogBase {
+        estimate_usage: !is_text_only_route(&endpoint, upstream_rest),
         id: request_id.0,
         key_id: Some(key.id),
         model: model_alias,
@@ -734,7 +757,7 @@ pub async fn proxy_handler(
     if resp_content_type.starts_with("text/event-stream") {
         // Same mapping as the buffered path, applied per SSE event.
         let rename = match (&upstream_model, &log_base.model) {
-            (Some(up), Some(alias)) if up != alias => Some((up.clone(), alias.clone())),
+            (Some(up), Some(alias)) if up != alias && !is_upstream => Some((up.clone(), alias.clone())),
             _ => None,
         };
         return stream_response(
@@ -772,7 +795,7 @@ pub async fn proxy_handler(
         // is text. A transcription upload is a blob of audio; running it
         // through the estimator booked a 50 MB file as twelve million prompt
         // tokens. Nothing is a better number than a made-up one.
-        None if is_countable_body(&content_type) => (
+        None if log_base.estimate_usage && is_countable_body(&content_type) => (
             metering::Usage { prompt_tokens: metering::estimate_body_tokens(&log_base.req_body), completion_tokens: 0 },
             "estimated",
         ),
@@ -802,12 +825,12 @@ pub async fn proxy_handler(
     // `{"error": {...}}` and nothing else: llama-swap's plain-text 502 reached
     // callers as an unhandled exception rather than a message. Reshape it,
     // keeping the original text as the message — and note that the log above
-    // already holds the untouched body.
-    let client_body = if status.is_success() || looks_like_openai_error(&resp_body) {
+    // already holds the untouched body. `/upstream` answers pass as they are.
+    let client_body = if status.is_success() || is_upstream || looks_like_openai_error(&resp_body) {
         // The log above holds the upstream's own words; the client gets the
         // name it asked for.
         match (&upstream_model, &log_base.model) {
-            (Some(up), Some(alias)) if resp_content_type.starts_with("application/json") => {
+            (Some(up), Some(alias)) if !is_upstream && resp_content_type.starts_with("application/json") => {
                 rewrite_model_json(&resp_body, up, alias).map(Bytes::from).unwrap_or(resp_body)
             }
             _ => resp_body,
@@ -840,6 +863,8 @@ pub(crate) struct LogBase {
     /// The backend slot. It goes when the log base does: once the response
     /// is finished, logged or abandoned.
     pub slot: Option<crate::queue::Slot>,
+    /// Whether usage may be estimated when the response has no counts.
+    pub estimate_usage: bool,
 }
 
 fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
@@ -853,7 +878,7 @@ fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
         latency_ms: base.started.elapsed().as_millis() as u32,
         ttfb_ms: None,
         usage: metering::Usage::default(),
-        usage_source: "estimated",
+        usage_source: if base.estimate_usage { "estimated" } else { "none" },
         error: Some(error),
         req_headers: base.req_headers,
         resp_headers: "{}".into(),
@@ -1053,6 +1078,7 @@ impl StreamTee {
         let base = self.base.take()?;
         let (usage, usage_source) = match metering::extract_usage_sse(&self.capture) {
             Some(u) => (u, "upstream"),
+            None if !base.estimate_usage => (metering::Usage::default(), "none"),
             None => (
                 metering::Usage {
                     prompt_tokens: metering::estimate_body_tokens(&base.req_body),
@@ -1110,33 +1136,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn voice_map_rewrites_known_voice_only() {
-        let map = r#"{"alloy":"af_alloy","nova":"af_nova"}"#;
-        let out = apply_voice_map(br#"{"model":"tts-1","voice":"alloy"}"#, map).unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["voice"], "af_alloy");
-        assert_eq!(v["model"], "tts-1");
-        // A voice with no entry, a body that is not an object, and a broken
-        // map all leave the request exactly as the client sent it.
-        assert!(apply_voice_map(br#"{"voice":"af_heart"}"#, map).is_none());
-        assert!(apply_voice_map(br#"{"input":"hi"}"#, map).is_none());
-        assert!(apply_voice_map(br#"{"voice":"alloy"}"#, "not json").is_none());
-    }
-
-    #[test]
-    fn voice_map_form_round_trip() {
-        let stored = parse_voice_map(" alloy=af_alloy , nova = af_nova ").unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&stored).unwrap();
-        assert_eq!(v["alloy"], "af_alloy");
-        assert_eq!(v["nova"], "af_nova");
-        let rendered = format_voice_map(Some(&stored));
-        assert!(rendered.contains("alloy=af_alloy"), "{rendered}");
-        assert!(parse_voice_map("   ").unwrap().is_none());
-        assert!(parse_voice_map("alloy").is_err());
-        assert!(parse_voice_map("alloy=").is_err());
-    }
-
-    #[test]
     fn dot_segments_and_encoded_slashes_are_unsafe() {
         for p in ["/v1/../x", "/v1/./x", "/v1/%2e%2e/x", "/v1/.%2E/x", "/v1/a%2Fb", "/v1/a%5cb", "/v1/a\\b"] {
             assert!(!path_is_safe(p), "{p}");
@@ -1165,6 +1164,29 @@ mod tests {
     }
 
     #[test]
+    fn text_only_routes() {
+        for (endpoint, rest) in [
+            ("/tokenize", None),
+            ("/detokenize", None),
+            ("/apply-template", None),
+            ("/v1/tokenize", None),
+            ("/upstream/m/tokenize", Some("tokenize")),
+            ("/upstream/m/v1/detokenize", Some("v1/detokenize")),
+        ] {
+            assert!(is_text_only_route(endpoint, rest), "{endpoint}");
+        }
+        for (endpoint, rest) in [
+            ("/completion", None),
+            ("/v1/tokenizer", None),
+            ("/mapped/tokenize", None),
+            // Here it is the model's name.
+            ("/upstream/tokenize", Some("")),
+        ] {
+            assert!(!is_text_only_route(endpoint, rest), "{endpoint}");
+        }
+    }
+
+    #[test]
     fn upstream_error_bodies_are_reshaped() {
         assert!(looks_like_openai_error(br#"{"error":{"message":"nope","type":"invalid_request_error"}}"#));
         assert!(!looks_like_openai_error(b"unable to start process: process was already starting"));
@@ -1182,26 +1204,6 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["error"]["code"], "upstream_error");
         assert!(v["error"]["message"].as_str().unwrap().contains("wound up in state stopped"));
-    }
-
-    #[test]
-    fn upstream_path_defaults_to_the_client_path_without_v1() {
-        assert_eq!(upstream_suffix("/v1/chat/completions", None, None), "/chat/completions");
-        assert_eq!(upstream_suffix("/v1/models?limit=2", None, None), "/models?limit=2");
-        // An empty override is the same as no override.
-        assert_eq!(upstream_suffix("/v1/x", Some("  "), None), "/x");
-    }
-
-    #[test]
-    fn upstream_path_override_and_placeholders() {
-        // A backend that puts the OpenAI body somewhere else entirely.
-        assert_eq!(upstream_suffix("/v1/audio/transcriptions", Some("/inference"), None), "/inference");
-        // Missing leading slash is the operator's typo, not an error.
-        assert_eq!(upstream_suffix("/v1/x", Some("api/generate"), None), "/api/generate");
-        assert_eq!(
-            upstream_suffix("/v1/chat/completions", Some("/models/{model}{path}"), Some("qwen3")),
-            "/models/qwen3/chat/completions"
-        );
     }
 
     #[test]

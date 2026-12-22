@@ -8,7 +8,7 @@ use axum::{
 };
 
 /// Form parser that tolerates repeated fields (`model_ids` multi-select).
-fn form_fields(body: &[u8]) -> Vec<(String, String)> {
+pub(super) fn form_fields(body: &[u8]) -> Vec<(String, String)> {
     body.split(|&b| b == b'&')
         .filter_map(|pair| {
             let s = std::str::from_utf8(pair).ok()?;
@@ -79,7 +79,8 @@ pub async fn set_key_models(State(st): State<AppState>, Path(id): Path<i64>, Raw
     render_key_models(&st, id, Some(&notice)).await
 }
 
-/// The alias of the one model a key reaches, when it reaches exactly one.
+/// The alias of the one model granted to a key, suspended or not, when there
+/// is exactly one.
 async fn only_model(st: &AppState, id: i64) -> anyhow::Result<Option<String>> {
     let Some(row) = key_row(&st.db, id).await? else {
         return Ok(None);
@@ -88,8 +89,10 @@ async fn only_model(st: &AppState, id: i64) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     let key = keys::ApiKey { id: row.id, name: row.name, all_models: row.all_models };
-    let mut models = crate::registry::models_for_key(&st.db, &key).await?;
-    Ok((models.len() == 1).then(|| models.remove(0).alias))
+    Ok(match st.db.catalog()?.granted_models(&key)[..] {
+        [model] => Some(model.alias.clone()),
+        _ => None,
+    })
 }
 
 async fn render_key_models(st: &AppState, id: i64, notice: Option<&str>) -> Response {
@@ -169,7 +172,7 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
 }
 
 pub async fn import_backend(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    match registry::sync_models(&st.db, id, registry::SyncTrigger::Manual).await {
+    match registry::sync_models(&st.db, id).await {
         Ok(sync) => render_backends(&st, Some(sync_notice(&sync))).await,
         Err(e) => render_backends(&st, Some(format!("Sync failed: {e}"))).await,
     }
@@ -181,7 +184,10 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
     }
     let parts = [
         ("Added", &sync.added),
-        ("Removed", &sync.removed),
+        ("Suspended", &sync.suspended),
+        ("Resumed", &sync.resumed),
+        ("Moved here from another backend", &sync.moved),
+        ("Removed duplicates", &sync.removed),
         ("Not added, name already used as an alias", &sync.clashed),
     ];
     parts
@@ -226,65 +232,20 @@ pub async fn make_default_backend(State(st): State<AppState>, Path(id): Path<i64
     }
 }
 
-pub async fn toggle_model(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
-    let enabled: Option<bool> = st
-        .db
-        .call(move |c| {
-            Ok(c.query_row("SELECT enabled FROM models WHERE id = ?1", [id], |r| Ok(r.get::<_, i64>(0)? != 0)).ok())
-        })
-        .await
-        .ok()
-        .flatten();
-    let Some(enabled) = enabled else {
-        return (axum::http::StatusCode::NOT_FOUND, "no such model").into_response();
-    };
-    match registry::set_model_enabled(&st.db, id, !enabled).await {
-        Ok(()) => render_backends(&st, None).await,
-        Err(e) => err500(e),
-    }
-}
-
-pub async fn rename_model(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
-    let fields = form_fields(&body);
-    let alias = fields.iter().find(|(k, _)| k == "alias").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
-    if alias.is_empty() {
-        return (axum::http::StatusCode::BAD_REQUEST, "alias is required").into_response();
-    }
-    match registry::set_model_alias(&st.db, id, &alias).await {
-        Ok(()) => render_backends(&st, None).await,
-        Err(e) => render_backends(&st, Some(format!("Rename failed: {e}"))).await,
-    }
-}
-
-/// Sets a model's voice map from the `from=to, from=to` form field. An empty
-/// field clears it.
-pub async fn set_model_voices(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
-    let fields = form_fields(&body);
-    let raw = fields.iter().find(|(k, _)| k == "voice_map").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
-    let map = match crate::proxy::parse_voice_map(&raw) {
-        Ok(m) => m,
-        Err(e) => return render_backends(&st, Some(format!("Voice map rejected: {e}"))).await,
-    };
-    match registry::set_model_voice_map(&st.db, id, map).await {
-        Ok(()) => render_backends(&st, None).await,
-        Err(e) => render_backends(&st, Some(format!("Voice map update failed: {e}"))).await,
-    }
-}
-
-/// Sets a model's upstream path override; an empty field clears it.
-pub async fn set_model_path(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
-    let fields = form_fields(&body);
-    let raw = fields.iter().find(|(k, _)| k == "upstream_path").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
-    let path = (!raw.is_empty()).then_some(raw);
-    match registry::set_model_upstream_path(&st.db, id, path).await {
-        Ok(()) => render_backends(&st, None).await,
-        Err(e) => render_backends(&st, Some(format!("Upstream path update failed: {e}"))).await,
-    }
-}
-
 async fn render_area(st: &AppState, new_key: Option<&str>) -> Response {
     match key_rows(&st.db).await {
         Ok(rows) => Html(keys_area(&rows, new_key).into_string()).into_response(),
         Err(e) => err500(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_notice_names_moved_models() {
+        let sync = registry::ModelSync { moved: vec!["m".into()], ..Default::default() };
+        assert_eq!(sync_notice(&sync), "Moved here from another backend (1): m.");
     }
 }

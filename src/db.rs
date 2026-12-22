@@ -2,6 +2,7 @@ use crate::catalog::Catalog;
 use anyhow::Result;
 use rusqlite::Connection;
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -27,6 +28,7 @@ pub struct Db {
     /// let a just-revoked key in.
     stale: Arc<AtomicBool>,
     fail_next: Arc<AtomicBool>,
+    sync_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Returned by `Db::catalog` while the snapshot is known to be out of date.
@@ -53,7 +55,7 @@ pub fn spawn_catalog_reload(db: Db, every: std::time::Duration) {
 }
 
 /// Tables the catalog is built from.
-const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends"];
+const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends", "route_maps", "route_map_rows"];
 
 fn open_conn(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -71,6 +73,14 @@ pub fn now() -> i64 {
     time::OffsetDateTime::now_utc().unix_timestamp()
 }
 
+/// Replaces a UNIQUE violation with `message`, which the operator can read.
+pub(crate) fn unique_or(e: rusqlite::Error, message: &str) -> anyhow::Error {
+    match e.sqlite_error() {
+        Some(f) if f.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE => anyhow::anyhow!("{message}"),
+        _ => e.into(),
+    }
+}
+
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS backends (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE, base_url TEXT NOT NULL,
@@ -80,6 +90,10 @@ CREATE TABLE IF NOT EXISTS models (
   id INTEGER PRIMARY KEY, backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
   upstream_name TEXT NOT NULL, alias TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1,
   voice_map TEXT, created_at INTEGER NOT NULL DEFAULT 0, upstream_path TEXT);
+CREATE TABLE IF NOT EXISTS route_maps (id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE);
+CREATE TABLE IF NOT EXISTS route_map_rows (
+  id INTEGER PRIMARY KEY, map_id INTEGER NOT NULL REFERENCES route_maps(id) ON DELETE CASCADE,
+  exposed TEXT NOT NULL, backend TEXT NOT NULL, UNIQUE (map_id, exposed));
 CREATE TABLE IF NOT EXISTS api_keys (
   id INTEGER PRIMARY KEY, name TEXT NOT NULL, key_hash TEXT NOT NULL UNIQUE, key_prefix TEXT NOT NULL,
   all_models INTEGER NOT NULL DEFAULT 0, created_at INTEGER NOT NULL,
@@ -137,6 +151,10 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("requests", "bodies_dropped", "INTEGER NOT NULL DEFAULT 0"),
     ("backends", "max_concurrent", "INTEGER"),
     ("requests", "queue_ms", "INTEGER"),
+    ("models", "manual", "INTEGER NOT NULL DEFAULT 0"),
+    ("models", "route_map_id", "INTEGER"),
+    ("models", "suspended", "TEXT"),
+    ("backends", "listed_models", "TEXT"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {
@@ -189,6 +207,7 @@ impl Db {
             dirty,
             stale: Arc::new(AtomicBool::new(false)),
             fail_next: Arc::new(AtomicBool::new(false)),
+            sync_locks: Arc::default(),
         })
     }
 
@@ -199,6 +218,13 @@ impl Db {
             return Err(CatalogUnavailable.into());
         }
         Ok(self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
+    }
+
+    /// Held through one model sync of a backend, from fetch to apply, so an
+    /// older answer never overwrites a newer one.
+    pub(crate) fn sync_lock(&self, backend_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.sync_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.entry(backend_id).or_default().clone()
     }
 
     /// Makes the next catalog rebuild fail. For tests of the fail-closed path.
@@ -338,5 +364,28 @@ mod tests {
         db.fail_next_rebuild();
         assert!(db.reload_catalog().await.is_err());
         assert!(db.catalog().is_ok());
+    }
+
+    #[tokio::test]
+    async fn old_database_gets_route_and_suspension_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE backends (id INTEGER PRIMARY KEY, name TEXT NOT NULL, base_url TEXT NOT NULL,
+                   upstream_api_key TEXT, enabled INTEGER NOT NULL DEFAULT 1, is_default INTEGER NOT NULL DEFAULT 0);
+                 CREATE TABLE models (id INTEGER PRIMARY KEY, backend_id INTEGER NOT NULL,
+                   upstream_name TEXT NOT NULL, alias TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1);
+                 INSERT INTO backends (name, base_url) VALUES ('b', 'http://x');
+                 INSERT INTO models (backend_id, upstream_name, alias) VALUES (1, 'up', 'a');",
+            )
+            .unwrap();
+        let db = Db::open(&path).unwrap();
+        let m = &crate::registry::list_models(&db).await.unwrap()[0];
+        assert!(!m.manual && m.route_map_id.is_none() && m.suspended.is_none());
+        assert!(crate::registry::list_backends(&db).await.unwrap()[0].listed_models.is_empty());
+        assert!(crate::routes::list_maps(&db).await.unwrap().is_empty());
+        assert!(db.catalog().unwrap().resolve("a").is_some());
     }
 }
