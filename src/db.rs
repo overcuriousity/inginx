@@ -155,6 +155,26 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("models", "route_map_id", "INTEGER"),
     ("models", "suspended", "TEXT"),
     ("backends", "listed_models", "TEXT"),
+    // GPU time, see `gpu::Measured`. NULL: not measured.
+    ("requests", "gpu_prompt_ms", "INTEGER"),
+    ("requests", "gpu_output_ms", "INTEGER"),
+    ("requests", "gpu_unsplit_ms", "INTEGER"),
+    ("requests", "first_token_ms", "INTEGER"),
+    ("requests", "gen_ms", "INTEGER"),
+    // `cmp_`: requests with exact token counts. `split_`: those of them whose
+    // GPU time is told apart into input and output.
+    ("usage_hourly", "gpu_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "cmp_gpu_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "cmp_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "cmp_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "split_prompt_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "split_output_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "split_prompt_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "split_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "first_token_sum_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "first_token_n", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "gen_sum_ms", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "gen_tokens", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {
@@ -387,5 +407,31 @@ mod tests {
         assert!(crate::registry::list_backends(&db).await.unwrap()[0].listed_models.is_empty());
         assert!(crate::routes::list_maps(&db).await.unwrap().is_empty());
         assert!(db.catalog().unwrap().resolve("a").is_some());
+    }
+
+    #[tokio::test]
+    async fn old_database_gets_gpu_columns() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE usage_hourly (key_id INTEGER NOT NULL, model TEXT NOT NULL, hour INTEGER NOT NULL,
+                   n_requests INTEGER NOT NULL DEFAULT 0, prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                   completion_tokens INTEGER NOT NULL DEFAULT 0, n_errors INTEGER NOT NULL DEFAULT 0,
+                   PRIMARY KEY (key_id, model, hour));
+                 INSERT INTO usage_hourly (key_id, model, hour, prompt_tokens) VALUES (1, 'm', 3600, 42);",
+            )
+            .unwrap();
+        let db = Db::open(&path).unwrap();
+        let row: (i64, i64, i64) = db
+            .call(|c| {
+                Ok(c.query_row("SELECT prompt_tokens, gpu_ms, gen_tokens FROM usage_hourly", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(row, (42, 0, 0));
     }
 }

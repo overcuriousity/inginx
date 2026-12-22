@@ -1,4 +1,7 @@
+use super::dashboard::or_dash;
 use super::pages::{err500, fmt_ts, layout};
+use super::usage::fmt_duration;
+use crate::cost::{self, Rates};
 use crate::db::Db;
 use crate::proxy::AppState;
 use anyhow::Result;
@@ -14,12 +17,63 @@ const PAGE_SIZE: i64 = 100;
 
 #[derive(Deserialize, Default, Clone)]
 pub struct LogQuery {
+    #[serde(default, deserialize_with = "empty_as_none")]
     pub key: Option<i64>,
     pub model: Option<String>,
     pub status: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub page: Option<i64>,
+}
+
+/// The filter form sends `key=` for "any".
+fn empty_as_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    match Option::<String>::deserialize(d)?.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
+    }
+}
+
+const GPU_COLS: &str = "r.gpu_prompt_ms, r.gpu_output_ms, r.gpu_unsplit_ms, r.first_token_ms, r.gen_ms";
+
+/// The measured times of one request, all `None` if it wasn't measured.
+pub struct Times {
+    prompt_ms: Option<i64>,
+    output_ms: Option<i64>,
+    unsplit_ms: Option<i64>,
+    first_token_ms: Option<i64>,
+    gen_ms: Option<i64>,
+}
+
+impl Times {
+    /// Reads `GPU_COLS`, which start at column `at`.
+    fn from_row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Times> {
+        Ok(Times {
+            prompt_ms: r.get(at)?,
+            output_ms: r.get(at + 1)?,
+            unsplit_ms: r.get(at + 2)?,
+            first_token_ms: r.get(at + 3)?,
+            gen_ms: r.get(at + 4)?,
+        })
+    }
+
+    fn gpu_ms(&self) -> Option<i64> {
+        Some(self.prompt_ms? + self.output_ms? + self.unsplit_ms?)
+    }
+
+    fn cost(&self, rates: &Rates) -> String {
+        or_dash(self.gpu_ms().map(|ms| cost::fmt_cost(rates.cost(ms))))
+    }
+
+    fn first_token(&self) -> String {
+        or_dash(self.first_token_ms.map(fmt_duration))
+    }
+
+    /// Only from the backend's own count, see `gpu::comparable`.
+    fn tokens_per_sec(&self, completion_tokens: u32, source: &str) -> String {
+        let ms = self.gen_ms.filter(|ms| *ms > 0 && completion_tokens > 0 && source == "upstream");
+        or_dash(ms.map(|ms| format!("{:.1}", completion_tokens as f64 * 1000.0 / ms as f64)))
+    }
 }
 
 pub struct LogSummary {
@@ -34,6 +88,7 @@ pub struct LogSummary {
     pub completion_tokens: u32,
     pub usage_source: String,
     pub error: Option<String>,
+    pub times: Times,
 }
 
 fn parse_date(s: &Option<String>, end_of_day: bool) -> Option<i64> {
@@ -58,9 +113,9 @@ fn status_range(s: &Option<String>) -> Option<(u16, u16)> {
 async fn fetch_summaries(db: &Db, q: &LogQuery) -> Result<Vec<LogSummary>> {
     let q = q.clone();
     db.call(move |c| {
-        let mut sql = String::from(
+        let mut sql = format!(
             "SELECT r.id, r.ts, k.name, r.model, r.endpoint, r.status, r.latency_ms,
-                    r.prompt_tokens, r.completion_tokens, r.usage_source, r.error
+                    r.prompt_tokens, r.completion_tokens, r.usage_source, r.error, {GPU_COLS}
              FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id WHERE 1=1",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -85,7 +140,7 @@ async fn fetch_summaries(db: &Db, q: &LogQuery) -> Result<Vec<LogSummary>> {
             sql.push_str(" AND r.ts <= ?");
             params.push(Box::new(to));
         }
-        sql.push_str(" ORDER BY r.ts DESC LIMIT ? OFFSET ?");
+        sql.push_str(" ORDER BY r.ts DESC, r.id DESC LIMIT ? OFFSET ?");
         params.push(Box::new(PAGE_SIZE));
         params.push(Box::new(q.page.unwrap_or(0).max(0) * PAGE_SIZE));
         let mut stmt = c.prepare(&sql)?;
@@ -103,6 +158,7 @@ async fn fetch_summaries(db: &Db, q: &LogQuery) -> Result<Vec<LogSummary>> {
                 completion_tokens: r.get(8)?,
                 usage_source: r.get(9)?,
                 error: r.get(10)?,
+                times: Times::from_row(r, 11)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -139,6 +195,79 @@ fn query_string(q: &LogQuery, page: i64) -> String {
     parts.join("&")
 }
 
+/// Only the newest page changes on its own, and only without an end date.
+fn is_live(q: &LogQuery) -> bool {
+    q.page.unwrap_or(0) <= 0 && q.to.as_deref().is_none_or(|t| t.trim().is_empty())
+}
+
+/// Stands for the rows on screen; a request's row never changes once written.
+fn fingerprint(rows: &[LogSummary]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for r in rows {
+        h.update(r.id.as_bytes());
+        h.update(b" ");
+    }
+    hex::encode(&h.finalize()[..8])
+}
+
+/// The table body. On a live page it carries the URL that app.js polls, which
+/// replaces it with its successor.
+fn rows_body(rows: &[LogSummary], q: &LogQuery, rates: &Rates) -> Markup {
+    let poll = is_live(q).then(|| format!("/admin/logs/rows?{}&seen={}", query_string(q, 0), fingerprint(rows)));
+    html! {
+        tbody id="log-rows" data-live[poll.is_some()] hx-get=[poll.as_deref()]
+            hx-trigger=[poll.as_ref().map(|_| "poll")] hx-target=[poll.as_ref().map(|_| "this")]
+            hx-swap=[poll.as_ref().map(|_| "outerHTML")]
+            hx-request=[poll.as_ref().map(|_| r#"{"timeout":10000}"#)] {
+            @if rows.is_empty() { tr { td colspan="11" class="muted" { "No requests match." } } }
+            @for r in rows {
+                tr class="clickable" data-href=(format!("/admin/logs/{}", r.id)) {
+                    td { (fmt_ts(r.ts)) }
+                    td { (r.key_name.clone().unwrap_or_else(|| "—".into())) }
+                    td { (r.model.clone().unwrap_or_else(|| "—".into())) }
+                    td class="mono" { (r.endpoint) }
+                    td { (status_badge(r.status)) }
+                    td class="num" { (r.latency_ms) " ms" }
+                    td class="num" { (r.times.first_token()) }
+                    td class="num" { (r.times.tokens_per_sec(r.completion_tokens, &r.usage_source)) }
+                    td class="num" { (r.prompt_tokens) " / " (r.completion_tokens) }
+                    td class="num" { (r.times.cost(rates)) }
+                    td {
+                        @if r.usage_source == "upstream" { span class="badge badge-success" { "exact" } }
+                        // "none" is not a worse estimate, it is the
+                        // absence of one: an audio upload or a
+                        // rejected request has no tokens to count.
+                        @else if r.usage_source == "none" { span class="badge badge-muted" { "n/a" } }
+                        @else { span class="badge badge-warning" { "est." } }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub struct Seen {
+    seen: Option<String>,
+}
+
+/// The live table's poll: the newest rows, or 204 if they are the ones on screen.
+pub async fn log_rows(State(st): State<AppState>, Query(q): Query<LogQuery>, Query(s): Query<Seen>) -> Response {
+    let q = LogQuery { page: None, ..q };
+    let rows = match fetch_summaries(&st.db, &q).await {
+        Ok(r) => r,
+        Err(e) => return err500(e),
+    };
+    if s.seen.is_some_and(|seen| seen == fingerprint(&rows)) {
+        return StatusCode::NO_CONTENT.into_response();
+    }
+    match cost::rates(&st.db).await {
+        Ok(rates) => Html(rows_body(&rows, &q, &rates).into_string()).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
 pub async fn logs_page(State(st): State<AppState>, Query(q): Query<LogQuery>) -> Response {
     let rows = match fetch_summaries(&st.db, &q).await {
         Ok(r) => r,
@@ -150,6 +279,10 @@ pub async fn logs_page(State(st): State<AppState>, Query(q): Query<LogQuery>) ->
     };
     let models = match crate::registry::list_models(&st.db).await {
         Ok(m) => m,
+        Err(e) => return err500(e),
+    };
+    let rates = match cost::rates(&st.db).await {
+        Ok(r) => r,
         Err(e) => return err500(e),
     };
     let page = q.page.unwrap_or(0).max(0);
@@ -185,35 +318,21 @@ pub async fn logs_page(State(st): State<AppState>, Query(q): Query<LogQuery>) ->
             div { label { "To" } input type="date" name="to" value=(q.to.clone().unwrap_or_default()); }
             button type="submit" { "Filter" }
             a class="btn" href=(format!("/admin/export?format=native&{}", query_string(&q, 0))) { "Export" }
+            @if is_live(&q) {
+                // Shown by app.js, which does the polling.
+                label data-live-toggle hidden { input type="checkbox" checked; " Live" }
+                span data-live-error role="status" hidden { "⚠ Not updating. Trying again…" }
+            }
         }
         div class="card" {
             table class="grid" {
                 thead { tr {
                     th { "Time" } th { "Key" } th { "Model" } th { "Endpoint" }
-                    th { "Status" } th { "Latency" } th { "Tokens" } th { "Source" }
+                    th { "Status" } th class="num" { "Latency" } th class="num" { "First token" }
+                    th class="num" { "Tokens/s" } th class="num" { "Tokens" } th class="num" { "Cost" }
+                    th { "Source" }
                 } }
-                tbody {
-                    @if rows.is_empty() { tr { td colspan="8" class="muted" { "No requests match." } } }
-                    @for r in &rows {
-                        tr class="clickable" data-href=(format!("/admin/logs/{}", r.id)) {
-                            td { (fmt_ts(r.ts)) }
-                            td { (r.key_name.clone().unwrap_or_else(|| "—".into())) }
-                            td { (r.model.clone().unwrap_or_else(|| "—".into())) }
-                            td class="mono" { (r.endpoint) }
-                            td { (status_badge(r.status)) }
-                            td { (r.latency_ms) " ms" }
-                            td { (r.prompt_tokens) " / " (r.completion_tokens) }
-                            td {
-                                @if r.usage_source == "upstream" { span class="badge badge-success" { "exact" } }
-                                // "none" is not a worse estimate, it is the
-                                // absence of one: an audio upload or a
-                                // rejected request has no tokens to count.
-                                @else if r.usage_source == "none" { span class="badge badge-muted" { "n/a" } }
-                                @else { span class="badge badge-warning" { "est." } }
-                            }
-                        }
-                    }
-                }
+                (rows_body(&rows, &q, &rates))
             }
         }
         div class="row" {
@@ -279,7 +398,7 @@ pub fn render_payload(body: &[u8], download_url: &str) -> Markup {
 }
 
 /// (ts, key_name, model, endpoint, status, latency, ttfb, prompt_tokens,
-/// completion_tokens, usage_source, error, req_headers, resp_headers, queue_ms)
+/// completion_tokens, usage_source, error, req_headers, resp_headers, queue_ms, times)
 type DetailRow = (
     i64,
     Option<String>,
@@ -295,6 +414,7 @@ type DetailRow = (
     String,
     String,
     Option<u32>,
+    Times,
 );
 
 pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> Response {
@@ -304,10 +424,12 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
         .call(move |c| {
             let v = c
                 .query_row(
-                    "SELECT r.ts, k.name, r.model, r.endpoint, r.status, r.latency_ms, r.ttfb_ms,
+                    &format!(
+                        "SELECT r.ts, k.name, r.model, r.endpoint, r.status, r.latency_ms, r.ttfb_ms,
                             r.prompt_tokens, r.completion_tokens, r.usage_source, r.error,
-                            COALESCE(r.req_headers, '{}'), COALESCE(r.resp_headers, '{}'), r.queue_ms
-                     FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id WHERE r.id = ?1",
+                            COALESCE(r.req_headers, '{{}}'), COALESCE(r.resp_headers, '{{}}'), r.queue_ms, {GPU_COLS}
+                     FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id WHERE r.id = ?1"
+                    ),
                     [idq],
                     |r| {
                         Ok((
@@ -325,6 +447,7 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                             r.get(11)?,
                             r.get(12)?,
                             r.get(13)?,
+                            Times::from_row(r, 14)?,
                         ))
                     },
                 )
@@ -340,12 +463,32 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
         Ok(v) => v,
         Err(e) => return err500(e),
     };
-    let Some((ts, key_name, model, endpoint, status, latency, ttfb, pt, ct, src, error, req_h, resp_h, queue_ms)) = row
+    let Some((
+        ts,
+        key_name,
+        model,
+        endpoint,
+        status,
+        latency,
+        ttfb,
+        pt,
+        ct,
+        src,
+        error,
+        req_h,
+        resp_h,
+        queue_ms,
+        times,
+    )) = row
     else {
         return (StatusCode::NOT_FOUND, "no such request").into_response();
     };
     let bodies = match crate::logstore::get_bodies(&st.db, &id).await {
         Ok(b) => b.unwrap_or_default(),
+        Err(e) => return err500(e),
+    };
+    let rates = match cost::rates(&st.db).await {
+        Ok(r) => r,
         Err(e) => return err500(e),
     };
     let pretty_headers = |raw: &str| -> String {
@@ -359,6 +502,15 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
             div class="measure" { div class="measure-figure" { (latency) " ms" } div class="measure-sub" {
                 "latency" @if let Some(t) = ttfb { " (TTFB " (t) " ms)" }
                 @if let Some(q) = queue_ms { " · Queued " (q) " ms" } } }
+            @if let (Some(p), Some(o), Some(u)) = (times.prompt_ms, times.output_ms, times.unsplit_ms) {
+                div class="measure" { div class="measure-figure" { (times.cost(&rates)) } div class="measure-sub" {
+                    "electricity cost · GPU time: "
+                    @if p + o > 0 { "input " (fmt_duration(p)) ", output " (fmt_duration(o)) }
+                    @if p + o > 0 && u > 0 { ", " }
+                    @if u > 0 || p + o == 0 { "other " (fmt_duration(u)) } } }
+                div class="measure" { div class="measure-figure" { (times.tokens_per_sec(ct, &src)) }
+                    div class="measure-sub" { "tokens/s · first token " (times.first_token()) } }
+            }
             div class="measure" { div class="measure-figure" { (pt) " / " (ct) } div class="measure-sub" { "tokens (" (src) ")" } }
             div class="measure" { div class="measure-figure" { (model.clone().unwrap_or_else(|| "—".into())) }
                 div class="measure-sub" { (key_name.clone().unwrap_or_else(|| "—".into())) " · " (fmt_ts(ts)) } }

@@ -1,8 +1,10 @@
 pub mod admin;
 pub mod catalog;
 pub mod config;
+pub mod cost;
 pub mod db;
 pub mod export;
+pub mod gpu;
 pub mod keys;
 pub mod logstore;
 pub mod metering;

@@ -4,6 +4,21 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- Electricity cost of inference: per request in the log, per model and key on the dashboard, and as a chart. It is GPU time × power × price per kWh, by default 250 W and 0.37, both editable in *Settings*. Requests logged before this version have no GPU time.
+- Tokens per second, time to first token and GPU time, per request and per model, and the cost per million input, output and mixed tokens per model.
+- The newest page of the request log updates itself every two seconds. *Live* pauses it.
+- Exports include the measured times.
+- The API keys page shows when each key was last used, and its table can be sorted by any column.
+
+### Changed
+- An htmx request with an expired session answers `401` and moves the page to the login, instead of putting the login page into the element that asked.
+- API keys revoked more than 30 days ago are no longer listed on the API keys page.
+
+### Fixed
+- The favicon was black on dark browser tabs.
+- Filtering the request log without choosing a key answered `400`.
+
 ## [2026.12.2] - 2026-12-22
 
 ### Added

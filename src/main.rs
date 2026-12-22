@@ -72,6 +72,7 @@ async fn main() -> Result<()> {
             std::time::Duration::from_secs(cfg.api_auth_lockout_secs),
         )),
         queues: inginx::queue::Queues::new(cfg.queue_config()),
+        gpu: Default::default(),
     };
 
     if let Some(token) = admin::auth::ensure_setup_token(&db).await? {

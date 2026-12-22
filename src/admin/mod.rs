@@ -34,6 +34,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/route-maps/{id}/rows", post(routes::add_row))
         .route("/admin/route-rows/{id}/delete", post(routes::delete_row))
         .route("/admin/logs", get(logs::logs_page))
+        .route("/admin/logs/rows", get(logs::log_rows))
         .route("/admin/logs/{id}", get(logs::log_detail))
         .route("/admin/logs/{id}/download", get(logs::log_download))
         .route("/admin/tools", get(tools::tools_page))
@@ -42,6 +43,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/api/stats", get(dashboard::stats_api))
         .route("/admin/settings", get(dashboard::settings_page))
         .route("/admin/settings/retention", post(dashboard::save_retention))
+        .route("/admin/settings/cost", post(dashboard::save_cost))
         .route("/admin/settings/password", post(dashboard::change_password))
         .route("/admin/settings/rp", post(dashboard::save_rp))
         .route("/admin/settings/passkeys/{id}/delete", post(dashboard::delete_passkey))
@@ -354,6 +356,7 @@ mod tests {
         // seed two rows directly
         for (model, status) in [("m1", 200u16), ("m2", 500u16)] {
             let rec = crate::logstore::LogRecord {
+                gpu: None,
                 queue_ms: None,
                 id: ulid::Ulid::generate().to_string(),
                 ts: crate::db::now(),
@@ -413,6 +416,7 @@ mod tests {
             .await
             .unwrap();
         st.log.send(crate::logstore::LogRecord {
+            gpu: None,
             queue_ms: None,
             id: ulid::Ulid::generate().to_string(),
             ts: crate::db::now(),
@@ -624,6 +628,7 @@ mod tests {
         let (st, app, cookie) = logged_in().await;
         let id = ulid::Ulid::generate().to_string();
         st.log.send(crate::logstore::LogRecord {
+            gpu: None,
             queue_ms: Some(1234),
             id: id.clone(),
             ts: crate::db::now(),
@@ -781,5 +786,277 @@ mod tests {
         let (_, body) = get_page(&app, "/admin/routes", &cookie).await;
         assert!(body.contains(">suspended</span>"), "{body}");
         assert!(body.contains("the reason text"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn cost_settings_save_validate_and_reset() {
+        use crate::cost::{rates, Rates};
+        let (st, app, cookie) = logged_in().await;
+        let save = |form: &'static str| post_form(&app, "/admin/settings/cost", form, &cookie);
+
+        assert_eq!(save("gpu_watts=300&electricity_price_kwh=0,30").await.0, StatusCode::SEE_OTHER);
+        let saved = Rates { watts: 300.0, price_kwh: 0.3 };
+        assert_eq!(rates(&st.db).await.unwrap(), saved);
+        let (_, page) = get_page(&app, "/admin/settings", &cookie).await;
+        assert!(page.contains("Inference cost") && page.contains("value=\"300\""), "{page}");
+
+        for bad in ["0", "-1", "NaN"] {
+            for form in [
+                format!("gpu_watts={bad}&electricity_price_kwh=0.5"),
+                format!("gpu_watts=100&electricity_price_kwh={bad}"),
+            ] {
+                let (status, _) = post_form(&app, "/admin/settings/cost", &form, &cookie).await;
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{form}");
+                assert_eq!(rates(&st.db).await.unwrap(), saved, "{form}");
+            }
+        }
+
+        assert_eq!(save("gpu_watts=&electricity_price_kwh=").await.0, StatusCode::SEE_OTHER);
+        assert_eq!(rates(&st.db).await.unwrap(), Rates::default());
+    }
+
+    #[tokio::test]
+    async fn dashboard_and_key_page_show_cost_and_speed() {
+        let (st, app, cookie) = logged_in().await;
+        // Usage from before GPU time was measured.
+        st.db
+            .call(|c| {
+                let hour = crate::db::now() / 3600 * 3600;
+                c.execute(
+                    "INSERT INTO usage_hourly (key_id, model, hour, n_requests, prompt_tokens, completion_tokens)
+                     VALUES (1, 'no-such-model', ?1, 4, 1000000, 1000000)",
+                    [hour],
+                )?;
+                c.execute(
+                    "INSERT OR IGNORE INTO api_keys (id, name, key_hash, key_prefix, all_models, created_at)
+                     VALUES (1, 'k', 'h', 'p', 1, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for path in ["/admin", "/admin/keys/1"] {
+            let (status, page) = get_page(&app, path, &cookie).await;
+            assert_eq!(status, StatusCode::OK);
+            for want in ["GPU time", "chart-cost", "no-such-model", "250 W", "—"] {
+                assert!(page.contains(want), "{path} lacks {want}: {page}");
+            }
+        }
+        st.db
+            .call(|c| {
+                Ok(c.execute(
+                    "UPDATE usage_hourly SET gpu_ms = 7560000, cmp_gpu_ms = 7560000, cmp_prompt_tokens = 1000000,
+                        cmp_completion_tokens = 1000000, split_prompt_ms = 3600000, split_output_ms = 3960000,
+                        split_prompt_tokens = 1000000, split_completion_tokens = 1000000,
+                        first_token_sum_ms = 1400, first_token_n = 1, gen_sum_ms = 1000, gen_tokens = 38",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        for path in ["/admin", "/admin/keys/1"] {
+            let (_, page) = get_page(&app, path, &cookie).await;
+            // cost, in, out, combined, GPU time, tok/s, first token
+            for want in [">0.19<", ">0.092<", ">0.10<", ">0.097<", ">2.1 h<", ">38.0<", ">1.4 s<"] {
+                assert!(page.contains(want), "{path} lacks {want}: {page}");
+            }
+        }
+        let (_, stats) = get_page(&app, "/admin/api/stats?range=24h", &cookie).await;
+        let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+        assert!(stats["cost"].as_array().unwrap().iter().any(|v| v.as_f64().unwrap() > 0.19), "{stats}");
+    }
+
+    /// Logs a request straight into the database.
+    async fn log_request(st: &AppState, id: &str, status: u16, source: &'static str) {
+        use crate::logstore::tests::{chat_rec, log};
+        let empty = serde_json::json!({});
+        let rec = chat_rec(id, crate::db::now(), 1, status, empty.clone(), empty);
+        let gpu = crate::gpu::Measured {
+            prompt_ms: 100,
+            output_ms: 400,
+            unsplit_ms: 0,
+            first_token_ms: Some(80),
+            gen_ms: Some(500),
+        };
+        let usage = crate::metering::Usage { prompt_tokens: 10, completion_tokens: 20 };
+        log(&st.db, crate::logstore::LogRecord { usage, usage_source: source, gpu: Some(gpu), ..rec }).await;
+    }
+
+    /// The URL the live table polls, if it is live.
+    fn poll_url(html: &str) -> Option<String> {
+        let rest = html.split_once("hx-get=\"")?.1;
+        Some(rest.split_once('"')?.0.replace("&amp;", "&"))
+    }
+
+    #[tokio::test]
+    async fn live_rows_answer_only_when_changed() {
+        let (st, app, cookie) = logged_in().await;
+        log_request(&st, "01A", 200, "upstream").await;
+        let (_, page) = get_page(&app, "/admin/logs", &cookie).await;
+        let url = poll_url(&page).expect("the newest page is live");
+        assert_eq!(get_page(&app, &url, &cookie).await, (StatusCode::NO_CONTENT, String::new()));
+
+        log_request(&st, "01B", 200, "upstream").await;
+        let (status, rows) = get_page(&app, &url, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(rows.starts_with("<tbody"), "{rows}");
+        assert!(rows.find("/admin/logs/01B").unwrap() < rows.find("/admin/logs/01A").unwrap(), "{rows}");
+        let next = poll_url(&rows).unwrap();
+        assert_ne!(next, url);
+        assert_eq!(get_page(&app, &next, &cookie).await.0, StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn live_rows_keep_filters() {
+        let (st, app, cookie) = logged_in().await;
+        let (_, page) = get_page(&app, "/admin/logs?status=5xx&model=m", &cookie).await;
+        let url = poll_url(&page).unwrap();
+        log_request(&st, "01A", 200, "upstream").await;
+        assert_eq!(get_page(&app, &url, &cookie).await.0, StatusCode::NO_CONTENT);
+        log_request(&st, "01B", 502, "upstream").await;
+        let (status, rows) = get_page(&app, &url, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(rows.contains("/admin/logs/01B") && !rows.contains("/admin/logs/01A"), "{rows}");
+    }
+
+    #[tokio::test]
+    async fn empty_filter_fields_mean_any() {
+        let (st, app, cookie) = logged_in().await;
+        log_request(&st, "01A", 200, "upstream").await;
+        log_request(&st, "01B", 502, "upstream").await;
+        // What the browser sends for a form with only the status chosen.
+        let (status, page) = get_page(&app, "/admin/logs?key=&model=&status=5xx&from=&to=", &cookie).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        assert!(page.contains("/admin/logs/01B") && !page.contains("/admin/logs/01A"), "{page}");
+        assert!(poll_url(&page).is_some());
+    }
+
+    #[tokio::test]
+    async fn only_the_newest_open_ended_page_is_live() {
+        let (_, app, cookie) = logged_in().await;
+        for (query, live) in [("", true), ("?from=2026-01-01", true), ("?page=1", false), ("?to=2026-01-01", false)] {
+            let (_, page) = get_page(&app, &format!("/admin/logs{query}"), &cookie).await;
+            assert_eq!(poll_url(&page).is_some(), live, "{query}");
+            assert_eq!(page.contains("data-live-toggle"), live, "{query}");
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_session_redirects_htmx_as_a_whole() {
+        let (_, app, _) = logged_in().await;
+        let req = |htmx: bool| {
+            let mut b = axum::http::Request::builder().uri("/admin/logs/rows");
+            if htmx {
+                b = b.header("HX-Request", "true");
+            }
+            app.clone().oneshot(b.body(axum::body::Body::empty()).unwrap())
+        };
+        let r = req(true).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(r.headers()["HX-Redirect"], "/admin/login");
+        assert!(axum::body::to_bytes(r.into_body(), 1024).await.unwrap().is_empty());
+        let r = req(false).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/admin/login");
+    }
+
+    #[tokio::test]
+    async fn log_shows_speed_and_cost() {
+        let (st, app, cookie) = logged_in().await;
+        log_request(&st, "01A", 200, "upstream").await;
+        // 500 ms at 250 W and 0.37 per kWh.
+        let cost = ">0.000013<";
+        for path in ["/admin/logs", "/admin/logs/01A"] {
+            let (_, page) = get_page(&app, path, &cookie).await;
+            for want in ["40.0", "80 ms", cost] {
+                assert!(page.contains(want), "{path} lacks {want}: {page}");
+            }
+        }
+        let (_, detail) = get_page(&app, "/admin/logs/01A", &cookie).await;
+        assert!(detail.contains("input 100 ms") && detail.contains("output 400 ms"), "{detail}");
+
+        log_request(&st, "01B", 200, "estimated").await;
+        let (_, page) = get_page(&app, "/admin/logs/01B", &cookie).await;
+        assert!(page.contains(cost) && !page.contains("40.0"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn own_assets_are_linked_by_version() {
+        let (_, app, cookie) = logged_in().await;
+        let (_, page) = get_page(&app, "/admin", &cookie).await;
+        for file in ["app.css", "app.js", "dashboard.js"] {
+            let want = format!("/admin/assets/{file}?v={}\"", env!("CARGO_PKG_VERSION"));
+            assert!(page.contains(&want), "{want}");
+        }
+    }
+
+    async fn add_key(st: &AppState, id: i64, name: &'static str, revoked_days_ago: Option<i64>) {
+        let revoked = revoked_days_ago.map(|d| crate::db::now() - d * 86_400);
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, all_models, created_at, revoked_at)
+                     VALUES (?1, ?2, ?2, 'p', 1, 0, ?3)",
+                    (id, name, revoked),
+                )?)
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn keys_revoked_over_30_days_ago_leave_the_keys_page() {
+        let (st, app, cookie) = logged_in().await;
+        add_key(&st, 11, "still-active", None).await;
+        add_key(&st, 12, "revoked-lately", Some(29)).await;
+        add_key(&st, 13, "revoked-long-ago", Some(31)).await;
+        let (_, page) = get_page(&app, "/admin/keys", &cookie).await;
+        assert!(page.contains("still-active") && page.contains("revoked-lately"), "{page}");
+        assert!(!page.contains("revoked-long-ago"), "{page}");
+        // The log can still be narrowed to it.
+        let (_, page) = get_page(&app, "/admin/logs", &cookie).await;
+        assert!(page.contains("revoked-long-ago"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn keys_page_shows_when_a_key_was_last_used() {
+        use crate::logstore::tests::{chat_rec, log};
+        let (st, app, cookie) = logged_in().await;
+        for (id, name) in [(11, "logged"), (12, "pruned"), (13, "unused")] {
+            add_key(&st, id, name, None).await;
+        }
+        let empty = serde_json::json!({});
+        // 2026-01-02 03:04 and 05:06 UTC; the second one's log row is pruned.
+        for (id, key, ts) in [("A", 11, 1_767_323_040), ("B", 12, 1_767_330_360)] {
+            log(&st.db, chat_rec(id, ts, key, 200, empty.clone(), empty.clone())).await;
+        }
+        st.db.call(|c| Ok(c.execute("DELETE FROM requests WHERE id = 'B'", [])?)).await.unwrap();
+        let (_, page) = get_page(&app, "/admin/keys", &cookie).await;
+        assert!(page.contains("Last used"), "{page}");
+        let row = |id: i64| {
+            let from = page.find(&format!("data-href=\"/admin/keys/{id}\"")).unwrap();
+            page[from..].split("</tr>").next().unwrap().to_string()
+        };
+        assert!(row(11).contains("data-sort=\"1767323040\">2026-01-02 03:04<"), "{}", row(11));
+        assert!(row(12).contains(">2026-01-02 05:00<"), "{}", row(12));
+        assert!(row(13).contains(">never<"), "{}", row(13));
+    }
+
+    #[tokio::test]
+    async fn favicon_follows_the_system_theme() {
+        let (_, app, cookie) = logged_in().await;
+        let (_, page) = get_page(&app, "/admin", &cookie).await;
+        for (file, scheme) in [("logo.svg", "light"), ("logo-dark.svg", "dark")] {
+            assert!(
+                page.contains(&format!(
+                    "href=\"/admin/assets/{file}\" type=\"image/svg+xml\" media=\"(prefers-color-scheme: {scheme})\""
+                )),
+                "{file}"
+            );
+        }
+        let (status, svg) = get_page(&app, "/admin/assets/logo-dark.svg", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(svg.contains("#e2e4ec") && !svg.contains("currentColor"), "{svg}");
     }
 }

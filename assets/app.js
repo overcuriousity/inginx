@@ -143,3 +143,91 @@
   wireAll();
   document.body.addEventListener('htmx:afterSwap', wireAll);
 })();
+
+// The live request log. htmx's own `every 2s` cannot skip hidden tabs here:
+// its trigger conditions need eval, which the Content-Security-Policy forbids.
+(function () {
+  var toggle = document.querySelector('[data-live-toggle]');
+  var error = document.querySelector('[data-live-error]');
+  if (!toggle || !error) return;
+  toggle.hidden = false;
+  var box = toggle.querySelector('input');
+  function isTable(e) { return e.target.matches && e.target.matches('[data-live]'); }
+
+  setInterval(function () {
+    var table = document.querySelector('[data-live]');
+    if (!table || !window.htmx || document.hidden || !box.checked) return;
+    if (table.classList.contains('htmx-request')) return;
+    // Replacing the rows would drop a selection someone is about to copy.
+    var sel = window.getSelection();
+    if (sel && !sel.isCollapsed && table.contains(sel.anchorNode)) return;
+    window.htmx.trigger(table, 'poll');
+  }, 2000);
+
+  ['htmx:sendError', 'htmx:responseError', 'htmx:timeout'].forEach(function (name) {
+    document.addEventListener(name, function (e) { if (isTable(e)) error.hidden = false; });
+  });
+  document.addEventListener('htmx:beforeSwap', function (e) {
+    if (isTable(e) && e.detail.xhr.status < 400) error.hidden = true;
+  });
+})();
+
+// Sortable tables. A `data-sortable` table's `th[data-sort-by]` become
+// buttons; number columns sort by the cells' `data-sort`, and cells without
+// one stay last either way. The choice survives an htmx swap of the table.
+(function () {
+  var chosen = {};
+
+  function sort(table, index, dir) {
+    var heads = table.tHead.rows[0].cells;
+    var number = heads[index].getAttribute('data-sort-by') === 'number';
+    function key(row) {
+      var cell = row.cells[index];
+      if (!number) return cell ? cell.textContent.trim() : null;
+      var v = cell && cell.getAttribute('data-sort');
+      return v === null || v === undefined ? null : Number(v);
+    }
+    var body = table.tBodies[0];
+    Array.prototype.slice.call(body.rows)
+      .map(function (row) { return { row: row, key: key(row) }; })
+      .sort(function (a, b) {
+        if (a.key === null || b.key === null) return (a.key === null) - (b.key === null);
+        return dir * (number ? a.key - b.key : a.key.localeCompare(b.key, undefined, { numeric: true }));
+      })
+      .forEach(function (r) { body.appendChild(r.row); });
+    Array.prototype.forEach.call(heads, function (th, i) {
+      if (i === index) th.setAttribute('aria-sort', dir > 0 ? 'ascending' : 'descending');
+      else th.removeAttribute('aria-sort');
+    });
+  }
+
+  function wire(table) {
+    if (table.dataset.sortWired) return;
+    table.dataset.sortWired = '1';
+    var name = table.getAttribute('data-sortable');
+    Array.prototype.forEach.call(table.tHead.rows[0].cells, function (th, i) {
+      if (!th.hasAttribute('data-sort-by')) return;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sort';
+      btn.textContent = th.textContent;
+      th.textContent = '';
+      th.appendChild(btn);
+      btn.addEventListener('click', function () {
+        var was = chosen[name];
+        // Names from A, but the newest date and the largest count first.
+        var first = th.getAttribute('data-sort-by') === 'number' ? -1 : 1;
+        var dir = was && was.index === i ? -was.dir : first;
+        chosen[name] = { index: i, dir: dir };
+        sort(table, i, dir);
+      });
+    });
+    if (chosen[name]) sort(table, chosen[name].index, chosen[name].dir);
+  }
+
+  function wireAll() {
+    Array.prototype.forEach.call(document.querySelectorAll('table[data-sortable]'), wire);
+  }
+  wireAll();
+  document.addEventListener('htmx:afterSwap', wireAll);
+})();

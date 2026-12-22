@@ -7,6 +7,7 @@
 //! touches the request bodies, which is why a year of statistics survives a
 //! retention policy that keeps only a week of payloads.
 
+use crate::cost::Rates;
 use crate::db::{now, Db};
 use anyhow::Result;
 
@@ -102,6 +103,75 @@ impl Filter {
     }
 }
 
+/// GPU time and speed, summed: the columns of `usage_hourly` by the same
+/// names. Prices use `split_` and `cmp_` sums only, where time and tokens
+/// belong to the same requests.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize)]
+pub struct Perf {
+    pub gpu_ms: i64,
+    pub cmp_gpu_ms: i64,
+    pub cmp_prompt_tokens: i64,
+    pub cmp_completion_tokens: i64,
+    pub split_prompt_ms: i64,
+    pub split_output_ms: i64,
+    pub split_prompt_tokens: i64,
+    pub split_completion_tokens: i64,
+    pub first_token_sum_ms: i64,
+    pub first_token_n: i64,
+    pub gen_sum_ms: i64,
+    pub gen_tokens: i64,
+}
+
+/// Selects the sums `Perf::from_row` reads.
+const PERF_SUMS: &str = "COALESCE(SUM(gpu_ms), 0), COALESCE(SUM(cmp_gpu_ms), 0), COALESCE(SUM(cmp_prompt_tokens), 0),
+    COALESCE(SUM(cmp_completion_tokens), 0), COALESCE(SUM(split_prompt_ms), 0), COALESCE(SUM(split_output_ms), 0),
+    COALESCE(SUM(split_prompt_tokens), 0), COALESCE(SUM(split_completion_tokens), 0), COALESCE(SUM(first_token_sum_ms), 0),
+    COALESCE(SUM(first_token_n), 0), COALESCE(SUM(gen_sum_ms), 0), COALESCE(SUM(gen_tokens), 0)";
+
+impl Perf {
+    /// Reads `PERF_SUMS`, which start at column `at`.
+    fn from_row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Perf> {
+        Ok(Perf {
+            gpu_ms: r.get(at)?,
+            cmp_gpu_ms: r.get(at + 1)?,
+            cmp_prompt_tokens: r.get(at + 2)?,
+            cmp_completion_tokens: r.get(at + 3)?,
+            split_prompt_ms: r.get(at + 4)?,
+            split_output_ms: r.get(at + 5)?,
+            split_prompt_tokens: r.get(at + 6)?,
+            split_completion_tokens: r.get(at + 7)?,
+            first_token_sum_ms: r.get(at + 8)?,
+            first_token_n: r.get(at + 9)?,
+            gen_sum_ms: r.get(at + 10)?,
+            gen_tokens: r.get(at + 11)?,
+        })
+    }
+
+    pub fn tokens_per_sec(&self) -> Option<f64> {
+        (self.gen_sum_ms > 0).then(|| self.gen_tokens as f64 * 1000.0 / self.gen_sum_ms as f64)
+    }
+
+    /// The average time to the first token.
+    pub fn first_token_ms(&self) -> Option<i64> {
+        (self.first_token_n > 0).then(|| self.first_token_sum_ms / self.first_token_n)
+    }
+
+    /// Cost per million input tokens.
+    pub fn price_in(&self, r: &Rates) -> Option<f64> {
+        r.per_million(self.split_prompt_ms, self.split_prompt_tokens)
+    }
+
+    /// Cost per million output tokens.
+    pub fn price_out(&self, r: &Rates) -> Option<f64> {
+        r.per_million(self.split_output_ms, self.split_completion_tokens)
+    }
+
+    /// Cost per million tokens of either kind.
+    pub fn price_combined(&self, r: &Rates) -> Option<f64> {
+        r.per_million(self.cmp_gpu_ms, self.cmp_prompt_tokens + self.cmp_completion_tokens)
+    }
+}
+
 /// A time series, one array per measure — the shape uPlot wants, and the
 /// shape `/admin/api/stats` returns.
 #[derive(Debug, Default, serde::Serialize)]
@@ -112,48 +182,50 @@ pub struct Series {
     pub prompt_tokens: Vec<i64>,
     pub completion_tokens: Vec<i64>,
     pub errors: Vec<i64>,
+    pub cost: Vec<f64>,
     /// Echoed back so a client knows what it is drawing.
     pub bucket_secs: i64,
 }
 
 /// Buckets with no traffic are emitted as zeroes rather than skipped: a gap in
 /// a line chart reads as missing data, and "nobody called" is not missing.
-pub async fn series(db: &Db, r: Range, filter: &Filter) -> Result<Series> {
+pub async fn series(db: &Db, r: Range, filter: &Filter, rates: &Rates) -> Result<Series> {
     let since = r.since(db).await?;
     let bucket = r.bucket_secs;
     let where_extra = filter.sql("");
     let binds = filter.bind(since);
     let sql = format!(
         "SELECT hour - (hour % :bucket) AS b, SUM(n_requests), SUM(prompt_tokens),
-                SUM(completion_tokens), SUM(n_errors)
+                SUM(completion_tokens), SUM(n_errors), SUM(gpu_ms)
          FROM usage_hourly WHERE hour >= :since{where_extra}
          GROUP BY b ORDER BY b"
     );
-    let rows: Vec<(i64, i64, i64, i64, i64)> = db
+    let rows: Vec<(i64, [i64; 5])> = db
         .call(move |c| {
             let mut stmt = c.prepare(&sql)?;
             let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":bucket", &bucket)];
             for (name, value) in binds.iter() {
                 params.push((name, value.as_ref()));
             }
-            let rows =
-                stmt.query_map(params.as_slice(), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+            let rows = stmt.query_map(params.as_slice(), |r| {
+                Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]))
+            })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
 
-    let map: std::collections::HashMap<i64, (i64, i64, i64, i64)> =
-        rows.into_iter().map(|(b, r, p, c, e)| (b, (r, p, c, e))).collect();
+    let map: std::collections::HashMap<i64, [i64; 5]> = rows.into_iter().collect();
     let mut s = Series { bucket_secs: bucket, ..Default::default() };
     let end = now();
     let mut b = since;
     while b <= end {
-        let (r, p, c, e) = map.get(&b).copied().unwrap_or_default();
+        let [r, p, c, e, gpu_ms] = map.get(&b).copied().unwrap_or_default();
         s.buckets.push(b);
         s.requests.push(r);
         s.prompt_tokens.push(p);
         s.completion_tokens.push(c);
         s.errors.push(e);
+        s.cost.push(rates.cost(gpu_ms));
         b += bucket;
     }
     Ok(s)
@@ -170,6 +242,7 @@ pub struct Row {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub errors: i64,
+    pub perf: Perf,
 }
 
 impl Row {
@@ -191,19 +264,21 @@ pub async fn breakdown(db: &Db, r: Range, filter: &Filter, by: By, limit: i64) -
     let since = r.since(db).await?;
     let binds = filter.bind(since);
     let select = match by {
-        By::Model => {
+        By::Model => format!(
             "SELECT COALESCE(NULLIF(model, ''), '(none)'), NULL, SUM(n_requests),
-                    SUM(prompt_tokens), SUM(completion_tokens), SUM(n_errors)
+                    SUM(prompt_tokens), SUM(completion_tokens), SUM(n_errors), {PERF_SUMS}
              FROM usage_hourly u"
-        }
+        ),
         By::Key => {
             // `key_id = -1` is the rollup's placeholder for traffic that
             // carried no valid key — a rejected request. It has no page to
             // link to, which `id` being NULL says.
-            "SELECT COALESCE(k.name, CASE WHEN u.key_id < 0 THEN '(no key)' ELSE '(deleted key)' END),
+            format!(
+                "SELECT COALESCE(k.name, CASE WHEN u.key_id < 0 THEN '(no key)' ELSE '(deleted key)' END),
                     CASE WHEN u.key_id < 0 THEN NULL ELSE u.key_id END, SUM(u.n_requests),
-                    SUM(u.prompt_tokens), SUM(u.completion_tokens), SUM(u.n_errors)
+                    SUM(u.prompt_tokens), SUM(u.completion_tokens), SUM(u.n_errors), {PERF_SUMS}
              FROM usage_hourly u LEFT JOIN api_keys k ON k.id = u.key_id"
+            )
         }
     };
     // The key breakdown joins, so its columns need the table alias.
@@ -235,6 +310,7 @@ pub async fn breakdown(db: &Db, r: Range, filter: &Filter, by: By, limit: i64) -
                 prompt_tokens: r.get(3)?,
                 completion_tokens: r.get(4)?,
                 errors: r.get(5)?,
+                perf: Perf::from_row(r, 6)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -249,6 +325,7 @@ pub struct Totals {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub errors: i64,
+    pub perf: Perf,
 }
 
 impl Totals {
@@ -263,7 +340,7 @@ pub async fn totals(db: &Db, r: Range, filter: &Filter) -> Result<Totals> {
     let binds = filter.bind(since);
     let sql = format!(
         "SELECT COALESCE(SUM(n_requests), 0), COALESCE(SUM(prompt_tokens), 0),
-                COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(n_errors), 0)
+                COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(n_errors), 0), {PERF_SUMS}
          FROM usage_hourly WHERE hour >= :since{where_extra}"
     );
     db.call(move |c| {
@@ -278,6 +355,7 @@ pub async fn totals(db: &Db, r: Range, filter: &Filter) -> Result<Totals> {
                 prompt_tokens: r.get(1)?,
                 completion_tokens: r.get(2)?,
                 errors: r.get(3)?,
+                perf: Perf::from_row(r, 4)?,
             })
         })?)
     })
@@ -288,11 +366,11 @@ pub async fn totals(db: &Db, r: Range, filter: &Filter) -> Result<Totals> {
 /// than one per row.
 pub async fn totals_by_key(db: &Db) -> Result<std::collections::HashMap<i64, Totals>> {
     db.call(|c| {
-        let mut stmt = c.prepare(
+        let mut stmt = c.prepare(&format!(
             "SELECT key_id, SUM(n_requests), SUM(prompt_tokens), SUM(completion_tokens),
-                    SUM(n_errors)
+                    SUM(n_errors), {PERF_SUMS}
              FROM usage_hourly GROUP BY key_id",
-        )?;
+        ))?;
         let rows = stmt.query_map([], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
@@ -301,12 +379,25 @@ pub async fn totals_by_key(db: &Db) -> Result<std::collections::HashMap<i64, Tot
                     prompt_tokens: r.get(2)?,
                     completion_tokens: r.get(3)?,
                     errors: r.get(4)?,
+                    perf: Perf::from_row(r, 5)?,
                 },
             ))
         })?;
         Ok(rows.collect::<rusqlite::Result<std::collections::HashMap<_, _>>>()?)
     })
     .await
+}
+
+/// A duration to about two digits.
+pub fn fmt_duration(ms: i64) -> String {
+    let s = ms as f64 / 1000.0;
+    match ms {
+        ..1_000 => format!("{ms} ms"),
+        1_000..10_000 => format!("{s:.1} s"),
+        10_000..60_000 => format!("{s:.0} s"),
+        60_000..3_600_000 => format!("{:.0} min", s / 60.0),
+        _ => format!("{:.1} h", s / 3600.0),
+    }
 }
 
 /// Thousands separators, because a token count is read for its magnitude and
@@ -360,7 +451,7 @@ mod tests {
     async fn series_fills_empty_buckets() {
         let db = testdb().await;
         seed(&db, 1, "m", this_hour(), 10, 5).await;
-        let s = series(&db, range(Some("24h")), &Filter::default()).await.unwrap();
+        let s = series(&db, range(Some("24h")), &Filter::default(), &Rates::default()).await.unwrap();
         assert_eq!(s.bucket_secs, 3600);
         // 24 hours of hourly buckets, whether or not anything happened in them.
         assert!(s.buckets.len() >= 24, "got {}", s.buckets.len());
@@ -375,7 +466,7 @@ mod tests {
         let h = this_hour();
         seed(&db, 1, "m", h, 10, 0).await;
         seed(&db, 1, "m", h - 3600, 7, 0).await;
-        let s = series(&db, range(Some("30d")), &Filter::default()).await.unwrap();
+        let s = series(&db, range(Some("30d")), &Filter::default(), &Rates::default()).await.unwrap();
         assert_eq!(s.bucket_secs, 86_400);
         assert_eq!(s.prompt_tokens.iter().sum::<i64>(), 17);
     }
@@ -425,6 +516,67 @@ mod tests {
         let map = totals_by_key(&db).await.unwrap();
         assert_eq!(map[&1].total_tokens(), 11);
         assert_eq!(map[&2].total_tokens(), 4);
+    }
+
+    async fn set_gpu(db: &Db, model: &'static str, gpu_ms: i64) {
+        db.call(move |c| Ok(c.execute("UPDATE usage_hourly SET gpu_ms = ?1 WHERE model = ?2", (gpu_ms, model))?))
+            .await
+            .unwrap();
+    }
+
+    #[test]
+    fn perf_formulas() {
+        let r = Rates::default();
+        let p = Perf {
+            split_prompt_ms: 3_600_000,
+            split_prompt_tokens: 1_000_000,
+            split_output_ms: 7_200_000,
+            split_completion_tokens: 1_000_000,
+            cmp_gpu_ms: 3_600_000,
+            cmp_prompt_tokens: 400_000,
+            cmp_completion_tokens: 100_000,
+            first_token_sum_ms: 900,
+            first_token_n: 3,
+            gen_sum_ms: 500,
+            gen_tokens: 20,
+            ..Default::default()
+        };
+        let near = |got: Option<f64>, want: f64| assert!((got.unwrap() - want).abs() < 1e-9, "{got:?} {want}");
+        near(p.price_in(&r), 0.0925);
+        near(p.price_out(&r), 0.185);
+        near(p.price_combined(&r), 0.185);
+        near(p.tokens_per_sec(), 40.0);
+        assert_eq!(p.first_token_ms(), Some(300));
+
+        let none = Perf::default();
+        assert!(none.price_in(&r).is_none() && none.price_out(&r).is_none() && none.price_combined(&r).is_none());
+        assert!(none.tokens_per_sec().is_none() && none.first_token_ms().is_none());
+    }
+
+    #[tokio::test]
+    async fn gpu_time_reaches_every_query() {
+        let db = testdb().await;
+        seed(&db, 1, "a", this_hour(), 10, 1).await;
+        set_gpu(&db, "a", 3_600_000).await;
+        let (r, f) = (range(Some("24h")), Filter::default());
+        assert_eq!(totals(&db, r, &f).await.unwrap().perf.gpu_ms, 3_600_000);
+        for by in [By::Model, By::Key] {
+            assert_eq!(breakdown(&db, r, &f, by, 0).await.unwrap()[0].perf.gpu_ms, 3_600_000);
+        }
+        assert_eq!(totals_by_key(&db).await.unwrap()[&1].perf.gpu_ms, 3_600_000);
+        let s = series(&db, r, &f, &Rates::default()).await.unwrap();
+        assert_eq!(s.cost.len(), s.buckets.len());
+        assert!((s.cost.iter().sum::<f64>() - 0.0925).abs() < 1e-9);
+        assert_eq!(s.cost.iter().filter(|c| **c > 0.0).count(), 1);
+    }
+
+    #[test]
+    fn durations_are_short() {
+        for (ms, want) in
+            [(0, "0 ms"), (850, "850 ms"), (1400, "1.4 s"), (42_000, "42 s"), (720_000, "12 min"), (7_560_000, "2.1 h")]
+        {
+            assert_eq!(fmt_duration(ms), want);
+        }
     }
 
     #[test]
