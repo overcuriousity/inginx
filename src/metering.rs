@@ -65,6 +65,48 @@ pub fn extract_usage_sse(raw: &[u8]) -> Option<Usage> {
     native
 }
 
+/// llama-server's own measurement of a request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Timings {
+    pub prompt_ms: f64,
+    pub predicted_ms: f64,
+}
+
+fn timings_from(v: &Value) -> Option<Timings> {
+    let t = v.get("timings")?;
+    Some(Timings { prompt_ms: t.get("prompt_ms")?.as_f64()?, predicted_ms: t.get("predicted_ms")?.as_f64()? })
+}
+
+pub fn extract_timings_json(body: &[u8]) -> Option<Timings> {
+    timings_from(&serde_json::from_slice(body).ok()?)
+}
+
+/// The timings of the last SSE event that carries them.
+pub fn extract_timings_sse(raw: &[u8]) -> Option<Timings> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let payloads = text.lines().rev().filter_map(|l| l.strip_prefix("data:"));
+    payloads.filter(|p| p.contains("\"timings\"")).find_map(|p| timings_from(&serde_json::from_str(p.trim()).ok()?))
+}
+
+/// Whether an SSE event carries generated output, as opposed to a role, usage
+/// or status message.
+pub fn event_has_token(event: &[u8]) -> bool {
+    let filled = |v: &Value| v.as_str().is_some_and(|s| !s.is_empty());
+    let Ok(text) = std::str::from_utf8(event) else { return false };
+    text.lines().filter_map(|l| l.strip_prefix("data:")).any(|p| {
+        let Ok(v) = serde_json::from_str::<Value>(p.trim()) else { return false };
+        let in_choice = |c: &Value| {
+            let d = &c["delta"];
+            filled(&c["text"])
+                || ["content", "reasoning_content", "reasoning"].iter().any(|k| filled(&d[*k]))
+                || d["tool_calls"].as_array().is_some_and(|a| !a.is_empty())
+        };
+        v["choices"].as_array().is_some_and(|a| a.iter().any(in_choice))
+            || filled(&v["content"])
+            || (v["type"].as_str().is_some_and(|t| t.ends_with(".delta")) && filled(&v["delta"]))
+    })
+}
+
 /// Rewrites `model` to the upstream name and, for streaming requests, injects
 /// `stream_options.include_usage` when the client did not ask for it.
 /// Returns the (possibly rewritten) body and whether usage was injected.
@@ -314,5 +356,41 @@ mod tests {
     fn earlier_sse_usage_wins_over_later_native_counts() {
         let raw = b"data: {\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2}}\n\ndata: {\"tokens_evaluated\":4,\"tokens_predicted\":9}\n\ndata: [DONE]\n\n";
         assert_eq!(counts(extract_usage_sse(raw)), Some((1, 2)));
+    }
+
+    #[test]
+    fn timings_from_json_and_the_last_sse_event() {
+        let t = Some(Timings { prompt_ms: 12.5, predicted_ms: 40.0 });
+        let body = r#"{"timings":{"prompt_ms":12.5,"predicted_ms":40.0}}"#;
+        assert_eq!(extract_timings_json(body.as_bytes()), t);
+        let sse = format!("data: {{\"choices\":[]}}\n\ndata: {body}\n\ndata: [DONE]\n\n");
+        assert_eq!(extract_timings_sse(sse.as_bytes()), t);
+        assert_eq!(extract_timings_json(br#"{"timings":{"prompt_ms":12.5}}"#), None);
+        assert_eq!(extract_timings_sse(b"data: {\"choices\":[]}\n\n"), None);
+    }
+
+    #[test]
+    fn token_events_are_told_from_the_rest() {
+        for e in [
+            r#"{"choices":[{"delta":{"content":"H"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning_content":"H"}}]}"#,
+            r#"{"choices":[{"delta":{"reasoning":"H"}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0}]}}]}"#,
+            r#"{"choices":[{"text":"H"}]}"#,
+            r#"{"content":"H","stop":false}"#,
+            r#"{"type":"response.output_text.delta","delta":"H"}"#,
+        ] {
+            assert!(event_has_token(format!("data: {e}\n\n").as_bytes()), "{e}");
+        }
+        for e in [
+            r#"{"choices":[{"delta":{"role":"assistant","content":null}}]}"#,
+            r#"{"choices":[{"delta":{"content":"","tool_calls":[]}}]}"#,
+            r#"{"choices":[],"usage":{"prompt_tokens":1}}"#,
+            r#"{"type":"response.created","delta":"H"}"#,
+            "[DONE]",
+            "{broken",
+        ] {
+            assert!(!event_has_token(format!("data: {e}\n\n").as_bytes()), "{e}");
+        }
     }
 }

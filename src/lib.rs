@@ -3,6 +3,7 @@ pub mod catalog;
 pub mod config;
 pub mod db;
 pub mod export;
+pub mod gpu;
 pub mod keys;
 pub mod logstore;
 pub mod metering;
