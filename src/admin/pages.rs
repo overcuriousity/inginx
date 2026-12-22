@@ -84,7 +84,9 @@ pub fn head(title: &str) -> Markup {
             // inline script entirely — see `security_headers`.
             script src="/admin/assets/boot.js" {}
             title { (title) " · inginx" }
-            link rel="icon" href="/admin/assets/logo.svg" type="image/svg+xml";
+            // The tab bar follows the system, not the page's own theme switch.
+            link rel="icon" href="/admin/assets/logo.svg" type="image/svg+xml" media="(prefers-color-scheme: light)";
+            link rel="icon" href="/admin/assets/logo-dark.svg" type="image/svg+xml" media="(prefers-color-scheme: dark)";
             meta name="theme-color" content="#f8f6f1" media="(prefers-color-scheme: light)";
             meta name="theme-color" content="#0e1015" media="(prefers-color-scheme: dark)";
             link rel="stylesheet" href="/admin/assets/00-tokens.css";
@@ -154,6 +156,11 @@ pub fn layout(title: &str, active: &str, body: Markup) -> Markup {
     }
 }
 
+/// `logo.svg` in the dark theme's text colour. As an icon it has no page to
+/// take `currentColor` from and would be black.
+static LOGO_DARK: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| include_str!("../../assets/logo.svg").replace("currentColor", "#e2e4ec"));
+
 pub async fn assets(Path(file): Path<String>) -> Response {
     let (bytes, ctype): (&'static [u8], &str) = match file.as_str() {
         "00-tokens.css" => (include_bytes!("../../assets/00-tokens.css"), "text/css"),
@@ -161,6 +168,7 @@ pub async fn assets(Path(file): Path<String>) -> Response {
         "app.js" => (include_bytes!("../../assets/app.js"), "text/javascript"),
         "boot.js" => (include_bytes!("../../assets/boot.js"), "text/javascript"),
         "dashboard.js" => (include_bytes!("../../assets/dashboard.js"), "text/javascript"),
+        "logo-dark.svg" => (LOGO_DARK.as_bytes(), "image/svg+xml"),
         "logo.svg" => (include_bytes!("../../assets/logo.svg"), "image/svg+xml"),
         "inter-400.woff2" => (include_bytes!("../../assets/fonts/inter-400.woff2"), "font/woff2"),
         "inter-500.woff2" => (include_bytes!("../../assets/fonts/inter-500.woff2"), "font/woff2"),
@@ -189,6 +197,7 @@ pub struct KeyRow {
     /// All-time tokens, filled from the hourly rollup by `key_rows`.
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
+    pub last_used: Option<i64>,
 }
 
 impl KeyRow {
@@ -197,8 +206,15 @@ impl KeyRow {
     }
 }
 
+/// Last use is to the second while the request log goes back that far, and to
+/// the hour from the statistics after that.
 const KEY_COLS: &str = "k.id, k.name, k.key_prefix, k.all_models, k.created_at, k.revoked_at,
-     k.expires_at, (SELECT COUNT(*) FROM key_models km WHERE km.key_id = k.id)";
+     k.expires_at, (SELECT COUNT(*) FROM key_models km WHERE km.key_id = k.id),
+     COALESCE((SELECT MAX(ts) FROM requests r WHERE r.key_id = k.id),
+              (SELECT MAX(hour) FROM usage_hourly u WHERE u.key_id = k.id))";
+
+/// How long a revoked key stays on the keys page.
+const SHOW_REVOKED_SECS: i64 = 30 * 86_400;
 
 fn key_row_from(r: &rusqlite::Row) -> rusqlite::Result<KeyRow> {
     Ok(KeyRow {
@@ -210,6 +226,7 @@ fn key_row_from(r: &rusqlite::Row) -> rusqlite::Result<KeyRow> {
         revoked_at: r.get(5)?,
         expires_at: r.get(6)?,
         n_models: r.get(7)?,
+        last_used: r.get(8)?,
         // Filled from the rollup afterwards; one query for every key rather
         // than a correlated subquery per column per row.
         n_requests: 0,
@@ -267,8 +284,10 @@ pub fn fmt_ts(ts: i64) -> String {
 }
 
 /// The swap target for all key actions: an optional one-time plaintext box
-/// plus the keys table.
+/// plus the keys table, without keys revoked long ago.
 pub fn keys_area(rows: &[KeyRow], new_key: Option<&str>) -> Markup {
+    let cutoff = crate::db::now() - SHOW_REVOKED_SECS;
+    let rows: Vec<&KeyRow> = rows.iter().filter(|k| k.revoked_at.is_none_or(|t| t > cutoff)).collect();
     html! {
         div id="keys-area" {
             @if let Some(plain) = new_key {
@@ -278,31 +297,38 @@ pub fn keys_area(rows: &[KeyRow], new_key: Option<&str>) -> Markup {
                 }
             }
             div class="card" {
-                table class="grid" {
+                table class="grid" data-sortable="keys" {
                     thead { tr {
-                        th { "Name" } th { "Key" } th { "Models" } th { "Created" }
-                        th { "Expires" } th { "Requests" }
-                        th { "Prompt" } th { "Completion" } th { "Tokens" }
-                        th { "Status" } th {}
+                        th data-sort-by="text" { "Name" } th data-sort-by="text" { "Key" }
+                        th data-sort-by="number" { "Models" } th data-sort-by="number" { "Created" }
+                        th data-sort-by="number" { "Expires" } th data-sort-by="number" { "Last used" }
+                        th class="num" data-sort-by="number" { "Requests" }
+                        th class="num" data-sort-by="number" { "Prompt" }
+                        th class="num" data-sort-by="number" { "Completion" }
+                        th class="num" data-sort-by="number" { "Tokens" }
+                        th data-sort-by="text" { "Status" } th {}
                     } }
                     tbody {
                         @if rows.is_empty() {
-                            tr { td colspan="11" class="muted" { "No API keys yet." } }
+                            tr { td colspan="12" class="muted" { "No API keys yet." } }
                         }
-                        @for k in rows {
+                        @for k in &rows {
                             // The whole row opens that key's statistics; the
                             // delegated handler in app.js leaves clicks on the
                             // buttons alone.
                             tr class="clickable" data-href=(format!("/admin/keys/{}", k.id)) {
                                 td { (k.name) }
                                 td class="mono" { (crate::keys::display_prefix(&k.key_prefix)) }
-                                td { @if k.all_models { "all" } @else { (k.n_models) } }
-                                td { (fmt_ts(k.created_at)) }
-                                td { @if let Some(e) = k.expires_at { (fmt_ts(e)) } @else { "—" } }
-                                td { (super::usage::fmt_count(k.n_requests)) }
-                                td { (super::usage::fmt_count(k.prompt_tokens)) }
-                                td { (super::usage::fmt_count(k.completion_tokens)) }
-                                td { strong { (super::usage::fmt_count(k.total_tokens())) } }
+                                td data-sort=(if k.all_models { i64::from(i32::MAX) } else { k.n_models }) {
+                                    @if k.all_models { "all" } @else { (k.n_models) }
+                                }
+                                td data-sort=(k.created_at) { (fmt_ts(k.created_at)) }
+                                td data-sort=[k.expires_at] { @if let Some(e) = k.expires_at { (fmt_ts(e)) } @else { "—" } }
+                                td data-sort=[k.last_used] { @if let Some(t) = k.last_used { (fmt_ts(t)) } @else { "never" } }
+                                td class="num" data-sort=(k.n_requests) { (super::usage::fmt_count(k.n_requests)) }
+                                td class="num" data-sort=(k.prompt_tokens) { (super::usage::fmt_count(k.prompt_tokens)) }
+                                td class="num" data-sort=(k.completion_tokens) { (super::usage::fmt_count(k.completion_tokens)) }
+                                td class="num" data-sort=(k.total_tokens()) { strong { (super::usage::fmt_count(k.total_tokens())) } }
                                 td {
                                     @if k.revoked_at.is_some() { span class="badge badge-danger" { "revoked" } }
                                     @else { span class="badge badge-success" { "active" } }

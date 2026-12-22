@@ -990,4 +990,73 @@ mod tests {
             assert!(page.contains(&want), "{want}");
         }
     }
+
+    async fn add_key(st: &AppState, id: i64, name: &'static str, revoked_days_ago: Option<i64>) {
+        let revoked = revoked_days_ago.map(|d| crate::db::now() - d * 86_400);
+        st.db
+            .call(move |c| {
+                Ok(c.execute(
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, all_models, created_at, revoked_at)
+                     VALUES (?1, ?2, ?2, 'p', 1, 0, ?3)",
+                    (id, name, revoked),
+                )?)
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn keys_revoked_over_30_days_ago_leave_the_keys_page() {
+        let (st, app, cookie) = logged_in().await;
+        add_key(&st, 11, "still-active", None).await;
+        add_key(&st, 12, "revoked-lately", Some(29)).await;
+        add_key(&st, 13, "revoked-long-ago", Some(31)).await;
+        let (_, page) = get_page(&app, "/admin/keys", &cookie).await;
+        assert!(page.contains("still-active") && page.contains("revoked-lately"), "{page}");
+        assert!(!page.contains("revoked-long-ago"), "{page}");
+        // The log can still be narrowed to it.
+        let (_, page) = get_page(&app, "/admin/logs", &cookie).await;
+        assert!(page.contains("revoked-long-ago"), "{page}");
+    }
+
+    #[tokio::test]
+    async fn keys_page_shows_when_a_key_was_last_used() {
+        use crate::logstore::tests::{chat_rec, log};
+        let (st, app, cookie) = logged_in().await;
+        for (id, name) in [(11, "logged"), (12, "pruned"), (13, "unused")] {
+            add_key(&st, id, name, None).await;
+        }
+        let empty = serde_json::json!({});
+        // 2026-01-02 03:04 and 05:06 UTC; the second one's log row is pruned.
+        for (id, key, ts) in [("A", 11, 1_767_323_040), ("B", 12, 1_767_330_360)] {
+            log(&st.db, chat_rec(id, ts, key, 200, empty.clone(), empty.clone())).await;
+        }
+        st.db.call(|c| Ok(c.execute("DELETE FROM requests WHERE id = 'B'", [])?)).await.unwrap();
+        let (_, page) = get_page(&app, "/admin/keys", &cookie).await;
+        assert!(page.contains("Last used"), "{page}");
+        let row = |id: i64| {
+            let from = page.find(&format!("data-href=\"/admin/keys/{id}\"")).unwrap();
+            page[from..].split("</tr>").next().unwrap().to_string()
+        };
+        assert!(row(11).contains("data-sort=\"1767323040\">2026-01-02 03:04<"), "{}", row(11));
+        assert!(row(12).contains(">2026-01-02 05:00<"), "{}", row(12));
+        assert!(row(13).contains(">never<"), "{}", row(13));
+    }
+
+    #[tokio::test]
+    async fn favicon_follows_the_system_theme() {
+        let (_, app, cookie) = logged_in().await;
+        let (_, page) = get_page(&app, "/admin", &cookie).await;
+        for (file, scheme) in [("logo.svg", "light"), ("logo-dark.svg", "dark")] {
+            assert!(
+                page.contains(&format!(
+                    "href=\"/admin/assets/{file}\" type=\"image/svg+xml\" media=\"(prefers-color-scheme: {scheme})\""
+                )),
+                "{file}"
+            );
+        }
+        let (status, svg) = get_page(&app, "/admin/assets/logo-dark.svg", "").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(svg.contains("#e2e4ec") && !svg.contains("currentColor"), "{svg}");
+    }
 }

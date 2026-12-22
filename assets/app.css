@@ -203,6 +203,14 @@ table.grid th {
   color: var(--color-fg-muted); text-transform: uppercase; letter-spacing: 0.03em;
   padding: 0 12px 8px; border-bottom: 1px solid var(--color-border);
 }
+/* A sortable heading is a button that looks like the heading it is in. */
+table.grid th button.sort {
+  height: auto; padding: 0; border: 0; background: none; color: inherit; font: inherit;
+  letter-spacing: inherit; text-transform: inherit;
+}
+table.grid th button.sort:hover { color: var(--color-fg-primary); }
+table.grid th[aria-sort="ascending"] button.sort::after { content: "↑"; }
+table.grid th[aria-sort="descending"] button.sort::after { content: "↓"; }
 table.grid td { padding: 8px 12px; border-bottom: 1px solid var(--color-border-subtle); height: 42px; }
 table.grid .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 table.grid tbody tr:last-child td { border-bottom: 0; }

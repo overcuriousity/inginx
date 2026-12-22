@@ -171,3 +171,63 @@
     if (isTable(e) && e.detail.xhr.status < 400) error.hidden = true;
   });
 })();
+
+// Sortable tables. A `data-sortable` table's `th[data-sort-by]` become
+// buttons; number columns sort by the cells' `data-sort`, and cells without
+// one stay last either way. The choice survives an htmx swap of the table.
+(function () {
+  var chosen = {};
+
+  function sort(table, index, dir) {
+    var heads = table.tHead.rows[0].cells;
+    var number = heads[index].getAttribute('data-sort-by') === 'number';
+    function key(row) {
+      var cell = row.cells[index];
+      if (!number) return cell ? cell.textContent.trim() : null;
+      var v = cell && cell.getAttribute('data-sort');
+      return v === null || v === undefined ? null : Number(v);
+    }
+    var body = table.tBodies[0];
+    Array.prototype.slice.call(body.rows)
+      .map(function (row) { return { row: row, key: key(row) }; })
+      .sort(function (a, b) {
+        if (a.key === null || b.key === null) return (a.key === null) - (b.key === null);
+        return dir * (number ? a.key - b.key : a.key.localeCompare(b.key, undefined, { numeric: true }));
+      })
+      .forEach(function (r) { body.appendChild(r.row); });
+    Array.prototype.forEach.call(heads, function (th, i) {
+      if (i === index) th.setAttribute('aria-sort', dir > 0 ? 'ascending' : 'descending');
+      else th.removeAttribute('aria-sort');
+    });
+  }
+
+  function wire(table) {
+    if (table.dataset.sortWired) return;
+    table.dataset.sortWired = '1';
+    var name = table.getAttribute('data-sortable');
+    Array.prototype.forEach.call(table.tHead.rows[0].cells, function (th, i) {
+      if (!th.hasAttribute('data-sort-by')) return;
+      var btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'sort';
+      btn.textContent = th.textContent;
+      th.textContent = '';
+      th.appendChild(btn);
+      btn.addEventListener('click', function () {
+        var was = chosen[name];
+        // Names from A, but the newest date and the largest count first.
+        var first = th.getAttribute('data-sort-by') === 'number' ? -1 : 1;
+        var dir = was && was.index === i ? -was.dir : first;
+        chosen[name] = { index: i, dir: dir };
+        sort(table, i, dir);
+      });
+    });
+    if (chosen[name]) sort(table, chosen[name].index, chosen[name].dir);
+  }
+
+  function wireAll() {
+    Array.prototype.forEach.call(document.querySelectorAll('table[data-sortable]'), wire);
+  }
+  wireAll();
+  document.addEventListener('htmx:afterSwap', wireAll);
+})();
