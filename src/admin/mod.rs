@@ -813,4 +813,56 @@ mod tests {
         assert_eq!(save("gpu_watts=&electricity_price_kwh=").await.0, StatusCode::SEE_OTHER);
         assert_eq!(rates(&st.db).await.unwrap(), Rates::default());
     }
+
+    #[tokio::test]
+    async fn dashboard_and_key_page_show_cost_and_speed() {
+        let (st, app, cookie) = logged_in().await;
+        // Usage from before GPU time was measured.
+        st.db
+            .call(|c| {
+                let hour = crate::db::now() / 3600 * 3600;
+                c.execute(
+                    "INSERT INTO usage_hourly (key_id, model, hour, n_requests, prompt_tokens, completion_tokens)
+                     VALUES (1, 'no-such-model', ?1, 4, 1000000, 1000000)",
+                    [hour],
+                )?;
+                c.execute(
+                    "INSERT OR IGNORE INTO api_keys (id, name, key_hash, key_prefix, all_models, created_at)
+                     VALUES (1, 'k', 'h', 'p', 1, 0)",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        for path in ["/admin", "/admin/keys/1"] {
+            let (status, page) = get_page(&app, path, &cookie).await;
+            assert_eq!(status, StatusCode::OK);
+            for want in ["GPU time", "chart-cost", "no-such-model", "250 W", "—"] {
+                assert!(page.contains(want), "{path} lacks {want}: {page}");
+            }
+        }
+        st.db
+            .call(|c| {
+                Ok(c.execute(
+                    "UPDATE usage_hourly SET gpu_ms = 7560000, cmp_gpu_ms = 7560000, cmp_prompt_tokens = 1000000,
+                        cmp_completion_tokens = 1000000, split_prompt_ms = 3600000, split_output_ms = 3960000,
+                        split_prompt_tokens = 1000000, split_completion_tokens = 1000000,
+                        first_token_sum_ms = 1400, first_token_n = 1, gen_sum_ms = 1000, gen_tokens = 38",
+                    [],
+                )?)
+            })
+            .await
+            .unwrap();
+        for path in ["/admin", "/admin/keys/1"] {
+            let (_, page) = get_page(&app, path, &cookie).await;
+            // cost, in, out, combined, GPU time, tok/s, first token
+            for want in [">0.19<", ">0.092<", ">0.10<", ">0.097<", ">2.1 h<", ">38.0<", ">1.4 s<"] {
+                assert!(page.contains(want), "{path} lacks {want}: {page}");
+            }
+        }
+        let (_, stats) = get_page(&app, "/admin/api/stats?range=24h", &cookie).await;
+        let stats: serde_json::Value = serde_json::from_str(&stats).unwrap();
+        assert!(stats["cost"].as_array().unwrap().iter().any(|v| v.as_f64().unwrap() > 0.19), "{stats}");
+    }
 }

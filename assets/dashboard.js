@@ -33,12 +33,12 @@
          [3600 * 24, '{MMM} {D}', '\n{YYYY}', null, null, null, null, null, 1]]
       : null,
   });
-  function mk(el, series, data) {
+  function mk(el, series, data, yAxis) {
     new uPlot({
       width, height: 200,
       cursor: { drag: { setScale: false } },
       series: [{}, ...series],
-      axes: [timeAxis, axisStyle],
+      axes: [timeAxis, yAxis || axisStyle],
     }, [s.buckets, ...data], document.getElementById(el));
   }
   // Assigned by index from the fixed categorical order, never recycled.
@@ -50,4 +50,9 @@
     { label: 'prompt', stroke: tok('--viz-series-2'), width: 2 },
     { label: 'completion', stroke: tok('--viz-series-3'), width: 2 },
   ], [s.prompt_tokens, s.completion_tokens]);
+  // Costs can be tiny: enough digits, and an axis wide enough for them.
+  const cost = (v) => (v == null ? '' : String(Number(v.toPrecision(2))));
+  mk('chart-cost', [
+    { label: 'cost', stroke: tok('--viz-series-1'), width: 2, value: (u, v) => cost(v) },
+  ], [s.cost], Object.assign({}, axisStyle, { size: 72, values: (u, ticks) => ticks.map(cost) }));
 })();

@@ -204,6 +204,7 @@ table.grid th {
   padding: 0 12px 8px; border-bottom: 1px solid var(--color-border);
 }
 table.grid td { padding: 8px 12px; border-bottom: 1px solid var(--color-border-subtle); height: 42px; }
+table.grid .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
 table.grid tbody tr:last-child td { border-bottom: 0; }
 table.grid tbody tr:hover td { background: var(--color-bg-hover); }
 table.grid tr.clickable { cursor: pointer; }
@@ -262,9 +263,6 @@ table.grid td:last-child:has(button), table.grid td:last-child:has(form) { width
   overflow: hidden; text-overflow: ellipsis;
 }
 .measure-sub { font-size: var(--text-xs); color: var(--color-fg-muted); margin: 0.125rem 0 0; }
-
-/* Two panels of the same kind, side by side until they no longer fit. */
-.pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(22rem, 1fr)); gap: 1rem; }
 
 .filters {
   display: flex; gap: 0.75rem; flex-wrap: wrap; align-items: end; margin-bottom: 1rem;
