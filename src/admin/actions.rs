@@ -183,6 +183,7 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
         ("Added", &sync.added),
         ("Suspended", &sync.suspended),
         ("Resumed", &sync.resumed),
+        ("Moved here from another backend", &sync.moved),
         ("Removed duplicates", &sync.removed),
         ("Not added, name already used as an alias", &sync.clashed),
     ];
@@ -232,5 +233,16 @@ async fn render_area(st: &AppState, new_key: Option<&str>) -> Response {
     match key_rows(&st.db).await {
         Ok(rows) => Html(keys_area(&rows, new_key).into_string()).into_response(),
         Err(e) => err500(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_notice_names_moved_models() {
+        let sync = registry::ModelSync { moved: vec!["m".into()], ..Default::default() };
+        assert_eq!(sync_notice(&sync), "Moved here from another backend (1): m.");
     }
 }

@@ -2,6 +2,7 @@ use crate::catalog::Catalog;
 use anyhow::Result;
 use rusqlite::Connection;
 use std::{
+    collections::HashMap,
     path::Path,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -27,6 +28,7 @@ pub struct Db {
     /// let a just-revoked key in.
     stale: Arc<AtomicBool>,
     fail_next: Arc<AtomicBool>,
+    sync_locks: Arc<Mutex<HashMap<i64, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// Returned by `Db::catalog` while the snapshot is known to be out of date.
@@ -205,6 +207,7 @@ impl Db {
             dirty,
             stale: Arc::new(AtomicBool::new(false)),
             fail_next: Arc::new(AtomicBool::new(false)),
+            sync_locks: Arc::default(),
         })
     }
 
@@ -215,6 +218,13 @@ impl Db {
             return Err(CatalogUnavailable.into());
         }
         Ok(self.catalog.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone())
+    }
+
+    /// Held through one model sync of a backend, from fetch to apply, so an
+    /// older answer never overwrites a newer one.
+    pub(crate) fn sync_lock(&self, backend_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.sync_locks.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.entry(backend_id).or_default().clone()
     }
 
     /// Makes the next catalog rebuild fail. For tests of the fail-closed path.

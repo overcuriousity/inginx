@@ -5,6 +5,12 @@ use rusqlite::OptionalExtension;
 
 const ALIAS_TAKEN: &str = "alias already in use";
 
+const UNREACHABLE: &str = "backend unreachable: ";
+
+fn not_listed(upstream_name: &str) -> String {
+    format!("backend no longer lists `{upstream_name}`")
+}
+
 #[derive(Debug, Clone)]
 pub struct Backend {
     pub id: i64,
@@ -183,7 +189,8 @@ pub async fn set_model_alias(db: &Db, model_id: i64, alias: &str) -> Result<()> 
 }
 
 /// Adds an entry for a model the backend listed at its last sync. Several
-/// entries may share one backend model under different aliases.
+/// entries may share one backend model under different aliases. While the
+/// backend's models are suspended as unreachable, so is the new one.
 pub async fn add_manual_model(
     db: &Db,
     backend_id: i64,
@@ -208,9 +215,10 @@ pub async fn add_manual_model(
             crate::routes::ensure_map(c, id)?;
         }
         c.execute(
-            "INSERT INTO models (backend_id, upstream_name, alias, created_at, manual, route_map_id)
-             VALUES (?1, ?2, ?3, ?4, 1, ?5)",
-            rusqlite::params![backend_id, upstream_name, alias, crate::db::now(), route_map_id],
+            "INSERT INTO models (backend_id, upstream_name, alias, created_at, manual, route_map_id, suspended)
+             VALUES (?1, ?2, ?3, ?4, 1, ?5,
+                     (SELECT suspended FROM models WHERE backend_id = ?1 AND suspended LIKE ?6 || '%' LIMIT 1))",
+            rusqlite::params![backend_id, upstream_name, alias, crate::db::now(), route_map_id, UNREACHABLE],
         )
         .map_err(|e| unique_or(e, ALIAS_TAKEN))?;
         Ok(c.last_insert_rowid())
@@ -275,6 +283,8 @@ pub struct ModelSync {
     pub suspended: Vec<String>,
     /// Suspended before, listed again.
     pub resumed: Vec<String>,
+    /// Taken over, with alias and grants, from a backend that no longer lists it.
+    pub moved: Vec<String>,
     /// Duplicate synced rows for one name.
     pub removed: Vec<String>,
     /// Listed upstream but not added: the name is already another model's alias.
@@ -287,7 +297,7 @@ impl ModelSync {
     }
 
     fn changed(&self) -> bool {
-        [&self.added, &self.suspended, &self.resumed, &self.removed].iter().any(|names| !names.is_empty())
+        [&self.added, &self.suspended, &self.resumed, &self.moved, &self.removed].iter().any(|names| !names.is_empty())
     }
 }
 
@@ -295,13 +305,16 @@ impl ModelSync {
 /// never answers cannot hold up the admin page or the sync loop.
 const SYNC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// How often a backend with a suspended model is asked again.
+/// How often a backend with a suspended model or a failed sync is asked again.
 const RECHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Fetches `{base_url}/models`, applies it to the backend's models and records
 /// the outcome on the backend. Models the backend does not list are suspended,
-/// all of them if the fetch fails; alias, grants, mapping and `enabled` stay.
+/// all of them if the fetch fails twice in a row; alias, grants, mapping and
+/// `enabled` stay.
 pub async fn sync_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
+    let lock = db.sync_lock(backend_id);
+    let _guard = lock.lock().await;
     let backend = db
         .call(move |c| {
             Ok(c.query_row(
@@ -314,7 +327,15 @@ pub async fn sync_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
     match fetch_model_names(&backend).await {
         Ok(names) => apply_model_list(db, backend_id, names).await,
         Err(e) => {
-            record_sync_failure(db, backend_id, format!("{e:#}")).await?;
+            let first = backend.last_sync_error.is_none();
+            let suspended = record_sync_failure(db, backend_id, format!("{e:#}"), !first).await?;
+            if suspended > 0 {
+                tracing::warn!(backend = %backend.name, "model sync failed again, {suspended} models suspended: {e:#}");
+            } else if first {
+                tracing::warn!(backend = %backend.name, "model sync failed: {e:#}");
+            } else {
+                tracing::debug!(backend = %backend.name, "model sync still failing: {e:#}");
+            }
             Err(e)
         }
     }
@@ -341,19 +362,28 @@ async fn fetch_model_names(backend: &Backend) -> Result<Vec<String>> {
 // Every write to `models` or `backends` rebuilds the catalog, so both
 // functions below touch only rows whose value changes.
 
-async fn record_sync_failure(db: &Db, backend_id: i64, error: String) -> Result<()> {
+/// Returns how many active models it suspended.
+async fn record_sync_failure(db: &Db, backend_id: i64, error: String, suspend: bool) -> Result<i64> {
     db.call(move |c| {
         let tx = c.transaction()?;
-        tx.execute(
-            "UPDATE models SET suspended = ?1 WHERE backend_id = ?2 AND suspended IS NOT ?1",
-            rusqlite::params![format!("backend unreachable: {error}"), backend_id],
-        )?;
+        let mut active = 0;
+        if suspend {
+            active = tx.query_row(
+                "SELECT count(*) FROM models WHERE backend_id = ?1 AND suspended IS NULL",
+                [backend_id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE models SET suspended = ?1 WHERE backend_id = ?2 AND suspended IS NOT ?1",
+                rusqlite::params![format!("{UNREACHABLE}{error}"), backend_id],
+            )?;
+        }
         tx.execute(
             "UPDATE backends SET last_sync_error = ?1 WHERE id = ?2 AND last_sync_error IS NOT ?1",
             rusqlite::params![error, backend_id],
         )?;
         tx.commit()?;
-        Ok(())
+        Ok(active)
     })
     .await
 }
@@ -376,7 +406,7 @@ async fn apply_model_list(db: &Db, backend_id: i64, names: Vec<String>) -> Resul
                 continue;
             }
             let listed = names.binary_search(&m.upstream_name).is_ok();
-            let reason = (!listed).then(|| format!("backend no longer lists `{}`", m.upstream_name));
+            let reason = (!listed).then(|| not_listed(&m.upstream_name));
             if reason == m.suspended {
                 continue;
             }
@@ -392,6 +422,15 @@ async fn apply_model_list(db: &Db, backend_id: i64, names: Vec<String>) -> Resul
             rusqlite::params![serde_json::to_string(&names)?, backend_id],
         )?;
         for name in names.into_iter().filter(|name| !synced.contains(name)) {
+            let moved = tx.execute(
+                "UPDATE models SET backend_id = ?1, suspended = NULL
+                 WHERE alias = ?2 AND upstream_name = ?2 AND manual = 0 AND backend_id != ?1 AND suspended = ?3",
+                rusqlite::params![backend_id, name, not_listed(&name)],
+            )?;
+            if moved > 0 {
+                sync.moved.push(name);
+                continue;
+            }
             let n = tx.execute(
                 "INSERT OR IGNORE INTO models (backend_id, upstream_name, alias, created_at)
                  VALUES (?1, ?2, ?3, ?4)",
@@ -418,17 +457,17 @@ pub async fn sync_all(db: &Db) {
     sync_pass(db, false).await
 }
 
-/// One pass over the enabled backends that have a suspended model.
+/// One pass over the enabled backends with a suspended model or a failed sync.
 pub async fn sync_suspended(db: &Db) {
     sync_pass(db, true).await
 }
 
-/// One backend at a time, so each sees a single `/models` request per pass.
+/// All backends at once, so a dead one does not hold up the others.
 async fn sync_pass(db: &Db, recheck: bool) {
     let backends = db
         .call(move |c| {
             let mut stmt = c.prepare(&format!(
-                "SELECT {BACKEND_COLS} FROM backends WHERE enabled = 1 AND (?1 = 0 OR EXISTS
+                "SELECT {BACKEND_COLS} FROM backends WHERE enabled = 1 AND (?1 = 0 OR last_sync_error IS NOT NULL OR EXISTS
                  (SELECT 1 FROM models WHERE backend_id = backends.id AND suspended IS NOT NULL)) ORDER BY id"
             ))?;
             let rows = stmt.query_map([recheck], backend_from_row)?;
@@ -442,24 +481,23 @@ async fn sync_pass(db: &Db, recheck: bool) {
             return;
         }
     };
-    for b in backends {
+    let syncs = backends.iter().map(|b| async move {
         match sync_models(db, b.id).await {
             // An alias clash persists, so re-checks do not repeat it.
             Ok(s) if s.is_noop() || (recheck && !s.changed()) => {}
             Ok(s) => tracing::info!(
                 backend = %b.name, added = ?s.added, suspended = ?s.suspended, resumed = ?s.resumed,
-                removed = ?s.removed, clashed = ?s.clashed, "model sync changed the model list"
+                moved = ?s.moved, removed = ?s.removed, clashed = ?s.clashed, "model sync changed the model list"
             ),
-            Err(e) if b.last_sync_error.is_none() => {
-                tracing::warn!(backend = %b.name, "model sync failed, its models are suspended: {e:#}")
-            }
-            Err(e) => tracing::debug!(backend = %b.name, "model sync still failing: {e:#}"),
+            // `sync_models` has logged it.
+            Err(_) => {}
         }
-    }
+    });
+    futures_util::future::join_all(syncs).await;
 }
 
 /// Syncs every enabled backend at startup and then every `interval`; in
-/// between, re-checks those with a suspended model.
+/// between, re-checks those with a suspended model or a failed sync.
 pub fn spawn_model_sync(db: Db, interval: std::time::Duration) {
     tokio::spawn(async move {
         loop {
@@ -654,12 +692,16 @@ mod tests {
         assert!(be.last_sync_error.is_none() && be.last_sync_at.is_some());
     }
 
-    /// An unreachable backend's models are suspended and the error is recorded.
+    /// One failed sync is only recorded; the second in a row suspends.
     #[tokio::test]
     async fn sync_against_unreachable_backend_suspends_models() {
         let db = testdb().await;
         let b = add_backend(&db, "gpu1", "http://127.0.0.1:1", None, true).await.unwrap();
         add_model(&db, b, "m", "m").await.unwrap();
+        assert!(sync_models(&db, b).await.is_err());
+        assert!(list_backends(&db).await.unwrap()[0].last_sync_error.is_some());
+        assert!(resolve(&db, "m").await.unwrap().is_some());
+
         assert!(sync_models(&db, b).await.is_err());
         let models = list_models(&db).await.unwrap();
         assert_eq!(models.len(), 1);
@@ -728,7 +770,9 @@ mod tests {
         let key = crate::keys::authenticate(&db, &plain).await.unwrap().unwrap();
 
         set_base_url(&db, be, "http://127.0.0.1:1").await;
-        assert!(sync_models(&db, be).await.is_err());
+        for _ in 0..2 {
+            assert!(sync_models(&db, be).await.is_err());
+        }
         assert!(model(&db, id).await.suspended.unwrap().starts_with("backend unreachable: "));
 
         set_base_url(&db, be, &url).await;
@@ -825,6 +869,192 @@ mod tests {
 
         sync_suspended(&db).await;
         assert_eq!((hits1.load(SeqCst), hits2.load(SeqCst)), (3, 2), "nothing left to re-check");
+    }
+
+    /// The sync that suspends models reports how many, so it is logged once.
+    #[tokio::test]
+    async fn failure_counts_the_models_it_suspends() {
+        let db = testdb().await;
+        let be = listed_backend(&db).await;
+        add_model(&db, be, "a", "a").await.unwrap();
+        add_model(&db, be, "b", "b").await.unwrap();
+        for (suspend, n) in [(false, 0), (true, 2), (true, 0)] {
+            assert_eq!(record_sync_failure(&db, be, "down".into(), suspend).await.unwrap(), n);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_success_between_two_failures_keeps_models_active() {
+        let db = testdb().await;
+        let (url, _) = mock_upstream(&["a"]).await;
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        sync_models(&db, be).await.unwrap();
+        for _ in 0..2 {
+            set_base_url(&db, be, "http://127.0.0.1:1").await;
+            assert!(sync_models(&db, be).await.is_err());
+            assert!(resolve(&db, "a").await.unwrap().is_some());
+            set_base_url(&db, be, &url).await;
+            sync_models(&db, be).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn recheck_follows_up_a_first_failure() {
+        let db = testdb().await;
+        let be = add_backend(&db, "gpu1", "http://127.0.0.1:1", None, true).await.unwrap();
+        let m = add_model(&db, be, "a", "a").await.unwrap();
+        sync_all(&db).await;
+        assert!(model(&db, m).await.suspended.is_none());
+        sync_suspended(&db).await;
+        assert!(model(&db, m).await.suspended.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_model_moves_to_the_backend_that_lists_it_now() {
+        let db = testdb().await;
+        let (url1, list1) = mock_upstream(&["m"]).await;
+        let (url2, list2) = mock_upstream(&[]).await;
+        let b1 = add_backend(&db, "gpu1", &url1, None, true).await.unwrap();
+        let b2 = add_backend(&db, "gpu2", &url2, None, false).await.unwrap();
+        sync_models(&db, b1).await.unwrap();
+        let id = list_models(&db).await.unwrap()[0].id;
+        let map = crate::routes::create_map(&db, "tts").await.unwrap();
+        set_model_route_map(&db, id, Some(map)).await.unwrap();
+        set_model_enabled(&db, id, false).await.unwrap();
+        let plain = crate::keys::create(&db, "k", false, &[id], None).await.unwrap();
+        let key = crate::keys::authenticate(&db, &plain).await.unwrap().unwrap();
+
+        list1.lock().unwrap().clear();
+        sync_models(&db, b1).await.unwrap();
+        *list2.lock().unwrap() = vec!["m".into()];
+        let sync = sync_models(&db, b2).await.unwrap();
+        assert_eq!(sync.moved, ["m"]);
+        assert!(sync.added.is_empty() && sync.clashed.is_empty() && !sync.is_noop(), "{sync:?}");
+        assert_eq!(list_models(&db).await.unwrap().len(), 1);
+        let m = model(&db, id).await;
+        assert_eq!((m.backend_id, m.alias.as_str(), m.route_map_id), (b2, "m", Some(map)));
+        assert!(m.suspended.is_none() && !m.enabled);
+        assert_eq!(crate::keys::model_ids(&db, key.id).await.unwrap(), vec![id]);
+
+        // The old backend does not take it back.
+        *list1.lock().unwrap() = vec!["m".into()];
+        assert_eq!(sync_models(&db, b1).await.unwrap().clashed, ["m"]);
+        assert_eq!(model(&db, id).await.backend_id, b2);
+    }
+
+    #[tokio::test]
+    async fn other_entries_do_not_move() {
+        // Suspended as unreachable, manual, and another backend model.
+        for (upstream, manual, reason) in
+            [("m", 0, format!("{UNREACHABLE}timeout")), ("m", 1, not_listed("m")), ("x", 0, not_listed("x"))]
+        {
+            let db = testdb().await;
+            let (url, _) = mock_upstream(&["m"]).await;
+            let b1 = add_backend(&db, "gpu1", "http://x", None, true).await.unwrap();
+            let b2 = add_backend(&db, "gpu2", &url, None, false).await.unwrap();
+            let id = add_model(&db, b1, upstream, "m").await.unwrap();
+            db.call(move |c| {
+                Ok(c.execute("UPDATE models SET suspended = ?1, manual = ?2 WHERE id = ?3", (reason, manual, id))?)
+            })
+            .await
+            .unwrap();
+            let sync = sync_models(&db, b2).await.unwrap();
+            assert!(sync.moved.is_empty() && sync.clashed == ["m"], "{sync:?}");
+            assert_eq!(model(&db, id).await.backend_id, b1);
+        }
+    }
+
+    /// Serves `/models` through `answer`.
+    async fn upstream_with<F, Fut>(answer: F) -> String
+    where
+        F: Fn() -> Fut + Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = serde_json::Value> + Send + 'static,
+    {
+        let app = axum::Router::new().route(
+            "/models",
+            axum::routing::get(move || {
+                let answer = answer();
+                async move { axum::Json(answer.await) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        format!("http://{addr}")
+    }
+
+    /// The first request gets a slow, empty answer, the second lists the model.
+    #[tokio::test]
+    async fn an_older_sync_does_not_overwrite_a_newer_one() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let db = testdb().await;
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let started = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (counter, start) = (hits.clone(), started.clone());
+        let url = upstream_with(move || {
+            let first = counter.fetch_add(1, SeqCst) == 0;
+            start.notify_one();
+            async move {
+                if first {
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    return serde_json::json!({"data": []});
+                }
+                serde_json::json!({"data": [{"id": "a"}]})
+            }
+        })
+        .await;
+        let be = add_backend(&db, "gpu1", &url, None, true).await.unwrap();
+        add_model(&db, be, "a", "a").await.unwrap();
+        let (older, newer) = tokio::join!(sync_models(&db, be), async {
+            started.notified().await;
+            sync_models(&db, be).await
+        });
+        assert_eq!(older.unwrap().suspended, ["a"]);
+        assert_eq!(newer.unwrap().resumed, ["a"]);
+        assert!(resolve(&db, "a").await.unwrap().is_some());
+    }
+
+    /// Neither backend answers before both have been asked.
+    #[tokio::test]
+    async fn a_pass_asks_backends_at_the_same_time() {
+        let db = testdb().await;
+        let both = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+        for name in ["one", "two"] {
+            let both = both.clone();
+            let url = upstream_with(move || {
+                let both = both.clone();
+                async move {
+                    both.wait().await;
+                    serde_json::json!({"data": [{"id": name}]})
+                }
+            })
+            .await;
+            add_backend(&db, name, &url, None, false).await.unwrap();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(5), sync_all(&db)).await.unwrap();
+        assert_eq!(list_models(&db).await.unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn manual_model_on_an_unreachable_backend_starts_suspended() {
+        let db = testdb().await;
+        let be = listed_backend(&db).await;
+        let synced = add_model(&db, be, "a", "a").await.unwrap();
+        // One failure suspends nothing, so nothing is passed on.
+        record_sync_failure(&db, be, "down".into(), false).await.unwrap();
+        let early = add_manual_model(&db, be, "a", "early", None).await.unwrap();
+        assert!(model(&db, early).await.suspended.is_none());
+
+        record_sync_failure(&db, be, "down".into(), true).await.unwrap();
+        let late = add_manual_model(&db, be, "a", "late", None).await.unwrap();
+        let reason = model(&db, late).await.suspended;
+        assert_eq!(reason.as_deref(), Some("backend unreachable: down"));
+        assert_eq!(reason, model(&db, synced).await.suspended);
+
+        // A sibling that is merely no longer listed says nothing about others.
+        db.call(|c| Ok(c.execute("UPDATE models SET suspended = 'backend no longer lists `a`'", [])?)).await.unwrap();
+        let other = add_manual_model(&db, be, "b", "other", None).await.unwrap();
+        assert!(model(&db, other).await.suspended.is_none());
     }
 
     #[tokio::test]

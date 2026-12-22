@@ -2024,7 +2024,10 @@ async fn suspended_model_is_gone_until_it_is_listed_again() {
     // No longer listed, then not answering.
     for (list, left) in [(Some(vec!["other-upstream", "org/whisper:q4"]), vec![WHISPER, "other"]), (None, vec![])] {
         *backend.listed.lock().unwrap() = list.clone();
-        assert_eq!(registry::sync_models(&ctx.db, b).await.is_ok(), list.is_some());
+        // Failures count from the second in a row.
+        for _ in 0..2 {
+            assert_eq!(registry::sync_models(&ctx.db, b).await.is_ok(), list.is_some());
+        }
         let (_, v) = raw_request(ctx.inginx, "GET", "/v1/models", Some(&ctx.key), "").await;
         assert_eq!(listed(v), left);
         for key in [&ctx.key, &scoped] {
