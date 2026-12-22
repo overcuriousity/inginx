@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.2] - 2026-12-22
+
 ### Added
 - llama-server's root routes (`/completion`, `/completions`, `/infill`, `/embedding`, `/embeddings`, `/rerank`, `/reranking`, `/tokenize`, `/detokenize`, `/apply-template`) and llama-swap's `/upstream/<model>/…` are served, with the same key checks, queue, logging and metering as `/v1`. With `admin_listen` set, the public listener serves them too.
 - Route mappings: named sets of `exposed path → backend path` rows, assigned per model on the new *Routes* page.
