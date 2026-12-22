@@ -522,6 +522,23 @@ pub(crate) fn path_is_safe(path: &str) -> bool {
     })
 }
 
+/// Whether the route only converts text: no model evaluates a token, so the
+/// request's size says nothing about usage.
+fn is_text_only_route(endpoint: &str, upstream_rest: Option<&str>) -> bool {
+    let served = upstream_rest.is_some() || endpoint.starts_with("/v1/") || routes::BUILTIN_ROOT.contains(&endpoint);
+    let last = upstream_rest.unwrap_or(endpoint).rsplit('/').next();
+    served && matches!(last, Some("tokenize" | "detokenize" | "apply-template"))
+}
+
+/// One answer for every model a path may not name, naming none.
+fn path_model_not_found() -> Response {
+    openai_error(
+        StatusCode::NOT_FOUND,
+        "The model in the request path does not exist or you do not have access to it.",
+        "model_not_found",
+    )
+}
+
 /// Whether the query has a `model` parameter, which some backends route by.
 fn query_names_model(query: &str) -> bool {
     query
@@ -563,13 +580,8 @@ pub async fn proxy_handler(
     let mut upstream_rest = None;
     let routed = match endpoint.strip_prefix("/upstream/") {
         Some(path) => {
-            // One answer for unknown and ungranted models, naming neither.
             let Some((alias, rest)) = cat.split_alias(&key, path) else {
-                return openai_error(
-                    StatusCode::NOT_FOUND,
-                    "The model in the request path does not exist or you do not have access to it.",
-                    "model_not_found",
-                );
+                return path_model_not_found();
             };
             upstream_rest = Some(rest);
             route::route_named(&st.db, &key, alias, &body).await
@@ -585,6 +597,7 @@ pub async fn proxy_handler(
         }
     };
     let route::Target {
+        model_id,
         alias: model_alias,
         upstream_model,
         route_map_id,
@@ -633,6 +646,14 @@ pub async fn proxy_handler(
         Plan::UnsafePath => return openai_error(StatusCode::BAD_REQUEST, "Invalid request path", "invalid_path"),
     };
 
+    // Checked on the backend's URL, so mapped paths are covered too.
+    if !key.all_models
+        && model_id.is_some_and(|id| cat.has_ambiguous_path(id))
+        && url[routes::backend_root(&backend.base_url).len()..].starts_with("/upstream/")
+    {
+        return path_model_not_found();
+    }
+
     // 3. Forward
     let mut req = st.http.request(method.clone(), &url).body(upstream_body.clone());
     // Forward the client's headers except the ones that belong to this hop or
@@ -654,6 +675,7 @@ pub async fn proxy_handler(
 
     let req_headers = headers_json(&headers);
     let mut log_base = LogBase {
+        estimate_usage: !is_text_only_route(&endpoint, upstream_rest),
         id: request_id.0,
         key_id: Some(key.id),
         model: model_alias,
@@ -773,7 +795,7 @@ pub async fn proxy_handler(
         // is text. A transcription upload is a blob of audio; running it
         // through the estimator booked a 50 MB file as twelve million prompt
         // tokens. Nothing is a better number than a made-up one.
-        None if is_countable_body(&content_type) => (
+        None if log_base.estimate_usage && is_countable_body(&content_type) => (
             metering::Usage { prompt_tokens: metering::estimate_body_tokens(&log_base.req_body), completion_tokens: 0 },
             "estimated",
         ),
@@ -841,6 +863,8 @@ pub(crate) struct LogBase {
     /// The backend slot. It goes when the log base does: once the response
     /// is finished, logged or abandoned.
     pub slot: Option<crate::queue::Slot>,
+    /// Whether usage may be estimated when the response has no counts.
+    pub estimate_usage: bool,
 }
 
 fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
@@ -854,7 +878,7 @@ fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
         latency_ms: base.started.elapsed().as_millis() as u32,
         ttfb_ms: None,
         usage: metering::Usage::default(),
-        usage_source: "estimated",
+        usage_source: if base.estimate_usage { "estimated" } else { "none" },
         error: Some(error),
         req_headers: base.req_headers,
         resp_headers: "{}".into(),
@@ -1054,6 +1078,7 @@ impl StreamTee {
         let base = self.base.take()?;
         let (usage, usage_source) = match metering::extract_usage_sse(&self.capture) {
             Some(u) => (u, "upstream"),
+            None if !base.estimate_usage => (metering::Usage::default(), "none"),
             None => (
                 metering::Usage {
                     prompt_tokens: metering::estimate_body_tokens(&base.req_body),
@@ -1136,6 +1161,29 @@ mod tests {
         assert!(!is_countable_body("audio/mpeg"));
         assert!(is_countable_body("application/json"));
         assert!(is_countable_body(""));
+    }
+
+    #[test]
+    fn text_only_routes() {
+        for (endpoint, rest) in [
+            ("/tokenize", None),
+            ("/detokenize", None),
+            ("/apply-template", None),
+            ("/v1/tokenize", None),
+            ("/upstream/m/tokenize", Some("tokenize")),
+            ("/upstream/m/v1/detokenize", Some("v1/detokenize")),
+        ] {
+            assert!(is_text_only_route(endpoint, rest), "{endpoint}");
+        }
+        for (endpoint, rest) in [
+            ("/completion", None),
+            ("/v1/tokenizer", None),
+            ("/mapped/tokenize", None),
+            // Here it is the model's name.
+            ("/upstream/tokenize", Some("")),
+        ] {
+            assert!(!is_text_only_route(endpoint, rest), "{endpoint}");
+        }
     }
 
     #[test]

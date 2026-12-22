@@ -13,6 +13,8 @@ use axum::http::StatusCode;
 
 /// A request that will be forwarded.
 pub struct Target {
+    /// `None` when `alias` is.
+    pub model_id: Option<i64>,
     /// The public model name; `None` only for an all-models key's model-less
     /// request, which goes to the default backend.
     pub alias: Option<String>,
@@ -77,6 +79,14 @@ fn names_none() -> Refusal {
     }
 }
 
+fn none_available() -> Refusal {
+    Refusal {
+        status: StatusCode::NOT_FOUND,
+        message: "None of the models granted to this key is available now.".into(),
+        code: "model_not_found",
+    }
+}
+
 fn invalid_body() -> Refusal {
     Refusal {
         status: StatusCode::BAD_REQUEST,
@@ -132,6 +142,7 @@ pub async fn route(
                 _ => (body.clone(), false),
             };
             return Ok(Ok(Target {
+                model_id: None,
                 alias: None,
                 upstream_model: None,
                 route_map_id: None,
@@ -146,10 +157,12 @@ pub async fn route(
                 Kind::Other | Kind::BadMultipart => return Ok(Err(invalid_body())),
                 Kind::Json(_) | Kind::Multipart(_) => {}
             }
-            let mut reachable = registry::models_for_key(db, key).await?;
-            let model = match reachable.len() {
-                0 => return Ok(Err(names_none())),
-                1 => reachable.remove(0),
+            // Suspended models count, or a request would switch models while
+            // one of two is suspended.
+            let cat = db.catalog()?;
+            let model = match cat.granted_models(key)[..] {
+                [] => return Ok(Err(names_none())),
+                [model] => model,
                 _ => {
                     return Ok(Err(Refusal {
                         status: StatusCode::BAD_REQUEST,
@@ -160,8 +173,8 @@ pub async fn route(
             };
             // Resolved by alias so the backend comes with it, under the same
             // enabled checks as a named model.
-            let Some(pair) = registry::resolve(db, &model.alias).await? else {
-                return Ok(Err(names_none()));
+            let Some(pair) = cat.resolve(&model.alias) else {
+                return Ok(Err(none_available()));
             };
             pair
         }
@@ -171,6 +184,7 @@ pub async fn route(
         return Ok(Err(invalid_body()));
     };
     Ok(Ok(Target {
+        model_id: Some(model.id),
         alias: Some(model.alias),
         upstream_model: Some(model.upstream_name),
         route_map_id: model.route_map_id,
@@ -189,6 +203,7 @@ pub async fn route_named(db: &Db, key: &ApiKey, alias: &str, body: &Bytes) -> an
         return Ok(Err(not_found(alias)));
     }
     Ok(Ok(Target {
+        model_id: Some(model.id),
         alias: Some(model.alias),
         upstream_model: Some(model.upstream_name),
         route_map_id: model.route_map_id,
@@ -322,6 +337,41 @@ mod tests {
         assert_eq!(r.status, StatusCode::NOT_FOUND);
         assert_eq!(r.code, "model_not_found");
         assert_eq!(r.message, "This key can only reach the models granted to it, and this request names none.");
+    }
+
+    async fn suspend(db: &Db, id: i64) {
+        db.call(move |c| Ok(c.execute("UPDATE models SET suspended = 'x' WHERE id = ?1", [id])?)).await.unwrap();
+    }
+
+    /// Otherwise the request would go to `a` only while `b` is suspended.
+    #[tokio::test]
+    async fn suspended_models_count_when_none_is_named() {
+        let (db, a, b) = db().await;
+        let k = key(&db, false, &[a, b]).await;
+        for id in [b, a] {
+            suspend(&db, id).await;
+            let r = refusal(&db, &k, JSON, br#"{"input":"x"}"#).await;
+            assert_eq!((r.status, r.code), (StatusCode::BAD_REQUEST, "missing_model"));
+        }
+    }
+
+    #[tokio::test]
+    async fn disabled_models_do_not_count_when_none_is_named() {
+        let (db, a, b) = db().await;
+        let k = key(&db, false, &[a, b]).await;
+        registry::set_model_enabled(&db, b, false).await.unwrap();
+        suspend(&db, b).await;
+        assert_eq!(target(&db, &k, JSON, br#"{"input":"x"}"#).await.alias.as_deref(), Some("a"));
+    }
+
+    #[tokio::test]
+    async fn only_model_suspended_says_so() {
+        let (db, a, _) = db().await;
+        let k = key(&db, false, &[a]).await;
+        suspend(&db, a).await;
+        let r = refusal(&db, &k, JSON, br#"{"input":"x"}"#).await;
+        assert_eq!((r.status, r.code), (StatusCode::NOT_FOUND, "model_not_found"));
+        assert_eq!(r.message, "None of the models granted to this key is available now.");
     }
 
     #[tokio::test]

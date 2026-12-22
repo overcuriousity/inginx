@@ -1627,9 +1627,14 @@ impl Recorder {
             };
         }
         let stream = body.contains("\"stream\":true");
+        let uncounted = body.contains("\"uncounted\":true");
         self.hits.lock().unwrap().push(Hit { method: method.to_string(), uri: uri.to_string(), body });
         if stream {
-            return ([("content-type", "text/event-stream")], NATIVE_SSE).into_response();
+            let events = if uncounted { "data: {\"tokens\":[1,2]}\n\n" } else { NATIVE_SSE };
+            return ([("content-type", "text/event-stream")], events).into_response();
+        }
+        if uncounted {
+            return axum::Json(serde_json::json!({"tokens": [1, 2]})).into_response();
         }
         axum::Json(serde_json::json!({
             "model": "m-upstream",
@@ -1782,15 +1787,46 @@ async fn upstream_alias_may_contain_a_slash() {
         assert_eq!(backend.one().uri, "/upstream/org/whisper:q4/props");
     }
 
-    // The shortest alias the key may use wins.
+    // The longest alias the key may use wins.
     let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
     registry::add_model(&ctx.db, b, "short-upstream", "openai").await.unwrap();
-    expect(&ctx, "GET", "/upstream/openai/whisper/props", Some(&ctx.key), "", 200, "").await;
-    assert_eq!(backend.one().uri, "/upstream/short-upstream/whisper/props");
-    expect(&ctx, "GET", "/upstream/openai/whisper/props", Some(&scoped), "", 200, "").await;
-    assert_eq!(backend.one().uri, "/upstream/org/whisper:q4/props");
+    for key in [&ctx.key, &scoped] {
+        expect(&ctx, "GET", "/upstream/openai/whisper/props", Some(key), "", 200, "").await;
+        assert_eq!(backend.one().uri, "/upstream/org/whisper:q4/props");
+    }
+    expect(&ctx, "GET", "/upstream/openai/props", Some(&ctx.key), "", 200, "").await;
+    assert_eq!(backend.one().uri, "/upstream/short-upstream/props");
     expect(&ctx, "GET", "/upstream/openai/props", Some(&scoped), "", 404, "model_not_found").await;
     assert!(backend.take().is_empty());
+}
+
+/// llama-swap may read `/upstream/org/whisper:q4/...` as a request to `org`.
+#[tokio::test]
+async fn a_scoped_key_gets_no_ambiguous_upstream_path() {
+    let (ctx, backend) = setup_routes(false, |_| {}).await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    let scoped = scoped_key(&ctx, &[WHISPER]).await;
+    let map = routes::create_map(&ctx.db, "whisper").await.unwrap();
+    routes::add_row(&ctx.db, map, "/whisper-props", "/upstream/{model}/props").await.unwrap();
+    let whisper = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == WHISPER).unwrap();
+    registry::set_model_route_map(&ctx.db, whisper.id, Some(map)).await.unwrap();
+    let body = format!(r#"{{"model":"{WHISPER}"}}"#);
+    let paths = ["/upstream/openai/whisper/props", "/whisper-props"];
+
+    for (listed, status, code) in [
+        (vec!["m-upstream", "org/whisper:q4"], 200, ""),
+        (vec!["m-upstream", "org/whisper:q4", "org"], 404, "model_not_found"),
+    ] {
+        *backend.listed.lock().unwrap() = Some(listed);
+        registry::sync_models(&ctx.db, b).await.unwrap();
+        for path in paths {
+            expect(&ctx, "POST", path, Some(&scoped), &body, status, code).await;
+            assert_eq!(backend.take().len(), usize::from(status == 200), "{path}");
+        }
+    }
+    // Elsewhere the body names the model, and an all-models key may use either.
+    expect(&ctx, "POST", "/infill", Some(&scoped), &body, 200, "").await;
+    expect(&ctx, "POST", paths[0], Some(&ctx.key), &body, 200, "").await;
 }
 
 #[tokio::test]
@@ -2084,6 +2120,23 @@ async fn rerank_and_systemone_metered() {
     expect(&ctx, "POST", "/v1/systemone", Some(&ctx.key), r#"{"model":"m"}"#, 200, "").await;
     let row = |endpoint: &str, model: &str| (endpoint.to_string(), model.to_string(), 5, 1, "upstream".to_string());
     assert_eq!(usage_rows(&ctx.db, 2).await, [row("/v1/rerank", "other"), row("/v1/systemone", "m")]);
+}
+
+#[tokio::test]
+async fn text_only_routes_are_not_estimated() {
+    let (ctx, _backend) = setup_routes(false, |_| {}).await;
+    let paths = ["/apply-template", "/detokenize", "/tokenize", "/upstream/other/tokenize", "/v1/tokenize"];
+    for stream in ["", r#","stream":true"#] {
+        let body = format!(r#"{{"model":"other","content":"one two three","uncounted":true{stream}}}"#);
+        for path in paths {
+            expect(&ctx, "POST", path, Some(&ctx.key), &body, 200, "").await;
+        }
+        expect(&ctx, "POST", "/v1/zzz", Some(&ctx.key), &body, 200, "").await;
+    }
+    let mut rows = usage_rows(&ctx.db, 12).await;
+    let estimated = rows.split_off(10);
+    assert!(estimated.iter().all(|r| r.0 == "/v1/zzz" && r.2 > 0 && r.4 == "estimated"), "{estimated:?}");
+    assert!(rows.iter().all(|r| (r.2, r.3, r.4.as_str()) == (0, 0, "none")), "{rows:?}");
 }
 
 #[tokio::test]

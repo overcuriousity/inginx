@@ -66,7 +66,7 @@ fn advanced_cell(m: &Model, maps: &[RouteMap]) -> Markup {
                             (map_options(maps, m.route_map_id))
                         }
                     }
-                    button type="submit" class="btn-sm" { "Save" }
+                    button type="submit" class="btn-sm" aria-label=(format!("Save route mapping of {}", m.alias)) { "Save" }
                 }
             }
         }
@@ -81,7 +81,7 @@ fn model_row(m: &Model, backends: &[Backend], maps: &[RouteMap]) -> Markup {
                 form class="cell-form" hx-post=(format!("/admin/models/{}/alias", m.id)) {
                     input type="text" name="alias" value=(m.alias) required
                         class="alias-input" aria-label=(format!("Alias of {}", m.alias));
-                    button type="submit" class="ghost btn-sm" { "Save" }
+                    button type="submit" class="ghost btn-sm" aria-label=(format!("Save alias of {}", m.alias)) { "Save" }
                 }
             }
             td { (backend.map_or("—", |b| b.name.as_str())) }
@@ -98,12 +98,13 @@ fn model_row(m: &Model, backends: &[Backend], maps: &[RouteMap]) -> Markup {
             }
             td { (advanced_cell(m, maps)) }
             td {
-                button hx-post=(format!("/admin/models/{}/toggle", m.id)) {
-                    @if m.enabled { "Disable" } @else { "Enable" }
-                }
+                @let toggle = if m.enabled { "Disable" } else { "Enable" };
+                button hx-post=(format!("/admin/models/{}/toggle", m.id))
+                    aria-label=(format!("{toggle} {}", m.alias)) { (toggle) }
                 @if m.manual || m.suspended.is_some() {
                     " "
                     button class="danger" hx-post=(format!("/admin/models/{}/delete", m.id))
+                        aria-label=(format!("Delete {}", m.alias))
                         hx-confirm=(format!("Delete model '{}'? API keys restricted to it lose it.", m.alias)) { "Delete" }
                 }
             }
@@ -246,6 +247,8 @@ async fn routes_area(st: &AppState, notice: Option<&str>) -> Result<Markup> {
                     "Backend paths start at " code { "{root}" } ". "
                     code { "/a/*" } " to " code { "/b/*" } " maps everything below a path; "
                     code { "{model}" } " becomes the backend model. "
+                    "Outside " code { "/v1" } " a mapped path needs a body that names the model; for GET, use "
+                    code { "/upstream/<model>/..." } ". "
                     "A backend path of " code { "/upstream/*" } ", " code { "/*" } " or a control route such as "
                     code { "/unload" } " lets a restricted API key past its models."
                 }

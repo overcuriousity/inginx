@@ -55,6 +55,10 @@ pub fn validate_row(exposed: &str, backend: &str) -> Result<(), String> {
         }
     }
 
+    // Matched against the path as clients send it.
+    if !exposed.is_ascii() {
+        return Err("Exposed path must be in percent-encoded form, such as /caf%C3%A9 for /café".into());
+    }
     let prefix = exposed.strip_suffix("/*");
     if prefix.unwrap_or(exposed).contains('*') {
         return Err("Exposed path may contain * only as a final /*".into());
@@ -320,6 +324,8 @@ mod tests {
             assert!(validate_row(exposed, "/x").is_err(), "{exposed}");
         }
         assert!(validate_row("/v1/x", "x").is_err());
+        assert!(validate_row("/v1/café", "/x").unwrap_err().contains("percent-encoded"));
+        assert!(validate_row("/v1/caf%C3%A9", "/x").is_ok());
     }
 
     #[test]

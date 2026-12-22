@@ -79,7 +79,8 @@ pub async fn set_key_models(State(st): State<AppState>, Path(id): Path<i64>, Raw
     render_key_models(&st, id, Some(&notice)).await
 }
 
-/// The alias of the one model a key reaches, when it reaches exactly one.
+/// The alias of the one model granted to a key, suspended or not, when there
+/// is exactly one.
 async fn only_model(st: &AppState, id: i64) -> anyhow::Result<Option<String>> {
     let Some(row) = key_row(&st.db, id).await? else {
         return Ok(None);
@@ -88,8 +89,10 @@ async fn only_model(st: &AppState, id: i64) -> anyhow::Result<Option<String>> {
         return Ok(None);
     }
     let key = keys::ApiKey { id: row.id, name: row.name, all_models: row.all_models };
-    let mut models = crate::registry::models_for_key(&st.db, &key).await?;
-    Ok((models.len() == 1).then(|| models.remove(0).alias))
+    Ok(match st.db.catalog()?.granted_models(&key)[..] {
+        [model] => Some(model.alias.clone()),
+        _ => None,
+    })
 }
 
 async fn render_key_models(st: &AppState, id: i64, notice: Option<&str>) -> Response {

@@ -295,6 +295,19 @@ mod tests {
         assert!(body.contains("were sent to bge-m3"), "{body}");
     }
 
+    /// With a second, suspended model a key never had `model` filled in.
+    #[tokio::test]
+    async fn suspended_model_counts_for_the_one_model_warning() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "b", "http://x", None, true).await.unwrap();
+        let m1 = crate::registry::add_model(&st.db, b, "qwen3-8b", "qwen3-8b").await.unwrap();
+        let m2 = crate::registry::add_model(&st.db, b, "bge-m3", "bge-m3").await.unwrap();
+        crate::keys::create(&st.db, "k", false, &[m1, m2], None).await.unwrap();
+        st.db.call(move |c| Ok(c.execute("UPDATE models SET suspended = 'x' WHERE id = ?1", [m2])?)).await.unwrap();
+        let (_, body) = post_form(&app, "/admin/keys/1/models", "all_models=on", &cookie).await;
+        assert!(body.contains("Saved.") && !body.contains("were sent to"), "{body}");
+    }
+
     #[tokio::test]
     async fn backends_page_and_import() {
         let (st, app, cookie) = logged_in().await;
@@ -745,6 +758,18 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains("does not list a model named z"), "{body}");
         assert_eq!(models(&st).await.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn model_row_buttons_name_their_model() {
+        let (st, app, cookie) = logged_in().await;
+        let b = listed_backend(&st).await;
+        crate::registry::add_manual_model(&st.db, b, "a", "mine", None).await.unwrap();
+        crate::routes::create_map(&st.db, "speech").await.unwrap();
+        let (_, body) = get_page(&app, "/admin/routes", &cookie).await;
+        for label in ["Save alias of mine", "Save route mapping of mine", "Disable mine", "Delete mine"] {
+            assert!(body.contains(&format!("aria-label=\"{label}\"")), "{label}: {body}");
+        }
     }
 
     #[tokio::test]
