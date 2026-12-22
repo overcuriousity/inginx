@@ -232,6 +232,7 @@ mod tests {
 
     async fn seed(db: &Db, ts: i64, model: &str) {
         let rec = LogRecord {
+            gpu: None,
             queue_ms: None,
             id: ulid::Ulid::generate().to_string(),
             ts,

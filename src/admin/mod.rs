@@ -354,6 +354,7 @@ mod tests {
         // seed two rows directly
         for (model, status) in [("m1", 200u16), ("m2", 500u16)] {
             let rec = crate::logstore::LogRecord {
+                gpu: None,
                 queue_ms: None,
                 id: ulid::Ulid::generate().to_string(),
                 ts: crate::db::now(),
@@ -413,6 +414,7 @@ mod tests {
             .await
             .unwrap();
         st.log.send(crate::logstore::LogRecord {
+            gpu: None,
             queue_ms: None,
             id: ulid::Ulid::generate().to_string(),
             ts: crate::db::now(),
@@ -624,6 +626,7 @@ mod tests {
         let (st, app, cookie) = logged_in().await;
         let id = ulid::Ulid::generate().to_string();
         st.log.send(crate::logstore::LogRecord {
+            gpu: None,
             queue_ms: Some(1234),
             id: id.clone(),
             ts: crate::db::now(),

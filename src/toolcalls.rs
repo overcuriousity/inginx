@@ -351,6 +351,7 @@ mod tests {
 
     fn rec(endpoint: &str, status: u16) -> LogRecord {
         LogRecord {
+            gpu: None,
             queue_ms: None,
             id: "R".into(),
             ts: 0,

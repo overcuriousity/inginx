@@ -79,7 +79,8 @@ async fn spawn_mock_upstream() -> SocketAddr {
     let slow_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let app = Router::new()
         .route("/chat/completions", post(mock_chat))
-        .route("/hang", post(mock_hang))
+        .route("/hang", post(mock_hang).get(mock_hang))
+        .route("/tokenize", post(mock_hang))
         .route(
             "/slow",
             post({
@@ -2193,4 +2194,74 @@ async fn body_limit_covers_the_new_routes() {
             backend.one();
         }
     }
+}
+
+/// `setup`, plus the GPU meter of the running proxy. The mock is backend 1.
+async fn setup_metered() -> (Ctx, std::sync::Arc<inginx::gpu::GpuMeters>) {
+    let mut gpu = None;
+    let ctx = setup_with(|st| gpu = Some(st.gpu.clone())).await;
+    (ctx, gpu.unwrap())
+}
+
+async fn wait_active(gpu: &std::sync::Arc<inginx::gpu::GpuMeters>, n: usize, what: &str) {
+    for _ in 0..400 {
+        if gpu.active(1) == n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("{what}: {} requests metered, expected {n}", gpu.active(1));
+}
+
+fn post_v1(ctx: &Ctx, path: &str) -> reqwest::RequestBuilder {
+    reqwest::Client::new()
+        .post(format!("http://{}/v1/{path}", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"m","stream":true,"messages":[{"role":"user","content":"hello"}]}))
+}
+
+#[tokio::test]
+async fn meter_is_released_after_finished_replies() {
+    let (ctx, gpu) = setup_metered().await;
+    for path in ["chat/completions", "decisions", "broken", "flaky"] {
+        let resp = post_v1(&ctx, path).send().await.unwrap();
+        let _ = resp.bytes().await.unwrap();
+        wait_active(&gpu, 0, path).await;
+    }
+}
+
+#[tokio::test]
+async fn meter_is_released_when_the_client_leaves() {
+    use futures_util::StreamExt;
+    let (ctx, gpu) = setup_metered().await;
+    // In the middle of a stream.
+    let mut stream = post_v1(&ctx, "stall").send().await.unwrap().bytes_stream();
+    stream.next().await.unwrap().unwrap();
+    wait_active(&gpu, 1, "open stream").await;
+    drop(stream);
+    wait_active(&gpu, 0, "dropped stream").await;
+    // Before the backend has answered at all.
+    let waiting = tokio::spawn(post_v1(&ctx, "hang").send());
+    wait_active(&gpu, 1, "unanswered request").await;
+    waiting.abort();
+    wait_active(&gpu, 0, "abandoned request").await;
+}
+
+#[tokio::test]
+async fn tokenize_and_get_are_not_metered() {
+    let (ctx, gpu) = setup_metered().await;
+    let tokenize = tokio::spawn(post_v1(&ctx, "tokenize").send());
+    let get = reqwest::Client::new()
+        .get(format!("http://{}/v1/hang", ctx.inginx))
+        .bearer_auth(&ctx.key)
+        .json(&serde_json::json!({"model":"m"}))
+        .send();
+    let get = tokio::spawn(get);
+    for _ in 0..30 {
+        assert_eq!(gpu.active(1), 0);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!tokenize.is_finished() && !get.is_finished());
+    tokenize.abort();
+    get.abort();
 }

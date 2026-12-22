@@ -26,6 +26,8 @@ pub struct LogRecord {
     /// Time spent waiting for a backend's concurrency limit; `None` when the
     /// backend has none.
     pub queue_ms: Option<u32>,
+    /// `None` when not measured: no model, a failed request, no GPU work.
+    pub gpu: Option<crate::gpu::Measured>,
 }
 
 /// Bodies above this many queued bytes are dropped; see `Config::log_queue_max_bytes`.
@@ -624,6 +626,7 @@ pub(crate) mod tests {
 
     fn rec(ts: i64) -> LogRecord {
         LogRecord {
+            gpu: None,
             queue_ms: None,
             id: ulid::Ulid::generate().to_string(),
             ts,

@@ -46,6 +46,8 @@ pub struct AppState {
     pub api_throttle: Arc<LoginThrottle>,
     /// Queues for backends with a concurrency limit.
     pub queues: Arc<crate::queue::Queues>,
+    /// GPU time of the requests now running, per backend.
+    pub gpu: Arc<crate::gpu::GpuMeters>,
 }
 
 impl AppState {
@@ -66,6 +68,7 @@ impl AppState {
             upstream_retry_on_5xx: true,
             api_throttle: Arc::new(LoginThrottle::new(20, std::time::Duration::from_secs(300))),
             queues: crate::queue::Queues::new(crate::queue::QueueConfig::default()),
+            gpu: Arc::default(),
         }
     }
 }
@@ -208,6 +211,7 @@ fn log_auth_failure(st: &AppState, request_id: String, endpoint: String, req_hea
         req_body: Bytes::new(),
         resp_body: Bytes::new(),
         queue_ms: None,
+        gpu: None,
     });
 }
 
@@ -685,6 +689,7 @@ pub async fn proxy_handler(
         started,
         queue_ms: None,
         slot: None,
+        gpu: None,
     };
 
     // A backend with a concurrency limit is reached through its queue.
@@ -714,6 +719,12 @@ pub async fn proxy_handler(
         }
     }
 
+    // Metered from here: the queue is behind it, the backend's work begins.
+    // Text-only routes and plain GETs don't use the GPU.
+    let metered = model_id.is_some() && log_base.estimate_usage && method == Method::POST;
+    let start_gpu = || metered.then(|| st.gpu.start(backend.id));
+    log_base.gpu = start_gpu();
+
     // Keep a second copy of the request for the swap-in-progress retry below.
     // `try_clone` returns None for a streaming body; ours is always in memory.
     let retry = st.upstream_retry_on_5xx.then(|| req.try_clone()).flatten();
@@ -738,7 +749,9 @@ pub async fn proxy_handler(
                 endpoint = %log_base.endpoint,
                 "upstream refused, retrying once"
             );
+            log_base.gpu = None;
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            log_base.gpu = start_gpu();
             if let Ok(second) = send_upstream(retry_req, st.upstream_timeout).await {
                 upstream_resp = second;
             }
@@ -789,6 +802,7 @@ pub async fn proxy_handler(
         }
     };
 
+    let shares = log_base.gpu.take().filter(|_| status.is_success()).map(crate::gpu::GpuGuard::finish);
     let (usage, usage_source) = match metering::extract_usage_json(&resp_body) {
         Some(u) => (u, "upstream"),
         // Estimating from the request body only means anything when that body
@@ -801,6 +815,8 @@ pub async fn proxy_handler(
         ),
         None => (metering::Usage::default(), "none"),
     };
+    let gpu =
+        shares.map(|s| crate::gpu::Measured::new(s, metering::extract_timings_json(&resp_body), usage, usage_source));
 
     st.log.send(LogRecord {
         id: log_base.id.clone(),
@@ -819,6 +835,7 @@ pub async fn proxy_handler(
         req_body: log_base.req_body,
         resp_body: resp_body.clone(),
         queue_ms: log_base.queue_ms,
+        gpu,
     });
 
     // An upstream failure is passed through with its status, but clients parse
@@ -863,6 +880,9 @@ pub(crate) struct LogBase {
     /// The backend slot. It goes when the log base does: once the response
     /// is finished, logged or abandoned.
     pub slot: Option<crate::queue::Slot>,
+    /// Running while the backend works on this request; `None` if it isn't
+    /// metered. Dropped with the log base, like the slot.
+    pub gpu: Option<crate::gpu::GpuGuard>,
     /// Whether usage may be estimated when the response has no counts.
     pub estimate_usage: bool,
 }
@@ -885,6 +905,7 @@ fn log_failure(st: &AppState, base: LogBase, status: u16, error: String) {
         req_body: base.req_body,
         resp_body: Bytes::new(),
         queue_ms: base.queue_ms,
+        gpu: None,
     });
 }
 
@@ -922,6 +943,7 @@ fn stream_response(st: AppState, base: LogBase, upstream: reqwest::Response, ctx
         rename,
         pending: Vec::new(),
         capture: Vec::new(),
+        token_scan: Some(0),
         ttfb_ms: None,
         completed: false,
     };
@@ -949,6 +971,8 @@ struct StreamTee {
     rename: Option<(String, String)>,
     pending: Vec<u8>,
     capture: Vec<u8>,
+    /// Where in `capture` to go on looking for the first token; `None` once found.
+    token_scan: Option<usize>,
     ttfb_ms: Option<u32>,
     completed: bool,
 }
@@ -1043,6 +1067,7 @@ impl futures_util::Stream for StreamTee {
                     // filtering or renaming: the log stays the record of what
                     // the backend actually said.
                     this.capture.extend_from_slice(&chunk);
+                    this.watch_first_token();
                     // A chunk needs assembling into events only when
                     // something downstream inspects them.
                     if !this.filter && this.rename.is_none() {
@@ -1074,8 +1099,23 @@ impl futures_util::Stream for StreamTee {
 }
 
 impl StreamTee {
+    /// Tells the meter when the first event with generated output is in.
+    fn watch_first_token(&mut self) {
+        let Some(gpu) = self.base.as_mut().and_then(|b| b.gpu.as_mut()) else { return };
+        while let Some(from) = self.token_scan {
+            let Some(len) = event_boundary(&self.capture[from..]) else { return };
+            if metering::event_has_token(&self.capture[from..from + len]) {
+                gpu.first_token();
+                self.token_scan = None;
+            } else {
+                self.token_scan = Some(from + len);
+            }
+        }
+    }
+
     fn build_record(&mut self, error: Option<String>) -> Option<LogRecord> {
-        let base = self.base.take()?;
+        let mut base = self.base.take()?;
+        let shares = base.gpu.take().filter(|_| (200..300).contains(&self.status)).map(crate::gpu::GpuGuard::finish);
         let (usage, usage_source) = match metering::extract_usage_sse(&self.capture) {
             Some(u) => (u, "upstream"),
             None if !base.estimate_usage => (metering::Usage::default(), "none"),
@@ -1087,6 +1127,8 @@ impl StreamTee {
                 "estimated",
             ),
         };
+        let gpu = shares
+            .map(|s| crate::gpu::Measured::new(s, metering::extract_timings_sse(&self.capture), usage, usage_source));
         Some(LogRecord {
             id: base.id.clone(),
             ts: now(),
@@ -1104,6 +1146,7 @@ impl StreamTee {
             req_body: base.req_body,
             resp_body: Bytes::from(std::mem::take(&mut self.capture)),
             queue_ms: base.queue_ms,
+            gpu,
         })
     }
 
