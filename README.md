@@ -253,8 +253,8 @@ unreachable starts suspended too.
 ## Suspended models
 
 A model is suspended when its backend answers and no longer lists it, or when
-the backend's `/models` request fails twice in a row. One failure is only
-shown on *Backends*. Clients don't see a suspended model: it is gone from
+the backend's `/models` request fails twice in a row, however far apart the
+two syncs are. One failure is only shown on *Backends*. Clients don't see a suspended model: it is gone from
 `/v1/models`, and requests for it get `404 model_not_found`. *Routes* shows
 it with the reason. Alias, key grants and mapping are kept, and it is active
 again as soon as a sync finds it.

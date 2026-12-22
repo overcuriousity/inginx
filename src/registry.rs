@@ -373,9 +373,11 @@ async fn record_sync_failure(db: &Db, backend_id: i64, error: String, suspend: b
                 [backend_id],
                 |r| r.get(0),
             )?;
+            // "No longer lists" stays: it lets the entry move to another backend.
             tx.execute(
-                "UPDATE models SET suspended = ?1 WHERE backend_id = ?2 AND suspended IS NOT ?1",
-                rusqlite::params![format!("{UNREACHABLE}{error}"), backend_id],
+                "UPDATE models SET suspended = ?1 WHERE backend_id = ?2 AND suspended IS NOT ?1
+                 AND (suspended IS NULL OR suspended LIKE ?3 || '%')",
+                rusqlite::params![format!("{UNREACHABLE}{error}"), backend_id, UNREACHABLE],
             )?;
         }
         tx.execute(
@@ -457,7 +459,8 @@ pub async fn sync_all(db: &Db) {
     sync_pass(db, false).await
 }
 
-/// One pass over the enabled backends with a suspended model or a failed sync.
+/// One pass over the enabled backends with a suspended model or a failed sync,
+/// and those listing a model that was dropped elsewhere and can move to them.
 pub async fn sync_suspended(db: &Db) {
     sync_pass(db, true).await
 }
@@ -468,9 +471,11 @@ async fn sync_pass(db: &Db, recheck: bool) {
         .call(move |c| {
             let mut stmt = c.prepare(&format!(
                 "SELECT {BACKEND_COLS} FROM backends WHERE enabled = 1 AND (?1 = 0 OR last_sync_error IS NOT NULL OR EXISTS
-                 (SELECT 1 FROM models WHERE backend_id = backends.id AND suspended IS NOT NULL)) ORDER BY id"
+                 (SELECT 1 FROM models WHERE suspended IS NOT NULL AND (backend_id = backends.id OR
+                  (manual = 0 AND alias = upstream_name AND suspended NOT LIKE ?2 || '%' AND upstream_name IN
+                   (SELECT value FROM json_each(backends.listed_models)))))) ORDER BY id"
             ))?;
-            let rows = stmt.query_map([recheck], backend_from_row)?;
+            let rows = stmt.query_map(rusqlite::params![recheck, UNREACHABLE], backend_from_row)?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await;
@@ -940,6 +945,44 @@ mod tests {
         *list1.lock().unwrap() = vec!["m".into()];
         assert_eq!(sync_models(&db, b1).await.unwrap().clashed, ["m"]);
         assert_eq!(model(&db, id).await.backend_id, b2);
+    }
+
+    #[tokio::test]
+    async fn a_dropped_model_still_moves_after_its_backend_goes_down() {
+        let db = testdb().await;
+        let (url1, list1) = mock_upstream(&["m"]).await;
+        let (url2, _) = mock_upstream(&["m"]).await;
+        let b1 = add_backend(&db, "gpu1", &url1, None, true).await.unwrap();
+        let b2 = add_backend(&db, "gpu2", &url2, None, false).await.unwrap();
+        sync_models(&db, b1).await.unwrap();
+        let id = list_models(&db).await.unwrap()[0].id;
+
+        list1.lock().unwrap().clear();
+        sync_models(&db, b1).await.unwrap();
+        set_base_url(&db, b1, "http://127.0.0.1:1").await;
+        for _ in 0..2 {
+            assert!(sync_models(&db, b1).await.is_err());
+        }
+        assert_eq!(model(&db, id).await.suspended, Some(not_listed("m")));
+        assert_eq!(sync_models(&db, b2).await.unwrap().moved, ["m"]);
+    }
+
+    /// The new backend was synced before the old one dropped the model.
+    #[tokio::test]
+    async fn recheck_moves_a_model_its_new_backend_already_lists() {
+        let db = testdb().await;
+        let (url1, list1) = mock_upstream(&["m"]).await;
+        let (url2, _) = mock_upstream(&["m"]).await;
+        let b1 = add_backend(&db, "gpu1", &url1, None, true).await.unwrap();
+        let b2 = add_backend(&db, "gpu2", &url2, None, false).await.unwrap();
+        sync_models(&db, b1).await.unwrap();
+        assert_eq!(sync_models(&db, b2).await.unwrap().clashed, ["m"]);
+        list1.lock().unwrap().clear();
+        sync_models(&db, b1).await.unwrap();
+
+        sync_suspended(&db).await;
+        let m = &list_models(&db).await.unwrap()[0];
+        assert_eq!((m.backend_id, m.suspended.as_deref()), (b2, None));
     }
 
     #[tokio::test]
