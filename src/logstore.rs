@@ -245,8 +245,9 @@ fn insert_parts(
     tx.execute(
         "INSERT INTO requests (id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
             prompt_tokens, completion_tokens, usage_source, error, req_headers, resp_headers,
-            req_body, resp_body, bodies_dropped, queue_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            req_body, resp_body, bodies_dropped, queue_ms,
+            gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
         rusqlite::params![
             rec.id,
             rec.ts,
@@ -266,17 +267,44 @@ fn insert_parts(
             resp_z,
             bodies_dropped as i64,
             rec.queue_ms,
+            rec.gpu.map(|g| g.prompt_ms),
+            rec.gpu.map(|g| g.output_ms),
+            rec.gpu.map(|g| g.unsplit_ms),
+            rec.gpu.and_then(|g| g.first_token_ms),
+            rec.gpu.and_then(|g| g.gen_ms),
         ],
     )?;
     let hour = rec.ts - rec.ts % 3600;
+    // Each group of sums takes a request whole or not at all, so a price is
+    // always the time and the tokens of the same requests.
+    let gpu = rec.gpu.unwrap_or_default();
+    let (prompt, completion) = (rec.usage.prompt_tokens, rec.usage.completion_tokens);
+    let exact = rec.gpu.is_some() && crate::gpu::comparable(rec.usage, rec.usage_source);
+    let split = exact && gpu.is_split();
+    let gen_ms = gpu.gen_ms.filter(|ms| exact && *ms > 0 && completion > 0);
+    let only = |cond: bool, v: u32| if cond { v } else { 0 };
     tx.execute(
-        "INSERT INTO usage_hourly (key_id, model, hour, n_requests, prompt_tokens, completion_tokens, n_errors)
-         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6)
+        "INSERT INTO usage_hourly (key_id, model, hour, n_requests, prompt_tokens, completion_tokens, n_errors,
+            gpu_ms, cmp_gpu_ms, cmp_prompt_tokens, cmp_completion_tokens, split_prompt_ms, split_output_ms,
+            split_prompt_tokens, split_completion_tokens, first_token_sum_ms, first_token_n, gen_sum_ms, gen_tokens)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
          ON CONFLICT(key_id, model, hour) DO UPDATE SET
             n_requests = n_requests + 1,
             prompt_tokens = prompt_tokens + excluded.prompt_tokens,
             completion_tokens = completion_tokens + excluded.completion_tokens,
-            n_errors = n_errors + excluded.n_errors",
+            n_errors = n_errors + excluded.n_errors,
+            gpu_ms = gpu_ms + excluded.gpu_ms,
+            cmp_gpu_ms = cmp_gpu_ms + excluded.cmp_gpu_ms,
+            cmp_prompt_tokens = cmp_prompt_tokens + excluded.cmp_prompt_tokens,
+            cmp_completion_tokens = cmp_completion_tokens + excluded.cmp_completion_tokens,
+            split_prompt_ms = split_prompt_ms + excluded.split_prompt_ms,
+            split_output_ms = split_output_ms + excluded.split_output_ms,
+            split_prompt_tokens = split_prompt_tokens + excluded.split_prompt_tokens,
+            split_completion_tokens = split_completion_tokens + excluded.split_completion_tokens,
+            first_token_sum_ms = first_token_sum_ms + excluded.first_token_sum_ms,
+            first_token_n = first_token_n + excluded.first_token_n,
+            gen_sum_ms = gen_sum_ms + excluded.gen_sum_ms,
+            gen_tokens = gen_tokens + excluded.gen_tokens",
         rusqlite::params![
             rec.key_id.unwrap_or(-1),
             rec.model.as_deref().unwrap_or(""),
@@ -284,6 +312,18 @@ fn insert_parts(
             rec.usage.prompt_tokens,
             rec.usage.completion_tokens,
             (rec.status >= 400) as i64,
+            gpu.total_ms(),
+            only(exact, gpu.total_ms()),
+            only(exact, prompt),
+            only(exact, completion),
+            only(split, gpu.prompt_ms),
+            only(split, gpu.output_ms),
+            only(split, prompt),
+            only(split, completion),
+            gpu.first_token_ms.unwrap_or(0),
+            gpu.first_token_ms.is_some() as i64,
+            gen_ms.unwrap_or(0),
+            only(gen_ms.is_some(), completion),
         ],
     )?;
     // Under a savepoint so a tool-call failure rolls back only itself: the
@@ -719,6 +759,64 @@ pub(crate) mod tests {
 
     async fn scalar(db: &Db, sql: &'static str) -> i64 {
         db.call(move |c| Ok(c.query_row(sql, [], |r| r.get(0))?)).await.unwrap()
+    }
+
+    fn measured(p: u32, o: u32, u: u32, first: Option<u32>, gen: Option<u32>) -> Option<crate::gpu::Measured> {
+        Some(crate::gpu::Measured { prompt_ms: p, output_ms: o, unsplit_ms: u, first_token_ms: first, gen_ms: gen })
+    }
+
+    #[tokio::test]
+    async fn rollup_sums_gpu_time_by_kind() {
+        let db = testdb().await;
+        let t = 7200;
+        let usage = |prompt_tokens, completion_tokens| Usage { prompt_tokens, completion_tokens };
+        let exact = LogRecord { usage: usage(10, 20), gpu: measured(100, 300, 50, Some(80), Some(300)), ..rec(t) };
+        let id = exact.id.clone();
+        log(&db, exact).await;
+        log(&db, LogRecord { usage: usage(5, 5), gpu: measured(0, 0, 200, None, None), ..rec(t) }).await;
+        log(
+            &db,
+            LogRecord {
+                usage: usage(9, 900),
+                usage_source: "estimated",
+                gpu: measured(10, 90, 0, None, Some(90)),
+                ..rec(t)
+            },
+        )
+        .await;
+        log(&db, rec(t)).await;
+        for (col, want) in [
+            ("n_requests", 4),
+            ("gpu_ms", 750),
+            ("cmp_gpu_ms", 650),
+            ("cmp_prompt_tokens", 15),
+            ("cmp_completion_tokens", 25),
+            ("split_prompt_ms", 100),
+            ("split_output_ms", 300),
+            ("split_prompt_tokens", 10),
+            ("split_completion_tokens", 20),
+            ("first_token_sum_ms", 80),
+            ("first_token_n", 1),
+            ("gen_sum_ms", 300),
+            ("gen_tokens", 20),
+        ] {
+            let sql = format!("SELECT SUM({col}) FROM usage_hourly");
+            let got: i64 = db.call(move |c| Ok(c.query_row(&sql, [], |r| r.get(0))?)).await.unwrap();
+            assert_eq!(got, want, "{col}");
+        }
+        let row: (u32, u32, u32, u32, u32) = db
+            .call(move |c| {
+                Ok(c.query_row(
+                    "SELECT gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms
+                     FROM requests WHERE id = ?1",
+                    [id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(row, (100, 300, 50, 80, 300));
+        assert_eq!(scalar(&db, "SELECT count(*) FROM requests WHERE gpu_unsplit_ms IS NULL").await, 1);
     }
 
     #[tokio::test]

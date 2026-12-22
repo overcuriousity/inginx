@@ -29,7 +29,18 @@ struct Row {
     req_body: Vec<u8>,
     resp_body: Vec<u8>,
     bodies_dropped: bool,
+    /// In the order of `GPU_FIELDS`.
+    gpu: [Option<u32>; 5],
 }
+
+/// Column (and native JSONL field), OTLP attribute.
+const GPU_FIELDS: [(&str, &str); 5] = [
+    ("gpu_prompt_ms", "inginx.gpu.prompt_ms"),
+    ("gpu_output_ms", "inginx.gpu.output_ms"),
+    ("gpu_unsplit_ms", "inginx.gpu.unsplit_ms"),
+    ("first_token_ms", "inginx.first_token_ms"),
+    ("gen_ms", "inginx.gen_ms"),
+];
 
 async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
     let f = filter.clone();
@@ -37,7 +48,8 @@ async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
         let mut sql = String::from(
             "SELECT id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
                     prompt_tokens, completion_tokens, usage_source, error,
-                    req_headers, resp_headers, req_body, resp_body, bodies_dropped
+                    req_headers, resp_headers, req_body, resp_body, bodies_dropped,
+                    gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms
              FROM requests WHERE 1=1",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -79,6 +91,7 @@ async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
                 req_body: r.get::<_, Option<Vec<u8>>>(14)?.unwrap_or_default(),
                 resp_body: r.get::<_, Option<Vec<u8>>>(15)?.unwrap_or_default(),
                 bodies_dropped: r.get::<_, i64>(16)? != 0,
+                gpu: [r.get(17)?, r.get(18)?, r.get(19)?, r.get(20)?, r.get(21)?],
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -105,7 +118,7 @@ pub async fn native_jsonl(db: &Db, filter: &Filter) -> Result<String> {
     let rows = fetch(db, filter).await?;
     let mut out = String::new();
     for r in rows {
-        let line = json!({
+        let mut line = json!({
             "id": r.id,
             "ts": r.ts,
             "key_id": r.key_id,
@@ -124,6 +137,9 @@ pub async fn native_jsonl(db: &Db, filter: &Filter) -> Result<String> {
             "resp_body": body_value(&decompress(&r.resp_body)),
             "bodies_dropped": r.bodies_dropped,
         });
+        for ((field, _), v) in GPU_FIELDS.iter().zip(r.gpu) {
+            line[*field] = json!(v);
+        }
         out.push_str(&line.to_string());
         out.push('\n');
     }
@@ -180,6 +196,9 @@ pub async fn otel_jsonl(db: &Db, filter: &Filter) -> Result<String> {
         attributes.push(otel_attr("inginx.usage_source", json!(r.usage_source)));
         if r.bodies_dropped {
             attributes.push(otel_attr("inginx.bodies_dropped", json!(true)));
+        }
+        for ((_, attr), v) in GPU_FIELDS.iter().zip(r.gpu) {
+            attributes.extend(v.map(|v| otel_attr(attr, json!(v))));
         }
         let events = vec![
             json!({
@@ -329,5 +348,54 @@ mod tests {
             })
             .collect();
         assert_eq!(flags, vec![false, true]);
+    }
+
+    #[tokio::test]
+    async fn exports_carry_measured_times() {
+        let db = testdb().await;
+        seed(&db, 1000, "m").await;
+        let native = |out: String| serde_json::from_str::<Value>(out.trim()).unwrap();
+        let otel_attrs = |out: String| {
+            let v: Value = serde_json::from_str(out.trim()).unwrap();
+            let attrs = v["resourceSpans"][0]["scopeSpans"][0]["spans"][0]["attributes"].as_array().unwrap().clone();
+            attrs
+                .into_iter()
+                .filter(|a| {
+                    let k = a["key"].as_str().unwrap();
+                    k.starts_with("inginx.gpu.") || k.ends_with("_ms")
+                })
+                .map(|a| (a["key"].as_str().unwrap().to_string(), a["value"]["intValue"].as_str().unwrap().to_string()))
+                .collect::<Vec<_>>()
+        };
+        let v = native(native_jsonl(&db, &Filter::default()).await.unwrap());
+        assert!(v.as_object().unwrap().contains_key("gpu_prompt_ms") && v["gpu_prompt_ms"].is_null(), "{v}");
+        assert!(otel_attrs(otel_jsonl(&db, &Filter::default()).await.unwrap()).is_empty());
+
+        db.call(|c| {
+            Ok(c.execute(
+                "UPDATE requests SET gpu_prompt_ms = 1, gpu_output_ms = 2, gpu_unsplit_ms = 3,
+                    first_token_ms = 4, gen_ms = 5",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+        let v = native(native_jsonl(&db, &Filter::default()).await.unwrap());
+        for (i, k) in
+            ["gpu_prompt_ms", "gpu_output_ms", "gpu_unsplit_ms", "first_token_ms", "gen_ms"].iter().enumerate()
+        {
+            assert_eq!(v[*k], i as u64 + 1, "{k}");
+        }
+        let want: Vec<(String, String)> = [
+            ("inginx.gpu.prompt_ms", "1"),
+            ("inginx.gpu.output_ms", "2"),
+            ("inginx.gpu.unsplit_ms", "3"),
+            ("inginx.first_token_ms", "4"),
+            ("inginx.gen_ms", "5"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        assert_eq!(otel_attrs(otel_jsonl(&db, &Filter::default()).await.unwrap()), want);
     }
 }

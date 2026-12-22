@@ -2265,3 +2265,37 @@ async fn tokenize_and_get_are_not_metered() {
     tokenize.abort();
     get.abort();
 }
+
+type GpuRow = (Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+/// (prompt, output, unsplit, first token) of the only logged request.
+async fn gpu_row(ctx: &Ctx) -> GpuRow {
+    wait_for_rows(&ctx.db, 1).await;
+    ctx.db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms FROM requests",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?)
+        })
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn streamed_reply_stores_split_gpu_time() {
+    let ctx = setup().await;
+    let _ = post_v1(&ctx, "chat/completions").send().await.unwrap().bytes().await.unwrap();
+    let (prompt, output, unsplit, first) = gpu_row(&ctx).await;
+    assert!(prompt.unwrap() > 0 && output.unwrap() > 0, "{prompt:?} {output:?}");
+    assert_eq!(unsplit, Some(0));
+    assert!(first.unwrap() > 0);
+}
+
+#[tokio::test]
+async fn failed_reply_stores_no_gpu_time() {
+    let ctx = setup_with(|st| st.upstream_retry_on_5xx = false).await;
+    assert_eq!(post_v1(&ctx, "broken").send().await.unwrap().status(), 502);
+    assert_eq!(gpu_row(&ctx).await, (None, None, None, None));
+}
