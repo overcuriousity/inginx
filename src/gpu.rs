@@ -6,6 +6,7 @@
 
 use crate::metering::{Timings, Usage};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -19,7 +20,6 @@ struct Active {
 struct Running {
     /// Up to when time has been handed out.
     last: Instant,
-    next_id: u64,
     active: HashMap<u64, Active>,
 }
 
@@ -44,11 +44,15 @@ fn millis(d: Duration) -> f64 {
 
 /// The requests now running, per backend id.
 #[derive(Default)]
-pub struct GpuMeters(Mutex<HashMap<i64, Running>>);
+pub struct GpuMeters {
+    running: Mutex<HashMap<i64, Running>>,
+    /// Never reused: a guard ends its request again when it is dropped.
+    next_id: AtomicU64,
+}
 
 impl GpuMeters {
     fn lock(&self) -> MutexGuard<'_, HashMap<i64, Running>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.running.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Call when the request is sent to the backend.
@@ -58,10 +62,9 @@ impl GpuMeters {
 
     fn start_at(self: &Arc<Self>, backend_id: i64, t: Instant) -> GpuGuard {
         let mut map = self.lock();
-        let run = map.entry(backend_id).or_insert_with(|| Running { last: t, next_id: 0, active: HashMap::new() });
+        let run = map.entry(backend_id).or_insert_with(|| Running { last: t, active: HashMap::new() });
         run.advance(t);
-        let id = run.next_id;
-        run.next_id += 1;
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         run.active.insert(id, Active::default());
         GpuGuard { meters: self.clone(), backend_id, id, started: t }
     }
@@ -250,6 +253,18 @@ mod tests {
         assert!(s.before_ms > 99_000.0, "{s:?}");
         assert_eq!(m.active(1), 0);
         assert!(m.lock().is_empty());
+    }
+
+    #[test]
+    fn a_finished_request_cannot_end_a_later_one() {
+        let m = meters();
+        let a = m.start(1);
+        let id = a.id;
+        a.finish();
+        // The backend was idle in between; then A's guard is dropped.
+        let _b = m.start(1);
+        m.end(1, id, Instant::now());
+        assert_eq!(m.active(1), 1);
     }
 
     #[test]
