@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.9] - 2026-12-24
+
 ### Added
 - When a request of a model with priority ends, its queue holds the free slot for 3 seconds, so that a follow-up request for the same model can go before a request for another one. This saves the model switches between the steps of a conversation with tools. Other models with priority still go at once, and a request that has waited 120 seconds is held back no more. The time is set per queue (*Backends* → *Hold after priority*, 0 turns it off), the defaults with `queue_hold_secs` and `queue_hold_max_wait_secs`. The queue view shows a held slot. Queues without priority models work as before.
 
