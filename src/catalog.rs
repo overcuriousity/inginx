@@ -217,7 +217,7 @@ mod tests {
     async fn exposed_paths_and_rows() {
         let db = keys::testdb().await;
         let id = routes::create_map(&db, "m").await.unwrap();
-        routes::add_row(&db, id, "/v1/systemone", "/systemone").await.unwrap();
+        routes::add_row(&db, id, "/v1/systemone", "/systemone", None).await.unwrap();
         let cat = db.catalog().unwrap();
         assert!(cat.is_exposed("/v1/systemone"));
         assert!(!cat.is_exposed("/v1/other"));

@@ -838,6 +838,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn row_with_a_conversion() {
+        let (st, app, cookie) = logged_in().await;
+        let map = crate::routes::create_map(&st.db, "decide").await.unwrap();
+        let path = format!("/admin/route-maps/{map}/rows");
+        let row = "exposed=%2Fv1%2Fdecisions&backend=%2Fv1%2Fsystemone";
+
+        let (_, body) = post_form(&app, &path, &format!("{row}&convert=nonsense"), &cookie).await;
+        assert!(body.contains("unknown conversion nonsense"), "{body}");
+        let (_, body) = post_form(&app, &path, &format!("{row}&convert=decisions-systemone"), &cookie).await;
+        assert!(body.contains("<td>OpenAI Decisions → System One</td>"), "{body}");
+        let rows = &crate::routes::list_maps(&st.db).await.unwrap()[0].rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].convert, Some(crate::convert::Conversion::DecisionsToSystemOne));
+    }
+
+    #[tokio::test]
     async fn bad_row_is_reported_inline() {
         let (st, app, cookie) = logged_in().await;
         let map = crate::routes::create_map(&st.db, "speech").await.unwrap();

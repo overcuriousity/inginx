@@ -7,6 +7,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 ## [2026.12.6] - 2026-12-24
 
 ### Added
+- A route mapping row can convert bodies between API formats. The first conversion, *OpenAI Decisions → System One*, lets clients of `/v1/decisions` use decision models that only answer `/v1/systemone`. Existing rows pass bodies unchanged.
 - WebSocket connections pass through, such as `GET /v1/realtime?model=<alias>` for live voice. The model comes from the query string and is checked against the key. A connection stays out of the backend's queue and has no total time limit; it ends after `upstream_stream_idle_secs` without traffic. The dashboard lists the open ones, and each leaves one row without contents in the request log when it ends.
 
 ### Fixed

@@ -1,6 +1,7 @@
 //! Which backend URL a client path maps to, and the storage of route mappings.
 //! `plan` and what it calls are pure: no database, no requests.
 
+use crate::convert::Conversion;
 use crate::db::{unique_or, Db};
 use crate::proxy::path_is_safe;
 use anyhow::{anyhow, ensure, Result};
@@ -57,6 +58,8 @@ pub struct RouteRow {
     pub exposed: String,
     /// Path below the backend root; may hold one `*` and `{model}`.
     pub backend: String,
+    /// How bodies are converted; `None` passes them unchanged.
+    pub convert: Option<Conversion>,
 }
 
 #[derive(Debug, Clone)]
@@ -259,11 +262,11 @@ fn url(root: &str, path: &str, query: Option<&str>, allowed: bool) -> Plan {
 /// Every mapping by name, its rows by exposed path.
 pub(crate) fn load_maps(c: &Connection) -> Result<Vec<RouteMap>> {
     let mut rows: HashMap<i64, Vec<RouteRow>> = HashMap::new();
-    let mut stmt = c.prepare("SELECT id, map_id, exposed, backend FROM route_map_rows ORDER BY exposed")?;
-    for row in stmt
-        .query_map([], |r| Ok(RouteRow { id: r.get(0)?, map_id: r.get(1)?, exposed: r.get(2)?, backend: r.get(3)? }))?
-    {
-        let row = row?;
+    let mut stmt = c.prepare("SELECT id, map_id, exposed, backend, convert FROM route_map_rows ORDER BY exposed")?;
+    let mut found = stmt.query([])?;
+    while let Some(r) = found.next()? {
+        let convert = r.get::<_, Option<String>>(4)?.map(|id| conversion(&id)).transpose()?;
+        let row = RouteRow { id: r.get(0)?, map_id: r.get(1)?, exposed: r.get(2)?, backend: r.get(3)?, convert };
         rows.entry(row.map_id).or_default().push(row);
     }
     let mut stmt = c.prepare("SELECT id, name FROM route_maps ORDER BY name")?;
@@ -272,6 +275,10 @@ pub(crate) fn load_maps(c: &Connection) -> Result<Vec<RouteMap>> {
         Ok(RouteMap { id, name: r.get(1)?, rows: rows.remove(&id).unwrap_or_default() })
     })?;
     Ok(maps.collect::<rusqlite::Result<_>>()?)
+}
+
+pub(crate) fn conversion(id: &str) -> Result<Conversion> {
+    Conversion::from_id(id).ok_or_else(|| anyhow!("unknown conversion {id}"))
 }
 
 pub(crate) fn ensure_map(c: &Connection, id: i64) -> Result<()> {
@@ -327,14 +334,14 @@ pub async fn delete_map(db: &Db, id: i64) -> Result<()> {
     .await
 }
 
-pub async fn add_row(db: &Db, map_id: i64, exposed: &str, backend: &str) -> Result<i64> {
+pub async fn add_row(db: &Db, map_id: i64, exposed: &str, backend: &str, convert: Option<Conversion>) -> Result<i64> {
     let (exposed, backend) = (exposed.trim().to_string(), backend.trim().to_string());
     validate_row(&exposed, &backend).map_err(|e| anyhow!(e))?;
     db.call(move |c| {
         ensure_map(c, map_id)?;
         c.execute(
-            "INSERT INTO route_map_rows (map_id, exposed, backend) VALUES (?1, ?2, ?3)",
-            params![map_id, exposed, backend],
+            "INSERT INTO route_map_rows (map_id, exposed, backend, convert) VALUES (?1, ?2, ?3, ?4)",
+            params![map_id, exposed, backend, convert.map(Conversion::id)],
         )
         .map_err(|e| unique_or(e, "this mapping already has a row for that exposed path"))?;
         Ok(c.last_insert_rowid())
@@ -358,7 +365,7 @@ mod tests {
     use crate::registry;
 
     fn row(exposed: &str, backend: &str) -> RouteRow {
-        RouteRow { id: 0, map_id: 0, exposed: exposed.into(), backend: backend.into() }
+        RouteRow { id: 0, map_id: 0, exposed: exposed.into(), backend: backend.into(), convert: None }
     }
 
     fn input(path: &str) -> PlanInput<'_> {
@@ -517,12 +524,15 @@ mod tests {
     async fn map_crud_round_trip() {
         let db = testdb().await;
         let id = create_map(&db, "tts").await.unwrap();
-        add_row(&db, id, "/v1/systemone", "/systemone").await.unwrap();
-        let second = add_row(&db, id, "/v1/decide/*", "/decide/*").await.unwrap();
-        assert!(add_row(&db, id, "/v1/systemone", "/other").await.is_err());
-        assert!(add_row(&db, id, "/admin/x", "/x").await.is_err());
+        add_row(&db, id, "/v1/systemone", "/systemone", None).await.unwrap();
+        let second =
+            add_row(&db, id, "/v1/decide/*", "/decide/*", Some(Conversion::DecisionsToSystemOne)).await.unwrap();
+        assert!(add_row(&db, id, "/v1/systemone", "/other", None).await.is_err());
+        assert!(add_row(&db, id, "/admin/x", "/x", None).await.is_err());
         let maps = list_maps(&db).await.unwrap();
         assert_eq!((maps.len(), maps[0].name.as_str(), maps[0].rows.len()), (1, "tts", 2));
+        let convert: Vec<_> = maps[0].rows.iter().map(|r| r.convert).collect();
+        assert_eq!(convert, [Some(Conversion::DecisionsToSystemOne), None]);
 
         rename_map(&db, id, "speech").await.unwrap();
         delete_row(&db, second).await.unwrap();
@@ -536,7 +546,7 @@ mod tests {
         let b = registry::add_backend(&db, "b", "http://x", None, true).await.unwrap();
         let m = registry::add_model(&db, b, "up", "a").await.unwrap();
         let id = create_map(&db, "tts").await.unwrap();
-        add_row(&db, id, "/v1/systemone", "/systemone").await.unwrap();
+        add_row(&db, id, "/v1/systemone", "/systemone", None).await.unwrap();
         registry::set_model_route_map(&db, m, Some(id)).await.unwrap();
 
         delete_map(&db, id).await.unwrap();

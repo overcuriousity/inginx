@@ -2,6 +2,7 @@
 
 use super::actions::form_fields;
 use super::pages::{err500, layout};
+use crate::convert::Conversion;
 use crate::proxy::AppState;
 use crate::registry::{self, Backend, Model};
 use crate::routes::{self as route_maps, RouteMap, BUILTIN_ROOT};
@@ -162,15 +163,16 @@ fn map_card(map: &RouteMap, models: &[Model]) -> Markup {
                 @if users.is_empty() { "Not used by any model." } @else { "Used by " (users.join(", ")) "." }
             }
             table class="grid" {
-                thead { tr { th { "Exposed path" } th { "Backend path" } th aria-label="Actions" {} } }
+                thead { tr { th { "Exposed path" } th { "Backend path" } th { "Bodies" } th aria-label="Actions" {} } }
                 tbody {
                     @if map.rows.is_empty() {
-                        tr { td colspan="3" class="muted" { "No paths yet." } }
+                        tr { td colspan="4" class="muted" { "No paths yet." } }
                     }
                     @for row in &map.rows {
                         tr {
                             td class="mono" { (row.exposed) }
                             td class="mono" { (row.backend) }
+                            td { (row.convert.map_or("unchanged", Conversion::label)) }
                             td {
                                 button class="btn-sm" hx-post=(format!("/admin/route-rows/{}/delete", row.id))
                                     aria-label=(format!("Delete {}", row.exposed)) { "Delete" }
@@ -189,6 +191,13 @@ fn map_card(map: &RouteMap, models: &[Model]) -> Markup {
                     label for=(format!("map-{id}-backend")) { "Backend path" }
                     input type="text" id=(format!("map-{id}-backend")) name="backend" required
                         autocomplete="off" placeholder="/systemone";
+                }
+                div {
+                    label for=(format!("map-{id}-convert")) { "Bodies" }
+                    select id=(format!("map-{id}-convert")) name="convert" {
+                        option value="" { "Unchanged" }
+                        @for c in Conversion::ALL { option value=(c.id()) { (c.label()) } }
+                    }
                 }
                 button type="submit" { "Add path" }
             }
@@ -364,7 +373,14 @@ pub async fn delete_map(State(st): State<AppState>, Path(id): Path<i64>) -> Resp
 }
 
 pub async fn add_row(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
-    let result = route_maps::add_row(&st.db, id, &field(&body, "exposed"), &field(&body, "backend")).await;
+    let add = async {
+        let convert = match field(&body, "convert").as_str() {
+            "" => None,
+            id => Some(route_maps::conversion(id)?),
+        };
+        route_maps::add_row(&st.db, id, &field(&body, "exposed"), &field(&body, "backend"), convert).await
+    };
+    let result = add.await;
     answer(&st, "Not added", result).await
 }
 

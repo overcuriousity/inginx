@@ -1724,7 +1724,7 @@ async fn setup_routes(merged: bool, tweak: impl FnOnce(&mut proxy::AppState)) ->
         ("/api/*", "/x/*"),
         ("/upstream/m/chat", "/v1/chat/completions"),
     ] {
-        routes::add_row(&db, map, exposed, path).await.unwrap();
+        routes::add_row(&db, map, exposed, path, None).await.unwrap();
     }
     registry::set_model_route_map(&db, m, Some(map)).await.unwrap();
     let key = keys::create(&db, "test", true, &[], None).await.unwrap();
@@ -1845,7 +1845,7 @@ async fn a_scoped_key_gets_no_ambiguous_upstream_path() {
     let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
     let scoped = scoped_key(&ctx, &[WHISPER]).await;
     let map = routes::create_map(&ctx.db, "whisper").await.unwrap();
-    routes::add_row(&ctx.db, map, "/whisper-props", "/upstream/{model}/props").await.unwrap();
+    routes::add_row(&ctx.db, map, "/whisper-props", "/upstream/{model}/props", None).await.unwrap();
     let whisper = registry::list_models(&ctx.db).await.unwrap().into_iter().find(|m| m.alias == WHISPER).unwrap();
     registry::set_model_route_map(&ctx.db, whisper.id, Some(map)).await.unwrap();
     let body = format!(r#"{{"model":"{WHISPER}"}}"#);
@@ -1939,7 +1939,7 @@ async fn mappings_and_bare_urls_cannot_pass_a_keys_models() {
     let scoped = scoped_key(&ctx, &["m"]).await;
     let map = routes::list_maps(&ctx.db).await.unwrap()[0].id;
     for (exposed, path) in [("/raw/*", "/*"), ("/up/*", "/upstream/*"), ("/stop", "/unload")] {
-        routes::add_row(&ctx.db, map, exposed, path).await.unwrap();
+        routes::add_row(&ctx.db, map, exposed, path, None).await.unwrap();
     }
     // Spelled out by the operator, for the mapping's own model only.
     expect(&ctx, "POST", "/stop", Some(&scoped), r#"{"model":"m"}"#, 200, "").await;
@@ -2335,4 +2335,79 @@ async fn failed_reply_stores_no_gpu_time() {
     let ctx = setup_with(|st| st.upstream_retry_on_5xx = false).await;
     assert_eq!(post_v1(&ctx, "broken").send().await.unwrap().status(), 502);
     assert_eq!(gpu_row(&ctx).await, (None, None, None, None));
+}
+
+/// A mapping row that converts OpenAI Decisions to System One.
+#[tokio::test]
+async fn decisions_converted_to_systemone() {
+    use axum::{response::IntoResponse, routing::post, Json};
+    let ctx = setup().await;
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let record = seen.clone();
+    let upstream = spawn_app(axum::Router::new().route(
+        "/v1/systemone",
+        post(move |Json(b): Json<serde_json::Value>| async move {
+            let state = b["state"].as_str().unwrap_or("").to_string();
+            record.lock().unwrap().push(b);
+            match state.as_str() {
+                "fail" => {
+                    let error = serde_json::json!({"error": {"message": "too long", "code": 400}});
+                    (axum::http::StatusCode::BAD_REQUEST, Json(error)).into_response()
+                }
+                "silent" => Json(serde_json::json!({"answers": {}})).into_response(),
+                _ => Json(serde_json::json!({
+                    "model": "/models/d.gguf",
+                    "answers": {"spam": {"type": "noul", "noul": 0.02}},
+                    "usage": {"input_tokens": 11, "output_tokens": 0}
+                }))
+                .into_response(),
+            }
+        }),
+    ))
+    .await;
+    let b = registry::add_backend(&ctx.db, "d", &format!("http://{upstream}/v1"), None, false).await.unwrap();
+    let m = registry::add_model(&ctx.db, b, "d-upstream", "d").await.unwrap();
+    let map = routes::create_map(&ctx.db, "decisions").await.unwrap();
+    let convert = Some(inginx::convert::Conversion::DecisionsToSystemOne);
+    routes::add_row(&ctx.db, map, "/v1/decisions", "/v1/systemone", convert).await.unwrap();
+    registry::set_model_route_map(&ctx.db, m, Some(map)).await.unwrap();
+    let key = scoped_key(&ctx, &["d"]).await;
+
+    let ask = |input: &str| {
+        serde_json::json!({
+            "model": "d", "input": input,
+            "questions": [{"type": "predicate", "name": "spam", "instructions": "Is this spam?"}],
+        })
+        .to_string()
+    };
+    let path = "/v1/decisions";
+    let (status, v) = raw_request(ctx.inginx, "POST", path, Some(&key), &ask("hi")).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(v["model"], "d");
+    assert_eq!(v["answers"], serde_json::json!([{"type": "predicate", "name": "spam", "probability": 0.02}]));
+    assert_eq!(v["usage"]["total_tokens"], 11);
+    assert_eq!(
+        seen.lock().unwrap().remove(0),
+        serde_json::json!({
+            "model": "d-upstream", "state": "hi",
+            "questions": {"spam": {"type": "noul", "instructions": "Is this spam?"}},
+        })
+    );
+    assert_eq!(usage_rows(&ctx.db, 1).await, [(path.into(), "d".into(), 11, 0, "upstream".into())]);
+
+    // Refused before the backend is asked.
+    expect(&ctx, "POST", path, Some(&key), r#"{"model":"d","input":"hi"}"#, 400, "invalid_body").await;
+    assert!(seen.lock().unwrap().is_empty());
+
+    // The backend's own errors pass; an answer that misses a question does not.
+    let (status, v) = raw_request(ctx.inginx, "POST", path, Some(&key), &ask("fail")).await;
+    assert_eq!((status, &v["error"]["message"]), (400, &serde_json::json!("too long")));
+    expect(&ctx, "POST", path, Some(&key), &ask("silent"), 502, "upstream_error").await;
+    wait_for_rows(&ctx.db, 3).await;
+    let failed: i64 = ctx
+        .db
+        .call(|c| Ok(c.query_row("SELECT count(*) FROM requests WHERE status = 502", [], |r| r.get(0))?))
+        .await
+        .unwrap();
+    assert_eq!(failed, 1);
 }
