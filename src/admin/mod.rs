@@ -643,9 +643,20 @@ mod tests {
         assert_eq!(saved.main, main);
         assert_eq!(saved.queue_for(saved.route("b")), (id, QueueRules::limit(2)));
 
+        post_form(&app, &format!("{url}/add"), "name=other", &cookie).await;
+        let other = queues().side[1].id;
+        post_form(&app, &url, &format!("name.{id}=other&name.{other}=small"), &cookie).await;
+        let names: Vec<_> = queues().side.iter().map(|q| q.name.clone()).collect();
+        assert_eq!(names, ["other", "small"]);
+        assert_eq!(queues().queue_for("org/a:q4").0, id, "a rename moves no model");
+        post_form(&app, &url, &format!("name.{id}=small&name.{other}=other"), &cookie).await;
+        let saved = queues();
+
         for (form, mistake) in [
             (format!("limit.0=5&limit.{id}="), "Queue small needs a concurrency limit."),
             ("limit.0=5&switch.0=-1".into(), "Switch after must be an integer from 1"),
+            (format!("limit.0=5&name.{id}="), "A queue needs a name."),
+            (format!("limit.0=5&name.{id}=other"), "Two queues cannot have the same name."),
             ("limit.0=5&queue.b=99".into(), "This queue does not exist any more."),
             ("limit.0=5&same.c=b".into(), "c cannot share the route of b"),
         ] {
@@ -655,7 +666,7 @@ mod tests {
         }
 
         post_form(&app, &format!("{url}/{id}/delete"), "", &cookie).await;
-        assert!(queues().side.is_empty());
+        assert_eq!(queues().side.len(), 1);
         assert_eq!(queues().queue_for("org/a:q4"), (0, main), "its model is back in the main queue");
     }
 

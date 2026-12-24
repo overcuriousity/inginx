@@ -133,6 +133,7 @@ pub async fn rotate_key(State(st): State<AppState>, Path(id): Path<i64>) -> Resp
 use super::pages::backends_area;
 use crate::queue::{BackendQueues, ModelQueue};
 use crate::registry;
+use std::collections::HashSet;
 
 async fn render_backends(st: &AppState, notice: Option<String>) -> Response {
     match backends_area(st, notice).await {
@@ -211,7 +212,8 @@ fn optional_number(raw: &str, max: u32, name: &str) -> Result<Option<u32>, Strin
 }
 
 /// `queues` with the submitted fields changed: `limit.<queue>`,
-/// `switch.<queue>` and `turn.<queue>` by queue id, 0 for the main queue, and
+/// `switch.<queue>` and `turn.<queue>` by queue id, 0 for the main queue,
+/// `name.<queue>` for the others, and
 /// `queue.<model>` and `same.<model>` by the backend's model name.
 fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Result<BackendQueues, String> {
     for (name, raw) in fields {
@@ -232,6 +234,11 @@ fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Res
                     _ => rules.key_turn_secs = optional_number(raw, 86_400, "Key turn after")?,
                 }
             }
+            "name" => match queues.side.iter_mut().find(|q| of.parse() == Ok(q.id)) {
+                Some(_) if raw.is_empty() => return Err("A queue needs a name.".into()),
+                Some(q) => q.name = raw.to_string(),
+                None => return Err("This queue does not exist any more.".into()),
+            },
             "queue" => {
                 let id = raw.parse().ok().filter(|id| queues.side.iter().any(|q| q.id == *id));
                 if id.is_none() && raw != "0" {
@@ -247,6 +254,10 @@ fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Res
     }
     if let Some(q) = queues.side.iter().find(|q| q.rules.max_concurrent.is_none()) {
         return Err(format!("Queue {} needs a concurrency limit.", q.name));
+    }
+    let names: HashSet<&str> = queues.side.iter().map(|q| q.name.as_str()).collect();
+    if names.len() < queues.side.len() {
+        return Err("Two queues cannot have the same name.".into());
     }
     let shares = |model: &str| queues.models.get(model).is_some_and(|m| m.same_as.is_some());
     if let Some((model, target)) =

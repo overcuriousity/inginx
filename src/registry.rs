@@ -288,7 +288,7 @@ pub(crate) fn load_queues(c: &rusqlite::Connection) -> Result<HashMap<i64, Backe
     Ok(out)
 }
 
-/// Saves a backend's queue settings. `add_queue` and `delete_queue` decide
+/// Saves a backend's queue settings and names. `add_queue` and `delete_queue` decide
 /// which side queues there are.
 pub async fn save_queues(db: &Db, backend_id: i64, queues: BackendQueues) -> Result<()> {
     db.call(move |c| {
@@ -299,11 +299,20 @@ pub async fn save_queues(db: &Db, backend_id: i64, queues: BackendQueues) -> Res
             rusqlite::params![m.max_concurrent, m.switch_secs, m.key_turn_secs, backend_id],
         )?;
         anyhow::ensure!(n > 0, "backend does not exist");
+        // Out of the way first, so that two queues can swap names.
+        tx.execute("UPDATE queues SET name = char(0) || id WHERE backend_id = ?1", [backend_id])?;
         for q in &queues.side {
             tx.execute(
-                "UPDATE queues SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3 \
-                 WHERE id = ?4 AND backend_id = ?5",
-                rusqlite::params![q.rules.max_concurrent, q.rules.switch_secs, q.rules.key_turn_secs, q.id, backend_id],
+                "UPDATE queues SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3, name = ?4 \
+                 WHERE id = ?5 AND backend_id = ?6",
+                rusqlite::params![
+                    q.rules.max_concurrent,
+                    q.rules.switch_secs,
+                    q.rules.key_turn_secs,
+                    q.name,
+                    q.id,
+                    backend_id
+                ],
             )?;
         }
         tx.execute("DELETE FROM model_queue WHERE backend_id = ?1", [backend_id])?;

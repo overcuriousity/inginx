@@ -605,7 +605,13 @@ fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &
                     @for (id, name, rules) in queues.all() {
                         @let title = name.unwrap_or("Main queue");
                         tr {
-                            td { (title) }
+                            td {
+                                @if id == 0 { (title) }
+                                @else {
+                                    input type="text" name=(format!("name.{id}")) class="alias-input" required
+                                        aria-label=(format!("Name of {title}")) value=(title);
+                                }
+                            }
                             td {
                                 input type="number" min="1" max="64" name=(format!("limit.{id}")) class="alias-input"
                                     aria-label=(format!("Concurrency limit of {title}"))

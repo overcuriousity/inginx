@@ -267,7 +267,8 @@ impl Drop for Slot {
 /// Removes a waiter whose client gave up, or that timed out.
 struct WaitGuard {
     queues: Arc<Queues>,
-    id: QueueId,
+    /// Not the queue: `set_rules` may move the request to another.
+    backend_id: i64,
     seq: u64,
 }
 
@@ -276,12 +277,10 @@ impl Drop for WaitGuard {
         let q = self.queues.clone();
         let undelivered = {
             let mut inner = q.lock();
-            let removed = q.remove_waiter(&mut inner, self.id, self.seq);
             // A request that left may have been the one holding up a switch.
-            if removed {
-                q.schedule(&mut inner, self.id)
-            } else {
-                Vec::new()
+            match q.remove_waiter(&mut inner, self.backend_id, self.seq) {
+                Some(id) => q.schedule(&mut inner, id),
+                None => Vec::new(),
             }
         };
         drop(undelivered);
@@ -301,12 +300,14 @@ impl Queues {
         self.epoch.elapsed().as_millis() as u64
     }
 
-    fn remove_waiter(&self, inner: &mut Inner, id: QueueId, seq: u64) -> bool {
-        let Some(b) = inner.queues.get_mut(&id) else { return false };
-        let Some(w) = b.waiters.remove(&seq) else { return false };
+    /// Returns the queue the request waited in.
+    fn remove_waiter(&self, inner: &mut Inner, backend_id: i64, seq: u64) -> Option<QueueId> {
+        let (id, b) =
+            inner.queues.iter_mut().find(|(id, b)| id.backend_id == backend_id && b.waiters.contains_key(&seq))?;
+        let w = b.waiters.remove(&seq)?;
         b.waiting.retain(|x| x.seq != seq);
         inner.waiting_bytes -= w.bytes;
-        true
+        Some(*id)
     }
 
     /// Dispatches whatever `pick` allows. Returns the slots whose waiter was
@@ -373,7 +374,7 @@ impl Queues {
             if waits {
                 let others = inner.queues.get(&id).map_or(0, |b| b.waiting.len() - 1);
                 if others >= self.cfg.max_waiting || inner.waiting_bytes + body_bytes > self.cfg.max_waiting_bytes {
-                    self.remove_waiter(&mut inner, id, seq);
+                    self.remove_waiter(&mut inner, id.backend_id, seq);
                     drop(inner);
                     drop(undelivered);
                     return Err(QueueRefusal::Full);
@@ -386,7 +387,7 @@ impl Queues {
             (seq, undelivered)
         };
         drop(undelivered);
-        let guard = WaitGuard { queues: self.clone(), id, seq };
+        let guard = WaitGuard { queues: self.clone(), backend_id: id.backend_id, seq };
         let res = match self.cfg.max_wait {
             Some(d) => match tokio::time::timeout(d, rx).await {
                 Ok(r) => r.map_err(|_| QueueRefusal::TimedOut),
@@ -398,19 +399,34 @@ impl Queues {
         res
     }
 
-    /// Applies changed settings of a backend to the requests already waiting.
-    /// Those in a queue that is gone all run.
+    /// Applies changed settings of a backend. Waiting requests whose route has
+    /// another queue now, or whose queue is gone, move there and keep their
+    /// waiting time. Running ones are left alone.
     pub fn set_rules(self: &Arc<Self>, backend_id: i64, queues: &BackendQueues) {
         let undelivered: Vec<Slot> = {
             let mut inner = self.lock();
-            let ids: Vec<QueueId> = inner.queues.keys().filter(|id| id.backend_id == backend_id).copied().collect();
-            ids.into_iter()
-                .flat_map(|id| {
-                    if let Some(b) = inner.queues.get_mut(&id) {
-                        b.rules = queues.all().find(|q| q.0 == id.queue_id).map(|q| q.2).unwrap_or_default();
-                    }
-                    self.schedule(&mut inner, id)
-                })
+            let mut moved = Vec::new();
+            for (_, b) in inner.queues.iter_mut().filter(|(id, _)| id.backend_id == backend_id) {
+                for mut w in std::mem::take(&mut b.waiting) {
+                    w.route = queues.route(&w.route).to_string();
+                    moved.extend(b.waiters.remove(&w.seq).map(|waiter| (w, waiter)));
+                }
+            }
+            inner.queues.retain(|id, b| {
+                id.backend_id != backend_id || !b.active.is_empty() || queues.all().any(|q| q.0 == id.queue_id)
+            });
+            for (queue_id, _, rules) in queues.all() {
+                inner.queues.entry(QueueId { backend_id, queue_id }).or_default().rules = rules;
+            }
+            for (w, waiter) in moved {
+                let (queue_id, _) = queues.queue_for(&w.route);
+                let b = inner.queues.entry(QueueId { backend_id, queue_id }).or_default();
+                b.waiters.insert(w.seq, waiter);
+                b.waiting.push(w);
+            }
+            queues
+                .all()
+                .flat_map(|(queue_id, ..)| self.schedule(&mut inner, QueueId { backend_id, queue_id }))
                 .collect()
         };
         drop(undelivered);
@@ -431,6 +447,7 @@ impl Queues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::{ModelQueue, SideQueue};
     use std::time::Duration;
     use tokio::sync::mpsc;
 
@@ -739,7 +756,88 @@ mod tests {
         let waiting = tokio::spawn(async move { q2.acquire(side, limit(1), 1, "b", 0).await.is_ok() });
         settle().await;
         assert_eq!((q.load(Q).waiting.len(), q.load(side).waiting.len()), (0, 1));
+        waiting.abort();
+    }
+
+    /// Main queue and side queue 5, each for one request, with `b` in the side
+    /// queue.
+    fn with_side() -> BackendQueues {
+        let side = SideQueue { id: 5, name: "side".into(), rules: limit(1) };
+        let b = ModelQueue { queue_id: Some(5), same_as: None };
+        BackendQueues { main: limit(1), side: vec![side], models: [("b".to_string(), b)].into() }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn requests_of_a_deleted_queue_wait_their_turn_in_the_main_queue() {
+        let q = queues(|_| {});
+        let side = QueueId { queue_id: 5, ..Q };
+        q.set_rules(1, &with_side());
+        let main_held = q.acquire(Q, limit(1), 1, "a", 0).await.unwrap();
+        let side_held = q.acquire(side, limit(1), 1, "b", 0).await.unwrap();
+        let mut waiting: Vec<_> = (0..3)
+            .map(|_| {
+                let q = q.clone();
+                tokio::spawn(async move { q.acquire(side, limit(1), 1, "b", 7).await })
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+
         q.set_rules(1, &backend(limit(1)));
-        assert!(waiting.await.unwrap(), "a deleted queue lets its requests go");
+        let load = q.load(Q);
+        assert_eq!((load.running.len(), load.waiting[0].count), (1, 3), "none starts");
+        assert_eq!(load.waiting[0].longest, Duration::from_secs(5), "they keep their waiting time");
+        drop(side_held);
+        settle().await;
+        assert_eq!(q.load(Q).waiting[0].count, 3, "the end of the old queue starts none");
+
+        waiting.pop().unwrap().abort();
+        settle().await;
+        assert_eq!(q.load(Q).waiting[0].count, 2, "a client can still give up");
+        drop(main_held);
+        for w in waiting {
+            let slot = w.await.unwrap().unwrap();
+            assert_eq!(q.load(Q).running.len(), 1, "one at a time");
+            drop(slot);
+        }
+        assert_eq!(q.lock().waiting_bytes, 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_requests_follow_their_route_to_another_queue() {
+        let q = queues(|_| {});
+        let side = QueueId { queue_id: 5, ..Q };
+        let _main_held = q.acquire(Q, limit(1), 1, "a", 0).await.unwrap();
+        let mut waiting: Vec<_> = (0..2)
+            .map(|_| {
+                let q = q.clone();
+                tokio::spawn(async move { q.acquire(Q, limit(1), 1, "b", 0).await })
+            })
+            .collect();
+        settle().await;
+        q.set_rules(1, &with_side());
+        assert_eq!((q.load(side).running.len(), q.load(side).waiting[0].count), (1, 1));
+        assert!(q.load(Q).waiting.is_empty());
+        drop(waiting.remove(0).await.unwrap().unwrap());
+        assert!(waiting.remove(0).await.unwrap().is_ok());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_lowered_limit_starts_none_until_enough_have_ended() {
+        let q = queues(|_| {});
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            held.push(q.acquire(Q, limit(3), 1, "a", 0).await.unwrap());
+        }
+        let q2 = q.clone();
+        let waiting = tokio::spawn(async move { q2.acquire(Q, limit(3), 1, "a", 0).await.is_ok() });
+        settle().await;
+        q.set_rules(1, &backend(limit(1)));
+        for left in [2, 1] {
+            drop(held.pop());
+            settle().await;
+            assert_eq!((q.load(Q).running.len(), q.load(Q).waiting.len()), (left, 1));
+        }
+        drop(held);
+        assert!(waiting.await.unwrap());
     }
 }

@@ -105,7 +105,7 @@ CREATE TABLE IF NOT EXISTS key_models (
   PRIMARY KEY (key_id, model_id));
 -- Queues beside a backend's main one, whose settings are in `backends`.
 CREATE TABLE IF NOT EXISTS queues (
-  id INTEGER PRIMARY KEY,
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
   backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
   name TEXT NOT NULL, max_concurrent INTEGER NOT NULL, switch_secs INTEGER, key_turn_secs INTEGER,
   UNIQUE (backend_id, name));

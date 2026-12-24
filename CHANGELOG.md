@@ -4,8 +4,10 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.5] - 2026-12-24
+
 ### Added
-- A backend can have more queues beside its main one, each with its own concurrency limit. *Backends* → *Routes and queues* moves a model to another queue, or lets a second name of a model share its route.
+- A backend can have more queues beside its main one, each with its own concurrency limit. *Backends* → *Routes and queues* moves a model to another queue, or lets a second name of a model share its route. Requests already waiting move with their model, and those of a deleted queue to the main queue, with the time they have waited.
 - A key that has occupied a queue for 60 s while another key waits hands the next slot to that key, even if this ends a series of requests for one model. The default is `queue_key_turn_secs`.
 - The switch time and the key turn can be set per queue on the *Backends* page.
 - The *Backends* page and the dashboard show the running requests, the waiting ones per model and key, the next switch and the last ten switches with their reason. They update themselves every two seconds.
