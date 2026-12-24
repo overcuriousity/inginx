@@ -43,12 +43,13 @@ the common single-operator case:
   `x-request-id`, the id of the request's log row; open it at
   `/admin/logs/<id>`. The backend receives the same id. A client's own
   `x-request-id` is kept in the logged headers but not used.
-- **A queue that keeps the loaded model busy.** Give a backend a
-  concurrency limit and requests past it wait. The queue runs as many
-  requests in a row as it can for the model already in VRAM, switches when
-  another model's oldest request has waited 30 s, never runs two models at
-  once, and serves the key with the least recent compute time first. Built
-  for llama-swap and other one-model-at-a-time backends.
+- **A queue that groups requests by model.** Give a backend a concurrency
+  limit and requests past it wait. Requests for one model run in a row until
+  none is left or a request for another model has waited 30 s; then the
+  models take turns. A key that has occupied the queue for 60 s hands the next
+  slot to another waiting key. Models can be moved to queues of their own that
+  run beside the main one. The *Backends* page shows what runs and waits, the
+  next switch and the last ones with their reason, and all of it is set there.
 - **Full-fidelity request logging**: every request/response body stored
   verbatim (zstd-compressed) in SQLite, browsable in the GUI, with
   age/size-based retention and export as **native JSONL** or **OpenTelemetry
@@ -136,11 +137,12 @@ api_auth_max_failures = 20       # failed API keys from one IP before lockout
 api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing
 model_sync_interval_secs = 600   # sync each backend's model list from /models (0 = off)
 log_queue_max_bytes = 268435456  # bodies waiting to be logged; beyond, rows keep usage but drop bodies
-queue_switch_deadline_secs = 30  # another model's oldest request forces a switch after this
+queue_switch_deadline_secs = 30  # a request waiting this long for another model's series ends it
 queue_max_wait_secs = 0          # 0 = a queued request waits as long as its client does; else 503
 queue_fairness_window_secs = 300 # compute time per key counted over this window
-queue_max_waiting = 256          # waiting requests per backend before 429
-queue_max_waiting_bytes = 1073741824 # bodies of waiting requests, all backends
+queue_key_turn_secs = 60         # a key that occupied a queue this long hands over to a waiting one
+queue_max_waiting = 256          # waiting requests per queue before 429
+queue_max_waiting_bytes = 1073741824 # bodies of waiting requests, all queues
 ```
 
 Backends, models, keys, and retention are managed in the GUI and stored in

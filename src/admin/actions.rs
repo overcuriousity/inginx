@@ -131,7 +131,9 @@ pub async fn rotate_key(State(st): State<AppState>, Path(id): Path<i64>) -> Resp
 // ---------------------------------------------------------------------------
 
 use super::pages::backends_area;
+use crate::queue::{BackendQueues, ModelQueue};
 use crate::registry;
+use std::collections::HashSet;
 
 async fn render_backends(st: &AppState, notice: Option<String>) -> Response {
     match backends_area(st, notice).await {
@@ -198,29 +200,109 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
         .join(" ")
 }
 
-pub async fn set_backend_limit(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
-    let fields = form_fields(&body);
-    let raw = fields.iter().find(|(k, _)| k == "max_concurrent").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
-    let limit = if raw.is_empty() {
-        None
-    } else {
-        match raw.parse::<u32>() {
-            Ok(n) if (1..=64).contains(&n) => Some(n),
-            _ => {
-                return render_backends(
-                    &st,
-                    Some("Concurrency limit must be an integer from 1 to 64, or empty for unlimited.".into()),
-                )
-                .await
+/// An optional whole number from a form field.
+fn optional_number(raw: &str, max: u32, name: &str) -> Result<Option<u32>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.parse() {
+        Ok(n) if (1..=max).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{name} must be an integer from 1 to {max}, or empty.")),
+    }
+}
+
+/// `queues` with the submitted fields changed: `limit.<queue>`,
+/// `switch.<queue>` and `turn.<queue>` by queue id, 0 for the main queue,
+/// `name.<queue>` for the others, and
+/// `queue.<model>` and `same.<model>` by the backend's model name.
+fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Result<BackendQueues, String> {
+    for (name, raw) in fields {
+        let raw = raw.trim();
+        let Some((field, of)) = name.split_once('.') else { continue };
+        match field {
+            "limit" | "switch" | "turn" => {
+                let rules = match of.parse::<i64>() {
+                    Ok(0) => &mut queues.main,
+                    id => match queues.side.iter_mut().find(|q| id == Ok(q.id)) {
+                        Some(q) => &mut q.rules,
+                        None => return Err("This queue does not exist any more.".into()),
+                    },
+                };
+                match field {
+                    "limit" => rules.max_concurrent = optional_number(raw, 64, "Concurrency limit")?,
+                    "switch" => rules.switch_secs = optional_number(raw, 86_400, "Switch after")?,
+                    _ => rules.key_turn_secs = optional_number(raw, 86_400, "Key turn after")?,
+                }
             }
+            "name" => match queues.side.iter_mut().find(|q| of.parse() == Ok(q.id)) {
+                Some(_) if raw.is_empty() => return Err("A queue needs a name.".into()),
+                Some(q) => q.name = raw.to_string(),
+                None => return Err("This queue does not exist any more.".into()),
+            },
+            "queue" => {
+                let id = raw.parse().ok().filter(|id| queues.side.iter().any(|q| q.id == *id));
+                if id.is_none() && raw != "0" {
+                    return Err("This queue does not exist any more.".into());
+                }
+                queues.models.entry(of.into()).or_default().queue_id = id;
+            }
+            "same" => {
+                queues.models.entry(of.into()).or_default().same_as = (!raw.is_empty()).then(|| raw.to_string());
+            }
+            _ => {}
         }
+    }
+    if let Some(q) = queues.side.iter().find(|q| q.rules.max_concurrent.is_none()) {
+        return Err(format!("Queue {} needs a concurrency limit.", q.name));
+    }
+    let names: HashSet<&str> = queues.side.iter().map(|q| q.name.as_str()).collect();
+    if names.len() < queues.side.len() {
+        return Err("Two queues cannot have the same name.".into());
+    }
+    let shares = |model: &str| queues.models.get(model).is_some_and(|m| m.same_as.is_some());
+    if let Some((model, target)) =
+        queues.models.iter().filter_map(|(m, q)| Some((m, q.same_as.as_ref()?))).find(|(_, t)| shares(t))
+    {
+        return Err(format!("{model} cannot share the route of {target}, which has none of its own."));
+    }
+    queues.models.retain(|_, m| *m != ModelQueue::default());
+    Ok(queues)
+}
+
+/// Lets waiting requests follow changed settings, then shows the backends.
+async fn queues_changed(st: &AppState, backend_id: i64, notice: Option<String>) -> Response {
+    match st.db.catalog() {
+        Ok(cat) => st.queues.set_rules(backend_id, &cat.queues(backend_id)),
+        Err(e) => return err500(e),
+    }
+    render_backends(st, notice).await
+}
+
+pub async fn save_queues(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
+    let current = match st.db.catalog() {
+        Ok(cat) => cat.queues(id),
+        Err(e) => return err500(e),
     };
-    match registry::set_backend_limit(&st.db, id, limit).await {
-        Ok(()) => {
-            // Requests already waiting follow the new limit now.
-            st.queues.set_limit(id, limit);
-            render_backends(&st, None).await
-        }
+    let queues = match changed_queues((*current).clone(), &form_fields(&body)) {
+        Ok(q) => q,
+        Err(e) => return render_backends(&st, Some(e)).await,
+    };
+    match registry::save_queues(&st.db, id, queues).await {
+        Ok(()) => queues_changed(&st, id, None).await,
+        Err(e) => err500(e),
+    }
+}
+
+pub async fn add_queue(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
+    let fields = form_fields(&body);
+    let name = fields.iter().find(|(k, _)| k == "name").map_or("", |(_, v)| v.as_str());
+    let notice = registry::add_queue(&st.db, id, name).await.err().map(|e| format!("Queue not added: {e}."));
+    render_backends(&st, notice).await
+}
+
+pub async fn delete_queue(State(st): State<AppState>, Path((id, queue_id)): Path<(i64, i64)>) -> Response {
+    match registry::delete_queue(&st.db, id, queue_id).await {
+        Ok(()) => queues_changed(&st, id, None).await,
         Err(e) => err500(e),
     }
 }

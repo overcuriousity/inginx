@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use inginx::queue::{BackendQueues, ModelQueue, QueueId, QueueRules};
 use inginx::{db::Db, keys, logstore, proxy, registry, routes};
 use std::net::SocketAddr;
 
@@ -1426,16 +1427,24 @@ async fn backend_sees_the_same_request_id_and_client_ids_are_not_trusted() {
     assert!(row_exists(&ctx.db, &id).await);
 }
 
+fn main(max_concurrent: Option<u32>) -> QueueRules {
+    QueueRules { max_concurrent, ..Default::default() }
+}
+
 async fn limit_backend(ctx: &Ctx, n: Option<u32>) {
     let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
-    registry::set_backend_limit(&ctx.db, b, n).await.unwrap();
+    registry::save_queues(&ctx.db, b, BackendQueues { main: main(n), ..Default::default() }).await.unwrap();
 }
 
 async fn slow(ctx: &Ctx) -> reqwest::Response {
+    slow_model(ctx, "m").await
+}
+
+async fn slow_model(ctx: &Ctx, model: &str) -> reqwest::Response {
     reqwest::Client::new()
         .post(format!("http://{}/v1/slow", ctx.inginx))
         .bearer_auth(&ctx.key)
-        .json(&serde_json::json!({"model":"m"}))
+        .json(&serde_json::json!({"model":model}))
         .send()
         .await
         .unwrap()
@@ -1552,8 +1561,36 @@ async fn queue_groups_by_upstream_model() {
     let ctx = setup_with(|st| queues = Some(st.queues.clone())).await;
     limit_backend(&ctx, Some(1)).await;
     assert_eq!(slow(&ctx).await.status(), 200);
-    let loads = queues.unwrap().loads();
-    assert_eq!(loads[0].hot.as_deref(), Some("m-upstream"));
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::add_model(&ctx.db, b, "m-other", "other").await.unwrap();
+    assert_eq!(slow_model(&ctx, "other").await.status(), 200);
+    let load = queues.unwrap().load(QueueId { backend_id: b, queue_id: 0 });
+    assert_eq!((load.switches[0].from.as_str(), load.switches[0].to.as_str()), ("m-upstream", "m-other"));
+}
+
+#[tokio::test]
+async fn a_side_queue_runs_beside_the_main_one() {
+    let ctx = setup().await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::add_model(&ctx.db, b, "side-upstream", "side").await.unwrap();
+    registry::add_model(&ctx.db, b, "side-second-name", "side2").await.unwrap();
+    limit_backend(&ctx, Some(1)).await;
+    let queue_id = registry::add_queue(&ctx.db, b, "small").await.unwrap();
+    let mut queues = (*ctx.db.catalog().unwrap().queues(b)).clone();
+    let to = |queue_id, same_as: Option<&str>| ModelQueue { queue_id, same_as: same_as.map(Into::into) };
+    queues.models.insert("side-upstream".into(), to(Some(queue_id), None));
+    queues.models.insert("side-second-name".into(), to(None, Some("side-upstream")));
+    registry::save_queues(&ctx.db, b, queues).await.unwrap();
+    assert_eq!(slow(&ctx).await.status(), 200);
+
+    let t = std::time::Instant::now();
+    let (a, b) = tokio::join!(slow(&ctx), slow_model(&ctx, "side"));
+    assert_eq!((a.status(), b.status()), (reqwest::StatusCode::OK, reqwest::StatusCode::OK));
+    assert!(t.elapsed() < std::time::Duration::from_millis(550), "{:?}", t.elapsed());
+
+    let t = std::time::Instant::now();
+    tokio::join!(slow_model(&ctx, "side"), slow_model(&ctx, "side2"));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(600), "its own limit holds: {:?}", t.elapsed());
 }
 
 #[tokio::test]

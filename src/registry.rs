@@ -1,7 +1,9 @@
 use crate::db::{unique_or, Db};
 use crate::keys::ApiKey;
+use crate::queue::{BackendQueues, ModelQueue, QueueRules, SideQueue};
 use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
+use std::collections::HashMap;
 
 const ALIAS_TAKEN: &str = "alias already in use";
 
@@ -256,9 +258,95 @@ pub async fn set_model_route_map(db: &Db, model_id: i64, map_id: Option<i64>) ->
     .await
 }
 
-pub async fn set_backend_limit(db: &Db, backend_id: i64, limit: Option<u32>) -> Result<()> {
+/// The queues of every backend.
+pub(crate) fn load_queues(c: &rusqlite::Connection) -> Result<HashMap<i64, BackendQueues>> {
+    let rules = |r: &rusqlite::Row| -> rusqlite::Result<QueueRules> {
+        Ok(QueueRules {
+            max_concurrent: r.get("max_concurrent")?,
+            switch_secs: r.get("switch_secs")?,
+            key_turn_secs: r.get("key_turn_secs")?,
+        })
+    };
+    let mut out: HashMap<i64, BackendQueues> = c
+        .prepare("SELECT id, max_concurrent, switch_secs, key_turn_secs FROM backends")?
+        .query_map([], |r| Ok((r.get("id")?, BackendQueues { main: rules(r)?, ..BackendQueues::default() })))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut stmt = c.prepare("SELECT * FROM queues ORDER BY id")?;
+    for row in stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>("backend_id")?, SideQueue { id: r.get("id")?, name: r.get("name")?, rules: rules(r)? }))
+    })? {
+        let (backend, queue) = row?;
+        out.entry(backend).or_default().side.push(queue);
+    }
+    let mut stmt = c.prepare("SELECT backend_id, upstream_name, queue_id, same_as FROM model_queue")?;
+    for row in stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, ModelQueue { queue_id: r.get(2)?, same_as: r.get(3)? }))
+    })? {
+        let (backend, model, m) = row?;
+        out.entry(backend).or_default().models.insert(model, m);
+    }
+    Ok(out)
+}
+
+/// Saves a backend's queue settings and names. `add_queue` and `delete_queue` decide
+/// which side queues there are.
+pub async fn save_queues(db: &Db, backend_id: i64, queues: BackendQueues) -> Result<()> {
     db.call(move |c| {
-        c.execute("UPDATE backends SET max_concurrent = ?1 WHERE id = ?2", rusqlite::params![limit, backend_id])?;
+        let tx = c.transaction()?;
+        let m = queues.main;
+        let n = tx.execute(
+            "UPDATE backends SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3 WHERE id = ?4",
+            rusqlite::params![m.max_concurrent, m.switch_secs, m.key_turn_secs, backend_id],
+        )?;
+        anyhow::ensure!(n > 0, "backend does not exist");
+        // Out of the way first, so that two queues can swap names.
+        tx.execute("UPDATE queues SET name = char(0) || id WHERE backend_id = ?1", [backend_id])?;
+        for q in &queues.side {
+            tx.execute(
+                "UPDATE queues SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3, name = ?4 \
+                 WHERE id = ?5 AND backend_id = ?6",
+                rusqlite::params![
+                    q.rules.max_concurrent,
+                    q.rules.switch_secs,
+                    q.rules.key_turn_secs,
+                    q.name,
+                    q.id,
+                    backend_id
+                ],
+            )?;
+        }
+        tx.execute("DELETE FROM model_queue WHERE backend_id = ?1", [backend_id])?;
+        for (model, m) in queues.models.iter().filter(|(_, m)| **m != ModelQueue::default()) {
+            tx.execute(
+                "INSERT INTO model_queue (backend_id, upstream_name, queue_id, same_as) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![backend_id, model, m.queue_id, m.same_as],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    })
+    .await
+}
+
+/// Adds a queue beside the backend's main one, for one request at a time.
+pub async fn add_queue(db: &Db, backend_id: i64, name: &str) -> Result<i64> {
+    let name = name.trim().to_string();
+    anyhow::ensure!(!name.is_empty(), "name must not be empty");
+    db.call(move |c| {
+        c.execute(
+            "INSERT INTO queues (backend_id, name, max_concurrent) VALUES (?1, ?2, 1)",
+            rusqlite::params![backend_id, name],
+        )
+        .map_err(|e| unique_or(e, "a queue with this name already exists"))?;
+        Ok(c.last_insert_rowid())
+    })
+    .await
+}
+
+/// Deletes a side queue; its models return to the main queue.
+pub async fn delete_queue(db: &Db, backend_id: i64, queue_id: i64) -> Result<()> {
+    db.call(move |c| {
+        c.execute("DELETE FROM queues WHERE id = ?1 AND backend_id = ?2", [queue_id, backend_id])?;
         Ok(())
     })
     .await

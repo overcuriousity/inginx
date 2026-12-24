@@ -1,6 +1,7 @@
 use crate::db::{now, Db};
 use crate::keys::ApiKey;
 use crate::logstore::{LogRecord, LogWriter};
+use crate::queue::QueueId;
 use crate::ratelimit::{client_ip, LoginThrottle, PeerAddr};
 use crate::routes::{self, Plan, PlanInput};
 use crate::{keys, metering, registry, route};
@@ -692,11 +693,14 @@ pub async fn proxy_handler(
         gpu: None,
     };
 
-    // A backend with a concurrency limit is reached through its queue.
-    if let Some(limit) = backend.max_concurrent {
+    // A queue with a concurrency limit is waited in.
+    let queues = cat.queues(backend.id);
+    let route = queues.route(upstream_model.as_deref().unwrap_or(""));
+    let (queue_id, rules) = queues.queue_for(route);
+    if rules.max_concurrent.is_some() {
         let waited = Instant::now();
-        let model = upstream_model.as_deref().unwrap_or("");
-        let got = st.queues.acquire(backend.id, limit as usize, key.id, model, upstream_body.len()).await;
+        let id = QueueId { backend_id: backend.id, queue_id };
+        let got = st.queues.acquire(id, rules, key.id, route, upstream_body.len()).await;
         log_base.queue_ms = Some(waited.elapsed().as_millis() as u32);
         match got {
             Ok(slot) => log_base.slot = Some(slot),

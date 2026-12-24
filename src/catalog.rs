@@ -5,11 +5,13 @@
 //! a request never waits on SQLite and a revoked key never works again.
 
 use crate::keys::ApiKey;
-use crate::registry::{backend_from_row, model_from_row, Backend, Model, BACKEND_COLS, MODEL_COLS};
+use crate::queue::BackendQueues;
+use crate::registry::{backend_from_row, load_queues, model_from_row, Backend, Model, BACKEND_COLS, MODEL_COLS};
 use crate::routes::{load_maps, match_rows, RouteRow};
 use anyhow::Result;
 use rusqlite::Connection;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 struct StoredKey {
     key: ApiKey,
@@ -29,6 +31,8 @@ pub struct Catalog {
     ambiguous_paths: HashSet<i64>,
     default_backend: Option<Backend>,
     grants: HashMap<i64, HashSet<i64>>,
+    /// By backend id.
+    queues: HashMap<i64, Arc<BackendQueues>>,
     /// Rows of every route mapping, by mapping id.
     route_maps: HashMap<i64, Vec<RouteRow>>,
 }
@@ -84,8 +88,18 @@ impl Catalog {
             cat.grants.entry(k).or_default().insert(m);
         }
 
+        cat.queues = load_queues(c)?.into_iter().map(|(id, q)| (id, Arc::new(q))).collect();
         cat.route_maps = load_maps(c)?.into_iter().map(|m| (m.id, m.rows)).collect();
         Ok(cat)
+    }
+
+    /// The name of a key that is not revoked.
+    pub fn key_name(&self, id: i64) -> Option<&str> {
+        self.keys.values().find(|k| k.key.id == id).map(|k| k.key.name.as_str())
+    }
+
+    pub fn queues(&self, backend_id: i64) -> Arc<BackendQueues> {
+        self.queues.get(&backend_id).cloned().unwrap_or_default()
     }
 
     pub fn authenticate(&self, key_hash: &str, now: i64) -> Option<ApiKey> {

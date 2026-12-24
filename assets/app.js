@@ -172,6 +172,33 @@
   });
 })();
 
+// Parts of a page that show live state. htmx's own `every 2s` cannot be used,
+// as above.
+(function () {
+  var open = {};
+
+  setInterval(function () {
+    if (!window.htmx || document.hidden) return;
+    var sel = window.getSelection();
+    Array.prototype.forEach.call(document.querySelectorAll('[data-poll]'), function (part) {
+      if (part.classList.contains('htmx-request')) return;
+      if (sel && !sel.isCollapsed && part.contains(sel.anchorNode)) return;
+      window.htmx.trigger(part, 'poll');
+    });
+  }, 2000);
+
+  // A replaced part keeps its opened details.
+  document.addEventListener('toggle', function (e) {
+    var name = e.target.getAttribute && e.target.getAttribute('data-keep-open');
+    if (name) open[name] = e.target.open;
+  }, true);
+  document.body.addEventListener('htmx:afterSwap', function () {
+    Array.prototype.forEach.call(document.querySelectorAll('[data-keep-open]'), function (d) {
+      if (open[d.getAttribute('data-keep-open')]) d.open = true;
+    });
+  });
+})();
+
 // Sortable tables. A `data-sortable` table's `th[data-sort-by]` become
 // buttons; number columns sort by the cells' `data-sort`, and cells without
 // one stay last either way. The choice survives an htmx swap of the table.

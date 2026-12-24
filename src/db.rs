@@ -55,7 +55,8 @@ pub fn spawn_catalog_reload(db: Db, every: std::time::Duration) {
 }
 
 /// Tables the catalog is built from.
-const CATALOG_TABLES: &[&str] = &["api_keys", "key_models", "models", "backends", "route_maps", "route_map_rows"];
+const CATALOG_TABLES: &[&str] =
+    &["api_keys", "key_models", "models", "backends", "route_maps", "route_map_rows", "queues", "model_queue"];
 
 fn open_conn(path: &Path) -> Result<Connection> {
     let mut conn = Connection::open(path)?;
@@ -102,6 +103,18 @@ CREATE TABLE IF NOT EXISTS key_models (
   key_id INTEGER NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
   model_id INTEGER NOT NULL REFERENCES models(id) ON DELETE CASCADE,
   PRIMARY KEY (key_id, model_id));
+-- Queues beside a backend's main one, whose settings are in `backends`.
+CREATE TABLE IF NOT EXISTS queues (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
+  name TEXT NOT NULL, max_concurrent INTEGER NOT NULL, switch_secs INTEGER, key_turn_secs INTEGER,
+  UNIQUE (backend_id, name));
+CREATE TABLE IF NOT EXISTS model_queue (
+  backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
+  upstream_name TEXT NOT NULL,
+  queue_id INTEGER REFERENCES queues(id) ON DELETE SET NULL,
+  same_as TEXT,
+  PRIMARY KEY (backend_id, upstream_name));
 CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY, ts INTEGER NOT NULL, key_id INTEGER, model TEXT, endpoint TEXT NOT NULL,
   status INTEGER NOT NULL, latency_ms INTEGER NOT NULL, ttfb_ms INTEGER,
@@ -150,6 +163,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("backends", "last_sync_error", "TEXT"),
     ("requests", "bodies_dropped", "INTEGER NOT NULL DEFAULT 0"),
     ("backends", "max_concurrent", "INTEGER"),
+    ("backends", "switch_secs", "INTEGER"),
+    ("backends", "key_turn_secs", "INTEGER"),
     ("requests", "queue_ms", "INTEGER"),
     ("models", "manual", "INTEGER NOT NULL DEFAULT 0"),
     ("models", "route_map_id", "INTEGER"),

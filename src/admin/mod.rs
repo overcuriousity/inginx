@@ -21,7 +21,9 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/backends", get(pages::backends_page).post(actions::add_backend))
         .route("/admin/backends/{id}/import", post(actions::import_backend))
         .route("/admin/backends/{id}/default", post(actions::make_default_backend))
-        .route("/admin/backends/{id}/limit", post(actions::set_backend_limit))
+        .route("/admin/backends/{id}/queues", get(pages::queues_part).post(actions::save_queues))
+        .route("/admin/backends/{id}/queues/add", post(actions::add_queue))
+        .route("/admin/backends/{id}/queues/{queue_id}/delete", post(actions::delete_queue))
         .route("/admin/routes", get(routes::routes_page))
         .route("/admin/models", post(routes::add_model))
         .route("/admin/models/{id}/alias", post(routes::rename_model))
@@ -65,8 +67,17 @@ mod tests {
     use super::*;
     use crate::keys::testdb;
     use crate::logstore::spawn_writer;
+    use crate::queue::{BackendQueues, QueueId, QueueRules};
     use axum::http::{header, StatusCode};
     use tower::ServiceExt;
+
+    fn main(backend_id: i64) -> QueueId {
+        QueueId { backend_id, queue_id: 0 }
+    }
+
+    fn one_at_a_time() -> BackendQueues {
+        BackendQueues { main: QueueRules::limit(1), ..Default::default() }
+    }
 
     async fn logged_in() -> (AppState, Router, String) {
         let db = testdb().await;
@@ -592,17 +603,17 @@ mod tests {
     async fn backend_limit_is_set_and_cleared() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
-        let limit = |st: &AppState| st.db.catalog().unwrap().default_backend().unwrap().max_concurrent;
+        let limit = |st: &AppState| st.db.catalog().unwrap().queues(b).main.max_concurrent;
 
-        let (status, _) = post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=1", &cookie).await;
+        let (status, _) = post_form(&app, &format!("/admin/backends/{b}/queues"), "limit.0=1", &cookie).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(limit(&st), Some(1));
 
-        let (_, html) = post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=0", &cookie).await;
-        assert!(html.contains("Concurrency limit must be an integer from 1 to 64, or empty for unlimited."), "{html}");
+        let (_, html) = post_form(&app, &format!("/admin/backends/{b}/queues"), "limit.0=0", &cookie).await;
+        assert!(html.contains("Concurrency limit must be an integer from 1 to 64, or empty."), "{html}");
         assert_eq!(limit(&st), Some(1));
 
-        post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=", &cookie).await;
+        post_form(&app, &format!("/admin/backends/{b}/queues"), "limit.0=", &cookie).await;
         assert_eq!(limit(&st), None);
 
         let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
@@ -610,17 +621,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queues_are_added_configured_and_deleted() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
+        crate::registry::add_model(&st.db, b, "org/a:q4", "a").await.unwrap();
+        let queues = || st.db.catalog().unwrap().queues(b);
+        let url = format!("/admin/backends/{b}/queues");
+
+        post_form(&app, &format!("{url}/add"), "name=small", &cookie).await;
+        let (_, page) = post_form(&app, &format!("{url}/add"), "name=small", &cookie).await;
+        assert!(page.contains("a queue with this name already exists"), "{page}");
+        let id = queues().side[0].id;
+
+        let form = format!(
+            "limit.0=1&switch.0=20&turn.0=90&limit.{id}=2&switch.{id}=&turn.{id}=&queue.org%2Fa%3Aq4={id}&same.b=org%2Fa%3Aq4"
+        );
+        let (_, page) = post_form(&app, &url, &form, &cookie).await;
+        assert!(page.contains("queue.org/a:q4"), "{page}");
+        let saved = queues();
+        let main = QueueRules { max_concurrent: Some(1), switch_secs: Some(20), key_turn_secs: Some(90) };
+        assert_eq!(saved.main, main);
+        assert_eq!(saved.queue_for(saved.route("b")), (id, QueueRules::limit(2)));
+
+        post_form(&app, &format!("{url}/add"), "name=other", &cookie).await;
+        let other = queues().side[1].id;
+        post_form(&app, &url, &format!("name.{id}=other&name.{other}=small"), &cookie).await;
+        let names: Vec<_> = queues().side.iter().map(|q| q.name.clone()).collect();
+        assert_eq!(names, ["other", "small"]);
+        assert_eq!(queues().queue_for("org/a:q4").0, id, "a rename moves no model");
+        post_form(&app, &url, &format!("name.{id}=small&name.{other}=other"), &cookie).await;
+        let saved = queues();
+
+        for (form, mistake) in [
+            (format!("limit.0=5&limit.{id}="), "Queue small needs a concurrency limit."),
+            ("limit.0=5&switch.0=-1".into(), "Switch after must be an integer from 1"),
+            (format!("limit.0=5&name.{id}="), "A queue needs a name."),
+            (format!("limit.0=5&name.{id}=other"), "Two queues cannot have the same name."),
+            ("limit.0=5&queue.b=99".into(), "This queue does not exist any more."),
+            ("limit.0=5&same.c=b".into(), "c cannot share the route of b"),
+        ] {
+            let (_, page) = post_form(&app, &url, &form, &cookie).await;
+            assert!(page.contains(mistake), "{mistake}: {page}");
+            assert_eq!(queues(), saved, "nothing is saved from a form with a mistake");
+        }
+
+        post_form(&app, &format!("{url}/{id}/delete"), "", &cookie).await;
+        assert_eq!(queues().side.len(), 1);
+        assert_eq!(queues().queue_for("org/a:q4"), (0, main), "its model is back in the main queue");
+    }
+
+    #[tokio::test]
     async fn backends_page_shows_queue_load() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
-        crate::registry::set_backend_limit(&st.db, b, Some(1)).await.unwrap();
-        let _slot = st.queues.acquire(b, 1, 1, "m-upstream", 0).await.unwrap();
+        crate::registry::save_queues(&st.db, b, one_at_a_time()).await.unwrap();
+        let slot = st.queues.acquire(main(b), QueueRules::limit(1), 1, "m-upstream", 0).await.unwrap();
         let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
         assert!(page.contains("Running 1 of 1"), "{page}");
         assert!(page.contains("Waiting 0"), "{page}");
         assert!(page.contains("m-upstream"), "{page}");
         let (_, dash) = get_page(&app, "/admin", &cookie).await;
         assert!(dash.contains("Running 1 of 1"), "{dash}");
+
+        let q = st.queues.clone();
+        let _waiting = tokio::spawn(async move { q.acquire(main(b), QueueRules::limit(1), 1, "other", 0).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let url = format!("/admin/backends/{b}/queues");
+        let (_, part) = get_page(&app, &url, &cookie).await;
+        assert!(part.contains("1 waiting") && part.contains("Next switch to"), "{part}");
+        drop(slot);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (_, part) = get_page(&app, &url, &cookie).await;
+        assert!(part.contains("1 switch since") && part.contains("no request left"), "{part}");
     }
 
     #[tokio::test]
@@ -662,12 +734,12 @@ mod tests {
     async fn clearing_a_limit_releases_waiting_requests() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
-        crate::registry::set_backend_limit(&st.db, b, Some(1)).await.unwrap();
-        let _held = st.queues.acquire(b, 1, 1, "m", 0).await.unwrap();
+        crate::registry::save_queues(&st.db, b, one_at_a_time()).await.unwrap();
+        let _held = st.queues.acquire(main(b), QueueRules::limit(1), 1, "m", 0).await.unwrap();
         let q = st.queues.clone();
-        let waiting = tokio::spawn(async move { q.acquire(b, 1, 2, "m", 0).await.is_ok() });
+        let waiting = tokio::spawn(async move { q.acquire(main(b), QueueRules::limit(1), 2, "m", 0).await.is_ok() });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=", &cookie).await;
+        post_form(&app, &format!("/admin/backends/{b}/queues"), "limit.0=", &cookie).await;
         let served = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;
         assert!(served.expect("the waiter was released").unwrap());
     }
