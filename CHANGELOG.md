@@ -4,6 +4,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Fixed
+- The filter on the *Tools* pages failed with "cannot parse integer from empty string" when no key was chosen. An empty key now means any key there, in log exports and in the chart data, as it already did in the request log.
+
 ## [2026.12.5] - 2026-12-24
 
 ### Added

@@ -10,6 +10,7 @@
 use crate::cost::Rates;
 use crate::db::{now, Db};
 use anyhow::Result;
+use serde::Deserialize;
 
 /// A window of time and the bucket the series is drawn at. Hours are the
 /// storage granularity, so every bucket is a whole number of them.
@@ -63,6 +64,14 @@ impl Range {
             }
         };
         Ok(start - start.rem_euclid(self.bucket_secs))
+    }
+}
+
+/// A filter form sends `key=` for "any".
+pub fn empty_as_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
+    match Option::<String>::deserialize(d)?.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
     }
 }
 

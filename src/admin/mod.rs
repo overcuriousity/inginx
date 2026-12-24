@@ -993,6 +993,22 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_empty_key_means_any_wherever_a_key_is_a_filter() {
+        let (_st, app, cookie) = logged_in().await;
+        for path in [
+            "/admin/tools?range=24h&key=&model=",
+            "/admin/tools/some_tool?range=24h&key=&model=",
+            "/admin/export?format=native&key=&model=",
+            "/admin/api/stats?range=24h&key_id=&model=",
+        ] {
+            let (status, body) = get_page(&app, path, &cookie).await;
+            assert_eq!(status, StatusCode::OK, "{path}: {body}");
+        }
+        let (status, _) = get_page(&app, "/admin/tools?key=abc", &cookie).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn empty_filter_fields_mean_any() {
         let (st, app, cookie) = logged_in().await;
         log_request(&st, "01A", 200, "upstream").await;

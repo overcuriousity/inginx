@@ -147,6 +147,7 @@ pub async fn calls(db: &Db, tool: &str, r: Range, f: &Filter, page: i64) -> Resu
 #[derive(Deserialize, Default, Clone)]
 pub struct ToolsQuery {
     pub range: Option<String>,
+    #[serde(default, deserialize_with = "usage::empty_as_none")]
     pub key: Option<i64>,
     pub model: Option<String>,
     pub page: Option<i64>,
