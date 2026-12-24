@@ -636,14 +636,15 @@ mod tests {
         let id = queues().side[0].id;
 
         let form = format!(
-            "limit.0=1&switch.0=20&turn.0=90&limit.{id}=2&switch.{id}=&turn.{id}=&queue.org%2Fa%3Aq4={id}&same.b=org%2Fa%3Aq4&priority.b=1"
+            "limit.0=1&switch.0=20&turn.0=90&hold.0=0&limit.{id}=2&switch.{id}=&turn.{id}=&hold.{id}=5&queue.org%2Fa%3Aq4={id}&same.b=org%2Fa%3Aq4&priority.b=1"
         );
         let (_, page) = post_form(&app, &url, &form, &cookie).await;
         assert!(page.contains("queue.org/a:q4"), "{page}");
         let saved = queues();
-        let main = QueueRules { max_concurrent: Some(1), switch_secs: Some(20), key_turn_secs: Some(90) };
+        let main =
+            QueueRules { max_concurrent: Some(1), switch_secs: Some(20), key_turn_secs: Some(90), hold_secs: Some(0) };
         assert_eq!(saved.main, main);
-        assert_eq!(saved.queue_for(saved.route("b")), (id, QueueRules::limit(2)));
+        assert_eq!(saved.queue_for(saved.route("b")), (id, QueueRules { hold_secs: Some(5), ..QueueRules::limit(2) }));
         assert!(saved.has_priority("b") && !saved.has_priority("org/a:q4"));
         post_form(&app, &url, "priority.b=0&priority.org%2Fa%3Aq4=1", &cookie).await;
         assert!(!queues().has_priority("b") && queues().has_priority("org/a:q4"));
@@ -662,6 +663,7 @@ mod tests {
         for (form, mistake) in [
             (format!("limit.0=5&limit.{id}="), "Queue small needs a concurrency limit."),
             ("limit.0=5&switch.0=-1".into(), "Switch after must be an integer from 1"),
+            ("limit.0=5&hold.0=601".into(), "Hold after priority must be an integer from 0 to 600"),
             (format!("limit.0=5&name.{id}="), "A queue needs a name."),
             (format!("limit.0=5&name.{id}=other"), "Two queues cannot have the same name."),
             ("limit.0=5&queue.b=99".into(), "This queue does not exist any more."),
@@ -703,6 +705,21 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let (_, part) = get_page(&app, &url, &cookie).await;
         assert!(part.contains("1 switch since") && part.contains("no request left"), "{part}");
+    }
+
+    #[tokio::test]
+    async fn backends_page_shows_a_held_slot() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
+        crate::registry::save_queues(&st.db, b, one_at_a_time()).await.unwrap();
+        drop(st.queues.acquire(main(b), QueueRules::limit(1), 1, "urgent", 0, true).await.unwrap());
+        let q = st.queues.clone();
+        let _waiting =
+            tokio::spawn(async move { q.acquire(main(b), QueueRules::limit(1), 1, "other", 0, false).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (_, part) = get_page(&app, &format!("/admin/backends/{b}/queues"), &cookie).await;
+        assert!(part.contains(r#"Held for the next request to <span class="mono">urgent"#), "{part}");
+        assert!(part.contains("queue-block held q-1") && part.contains("at the latest"), "{part}");
     }
 
     #[tokio::test]

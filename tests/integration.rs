@@ -1618,6 +1618,33 @@ async fn a_model_with_priority_goes_before_requests_waiting_longer() {
 }
 
 #[tokio::test]
+async fn a_follow_up_to_a_priority_model_goes_before_another_model() {
+    let ctx = setup().await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::add_model(&ctx.db, b, "urgent-upstream", "urgent").await.unwrap();
+    limit_backend(&ctx, Some(1)).await;
+    let mut queues = (*ctx.db.catalog().unwrap().queues(b)).clone();
+    queues.models.insert("urgent-upstream".into(), ModelQueue { priority: true, ..ModelQueue::default() });
+    registry::save_queues(&ctx.db, b, queues).await.unwrap();
+
+    let start = std::time::Instant::now();
+    let dialogue = async {
+        for _ in 0..2 {
+            assert_eq!(slow_model(&ctx, "urgent").await.status(), 200);
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        start.elapsed()
+    };
+    let other = async {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        assert_eq!(slow_model(&ctx, "m").await.status(), 200);
+        start.elapsed()
+    };
+    let (dialogue, other) = tokio::join!(dialogue, other);
+    assert!(dialogue < other, "{dialogue:?} {other:?}");
+}
+
+#[tokio::test]
 async fn queue_timeout_is_503_and_logged() {
     let ctx = setup_with(|st| {
         st.queues = inginx::queue::Queues::new(inginx::queue::QueueConfig {

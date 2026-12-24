@@ -265,10 +265,11 @@ pub(crate) fn load_queues(c: &rusqlite::Connection) -> Result<HashMap<i64, Backe
             max_concurrent: r.get("max_concurrent")?,
             switch_secs: r.get("switch_secs")?,
             key_turn_secs: r.get("key_turn_secs")?,
+            hold_secs: r.get("hold_secs")?,
         })
     };
     let mut out: HashMap<i64, BackendQueues> = c
-        .prepare("SELECT id, max_concurrent, switch_secs, key_turn_secs FROM backends")?
+        .prepare("SELECT id, max_concurrent, switch_secs, key_turn_secs, hold_secs FROM backends")?
         .query_map([], |r| Ok((r.get("id")?, BackendQueues { main: rules(r)?, ..BackendQueues::default() })))?
         .collect::<rusqlite::Result<_>>()?;
     let mut stmt = c.prepare("SELECT * FROM queues ORDER BY id")?;
@@ -299,20 +300,22 @@ pub async fn save_queues(db: &Db, backend_id: i64, queues: BackendQueues) -> Res
         let tx = c.transaction()?;
         let m = queues.main;
         let n = tx.execute(
-            "UPDATE backends SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3 WHERE id = ?4",
-            rusqlite::params![m.max_concurrent, m.switch_secs, m.key_turn_secs, backend_id],
+            "UPDATE backends SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3, hold_secs = ?4 \
+             WHERE id = ?5",
+            rusqlite::params![m.max_concurrent, m.switch_secs, m.key_turn_secs, m.hold_secs, backend_id],
         )?;
         anyhow::ensure!(n > 0, "backend does not exist");
         // Out of the way first, so that two queues can swap names.
         tx.execute("UPDATE queues SET name = char(0) || id WHERE backend_id = ?1", [backend_id])?;
         for q in &queues.side {
             tx.execute(
-                "UPDATE queues SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3, name = ?4 \
-                 WHERE id = ?5 AND backend_id = ?6",
+                "UPDATE queues SET max_concurrent = ?1, switch_secs = ?2, key_turn_secs = ?3, hold_secs = ?4, \
+                 name = ?5 WHERE id = ?6 AND backend_id = ?7",
                 rusqlite::params![
                     q.rules.max_concurrent,
                     q.rules.switch_secs,
                     q.rules.key_turn_secs,
+                    q.rules.hold_secs,
                     q.name,
                     q.id,
                     backend_id

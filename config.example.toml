@@ -16,5 +16,7 @@ model_sync_interval_secs = 600   # sync each backend's model list from /models (
 # queue_max_wait_secs = 0              # 0 = wait as long as the client does
 # queue_fairness_window_secs = 300     # compute time per key counted over this window
 # queue_key_turn_secs = 60             # a key that occupied a queue this long hands over to a waiting one
+# queue_hold_secs = 3                  # after a priority request, hold the slot this long for its model's next one (0 = off)
+# queue_hold_max_wait_secs = 120       # but not once another request has waited this long
 # queue_max_waiting = 256              # waiting requests per queue before 429
 # queue_max_waiting_bytes = 1073741824 # bodies of waiting requests, all queues

@@ -108,6 +108,7 @@ CREATE TABLE IF NOT EXISTS queues (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
   name TEXT NOT NULL, max_concurrent INTEGER NOT NULL, switch_secs INTEGER, key_turn_secs INTEGER,
+  hold_secs INTEGER,
   UNIQUE (backend_id, name));
 CREATE TABLE IF NOT EXISTS model_queue (
   backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
@@ -165,6 +166,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("backends", "max_concurrent", "INTEGER"),
     ("backends", "switch_secs", "INTEGER"),
     ("backends", "key_turn_secs", "INTEGER"),
+    ("backends", "hold_secs", "INTEGER"),
+    ("queues", "hold_secs", "INTEGER"),
     ("model_queue", "priority", "INTEGER NOT NULL DEFAULT 0"),
     ("requests", "queue_ms", "INTEGER"),
     ("models", "manual", "INTEGER NOT NULL DEFAULT 0"),

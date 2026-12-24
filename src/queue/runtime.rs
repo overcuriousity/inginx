@@ -15,6 +15,13 @@ pub struct QueueConfig {
     pub fairness_window: Duration,
     /// How long one key may occupy a queue while another waits.
     pub key_turn: Duration,
+    /// How long a free slot is held for the route of a priority request that
+    /// just ended.
+    pub hold: Duration,
+    /// The longest wait of a request that a hold may prolong. It keeps a
+    /// steady stream of priority requests with short gaps from shutting out
+    /// the others.
+    pub hold_max_wait: Duration,
     /// Waiting requests per queue.
     pub max_waiting: usize,
     /// Request bodies held by waiting requests, across all queues.
@@ -28,6 +35,8 @@ impl Default for QueueConfig {
             max_wait: None,
             fairness_window: Duration::from_secs(300),
             key_turn: Duration::from_secs(60),
+            hold: Duration::from_secs(3),
+            hold_max_wait: Duration::from_secs(120),
             max_waiting: 256,
             max_waiting_bytes: 1024 * 1024 * 1024,
         }
@@ -59,6 +68,9 @@ pub struct QueueLoad {
     /// The route that ends the current series next, and in how long at the
     /// latest.
     pub next_switch: Option<(String, Duration)>,
+    /// The route the free slot is held for while others wait, and for how long
+    /// at most.
+    pub held: Option<(String, Duration)>,
     /// Switches between routes since the start of inginx.
     pub switch_count: u64,
     /// The latest of them, newest first.
@@ -138,6 +150,7 @@ struct Active {
     seq: u64,
     key_id: i64,
     route: String,
+    priority: bool,
     started_ms: u64,
 }
 
@@ -147,6 +160,10 @@ struct Queue {
     active: Vec<Active>,
     /// The route of the current series and when it began.
     series: Option<(String, u64)>,
+    /// When the last request with priority of the current series ended.
+    priority_ended_ms: Option<u64>,
+    /// When a task will call `schedule` because a hold ends.
+    wake_ms: Option<u64>,
     /// Routes in the order of their last series, the latest last.
     served: Vec<String>,
     waiting: Vec<Waiting>,
@@ -169,6 +186,7 @@ impl Queue {
     ) -> R {
         let ms =
             |secs: Option<u32>, default: Duration| secs.map_or(default.as_millis() as u64, |s| u64::from(s) * 1000);
+        let hold_ms = ms(self.rules.hold_secs, cfg.hold);
         f(&Snapshot {
             waiting: &self.waiting,
             series: self.series.as_ref().map(|(route, began)| (route.as_str(), *began)),
@@ -180,6 +198,8 @@ impl Queue {
             now_ms: now,
             deadline_ms: ms(self.rules.switch_secs, cfg.switch_deadline),
             key_turn_ms: ms(self.rules.key_turn_secs, cfg.key_turn),
+            hold_until_ms: self.priority_ended_ms.map(|at| at.saturating_add(hold_ms)),
+            hold_max_wait_ms: cfg.hold_max_wait.as_millis() as u64,
         })
     }
 
@@ -192,11 +212,19 @@ impl Queue {
         self.with_snapshot(cfg, now, occupied, pick)
     }
 
+    /// When the slot stops being held, if a request waits for that.
+    fn held_until(&mut self, cfg: &QueueConfig, now: u64) -> Option<u64> {
+        self.rules.max_concurrent?;
+        let occupied = self.occupied;
+        self.with_snapshot(cfg, now, occupied, |s| s.held_until())
+    }
+
     /// Notes that a request for `route` starts.
     fn enter_series(&mut self, route: &str, reason: Reason, now: u64) {
         if self.series.as_ref().is_some_and(|(r, _)| r == route) {
             return;
         }
+        self.priority_ended_ms = None;
         self.served.retain(|r| r != route);
         self.served.push(route.to_string());
         if self.served.len() > ROUTES_KEPT {
@@ -218,6 +246,9 @@ impl Queue {
             self.occupied = Occupied { key_id: done.key_id, ms: 0 };
         }
         self.occupied.ms += ms;
+        if done.priority {
+            self.priority_ended_ms = Some(now);
+        }
     }
 
     fn load(&mut self, cfg: &QueueConfig, now: u64) -> QueueLoad {
@@ -253,11 +284,15 @@ impl Queue {
                 }),
             }
         }
-        let next_switch = next_switch.map(|(route, at)| (route, Duration::from_millis(at.saturating_sub(now))));
+        let left = |at: u64| Duration::from_millis(at.saturating_sub(now));
+        let next_switch = next_switch.map(|(route, at)| (route, left(at)));
+        let held = self.held_until(cfg, now).map(left);
+        let held = self.series.as_ref().map(|(route, _)| route.clone()).zip(held);
         QueueLoad {
             running,
             waiting,
             next_switch,
+            held,
             switch_count: self.switch_count,
             switches: self.switches.iter().cloned().collect(),
             colours: HashMap::new(),
@@ -396,7 +431,23 @@ impl Queues {
                 None => break,
             }
         }
+        self.wake_after_hold(inner, id, now);
         undelivered
+    }
+
+    /// Nothing else calls `schedule` when a hold ends.
+    fn wake_after_hold(self: &Arc<Self>, inner: &mut Inner, id: QueueId, now: u64) {
+        let Some(b) = inner.queues.get_mut(&id) else { return };
+        let Some(at) = b.held_until(&self.cfg, now).filter(|at| b.wake_ms != Some(*at)) else { return };
+        // A slot may be dropped while the runtime shuts down.
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else { return };
+        b.wake_ms = Some(at);
+        let q = self.clone();
+        runtime.spawn(async move {
+            tokio::time::sleep_until(q.epoch + Duration::from_millis(at)).await;
+            let undelivered = q.schedule(&mut q.lock(), id);
+            drop(undelivered);
+        });
     }
 
     /// Hands waiter `seq` its slot. `Some(Err(slot))` when its client is
@@ -413,7 +464,7 @@ impl Queues {
         let pos = b.waiting.iter().position(|w| w.seq == seq)?;
         let w = b.waiting.remove(pos);
         let waiter = b.waiters.remove(&seq)?;
-        b.active.push(Active { seq, key_id: w.key_id, route: w.route.clone(), started_ms: now });
+        b.active.push(Active { seq, key_id: w.key_id, route: w.route.clone(), priority: w.priority, started_ms: now });
         b.enter_series(&w.route, reason, now);
         inner.waiting_bytes -= waiter.bytes;
         let slot = Slot { queues: self.clone(), id, seq };
@@ -526,7 +577,8 @@ impl Queues {
                 .any(|(_, q)| q.active.iter().any(|a| a.route == route) || q.waiting.iter().any(|w| w.route == route))
         };
         let colours = colours.entry(id.backend_id).or_default();
-        for route in load.running.iter().map(|r| &r.route).chain(load.waiting.iter().map(|g| &g.route)) {
+        let held = load.held.iter().map(|(route, _)| route);
+        for route in held.chain(load.running.iter().map(|r| &r.route)).chain(load.waiting.iter().map(|g| &g.route)) {
             if let Some(colour) = colours.get(route, now, busy) {
                 load.colours.insert(route.clone(), colour);
             }
@@ -846,6 +898,74 @@ mod tests {
         release.remove(2).0.send(()).unwrap();
         settle().await;
         assert_eq!(rx.try_recv().unwrap(), "b2", "its own series goes on: one turn, not one request");
+    }
+
+    /// Seconds until a request for "b" starts that came with a request for "a"
+    /// running, when each answer to "a" takes 10 s and `follow_ups` more
+    /// requests for it come 1 s after the last answer.
+    async fn wait_behind_a_dialogue(q: &Arc<Queues>, rules: QueueRules, priority: bool, follow_ups: usize) -> u64 {
+        let first = q.acquire(Q, rules, 1, "a", 0, priority).await.unwrap();
+        let began = Instant::now();
+        let other = tokio::spawn({
+            let q = q.clone();
+            async move {
+                let _slot = q.acquire(Q, rules, 2, "b", 0, false).await.unwrap();
+                began.elapsed().as_secs()
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        drop(first);
+        for _ in 0..follow_ups {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let slot = q.acquire(Q, rules, 1, "a", 0, priority).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(slot);
+        }
+        other.await.unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_up_to_a_priority_request_comes_first() {
+        let q = queues(|_| {});
+        assert_eq!(wait_behind_a_dialogue(&q, limit(1), true, 2).await, 10 + 2 * 11 + 3);
+        assert_eq!(q.load(Q).switch_count, 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn nothing_is_held_without_priority_or_at_zero_seconds() {
+        assert_eq!(wait_behind_a_dialogue(&queues(|_| {}), limit(1), false, 1).await, 10);
+        let off = QueueRules { hold_secs: Some(0), ..limit(1) };
+        assert_eq!(wait_behind_a_dialogue(&queues(|_| {}), off, true, 1).await, 10);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn holds_do_not_shut_others_out() {
+        let q = queues(|_| {});
+        // The answers end after 10, 21, ... 120 s; the first gap past the cap.
+        assert_eq!(wait_behind_a_dialogue(&q, limit(1), true, 30).await, 120);
+        let q = queues(|c| c.hold_max_wait = Duration::from_secs(11));
+        let rules = QueueRules { hold_secs: Some(600), ..limit(1) };
+        assert_eq!(wait_behind_a_dialogue(&q, rules, true, 0).await, 11, "it ends in the middle of a hold");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn load_shows_the_hold() {
+        let q = queues(|_| {});
+        drop(q.acquire(Q, limit(1), 1, "a", 0, true).await.unwrap());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(q.load(Q).held, None, "nobody waits");
+        let q2 = q.clone();
+        let other = tokio::spawn(async move { q2.acquire(Q, limit(1), 2, "b", 0, false).await });
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let load = q.load(Q);
+        let left = Duration::from_millis(1500);
+        assert_eq!((load.held, load.next_switch), (Some(("a".into(), left)), Some(("b".into(), left))));
+        assert!(load.colours.contains_key("a"));
+        assert_eq!(load.waiting.len(), 1);
+
+        q.set_rules(1, &backend(QueueRules { hold_secs: Some(0), ..limit(1) }));
+        let _slot = tokio::time::timeout(Duration::from_millis(1), other).await.expect("at once").unwrap().unwrap();
+        assert_eq!(q.load(Q).held, None);
     }
 
     #[tokio::test]
