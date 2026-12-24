@@ -4,6 +4,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Fixed
+- The size limit in *Settings* → retention compared the size of the database file, which never shrinks. Once the file had grown past the limit, every hourly run deleted all logged requests. The limit now counts stored data only.
+
 ## [2026.12.3] - 2026-12-22
 
 ### Added

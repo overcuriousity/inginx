@@ -322,15 +322,7 @@ pub async fn settings_page(State(st): State<AppState>) -> Response {
         get_setting(&st.db, "rp_id").await.ok().flatten().unwrap_or_default(),
         get_setting(&st.db, "rp_origin").await.ok().flatten().unwrap_or_default(),
     );
-    let db_bytes: i64 = st
-        .db
-        .call(|c| {
-            Ok(c.query_row("SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()", [], |r| {
-                r.get(0)
-            })?)
-        })
-        .await
-        .unwrap_or(0);
+    let used_bytes = st.db.call(|c| crate::logstore::used_bytes(c)).await.unwrap_or(0);
     let passkeys: Vec<(i64, i64)> = st
         .db
         .call(|c| {
@@ -362,13 +354,13 @@ pub async fn settings_page(State(st): State<AppState>) -> Response {
         }
         div class="card" {
             h2 { "Retention" }
-            p class="hint" { "Database size: " (format!("{:.2} GB", db_bytes as f64 / 1e9))
+            p class="hint" { "Data stored: " (format!("{:.2} GB", used_bytes as f64 / 1e9))
                 ". Full request/response payloads are logged for every request; pruning runs hourly." }
             form method="post" action="/admin/settings/retention" {
                 label { "Delete logs older than (days, empty = keep forever)" }
                 input type="number" name="max_age_days" min="1"
                     value=(retention_days.map(|d| d.to_string()).unwrap_or_default());
-                label { "Keep database under (GB, empty = unlimited)" }
+                label { "Keep stored data under (GB, empty = unlimited)" }
                 input type="number" step="0.1" name="max_db_gb" min="0.1"
                     value=(retention_gb.map(|g| format!("{g:.1}")).unwrap_or_default());
                 label { "Delete usage statistics older than (days, empty = keep forever)" }
