@@ -95,6 +95,7 @@ fn parse_date(s: &Option<String>, end_of_day: bool) -> Option<i64> {
 
 fn status_range(s: &Option<String>) -> Option<(u16, u16)> {
     match s.as_deref() {
+        Some("1xx") => Some((100, 199)),
         Some("2xx") => Some((200, 299)),
         Some("4xx") => Some((400, 499)),
         Some("5xx") => Some((500, 599)),
@@ -160,7 +161,7 @@ async fn fetch_summaries(db: &Db, q: &LogQuery) -> Result<Vec<LogSummary>> {
 
 fn status_badge(status: u16) -> Markup {
     let class = match status {
-        200..=299 => "badge badge-success",
+        101 | 200..=299 => "badge badge-success",
         400..=499 => "badge badge-warning",
         _ => "badge badge-danger",
     };
@@ -301,7 +302,7 @@ pub async fn logs_page(State(st): State<AppState>, Query(q): Query<LogQuery>) ->
             div {
                 label { "Status" }
                 select name="status" {
-                    @for (v, l) in [("", "any"), ("2xx", "2xx"), ("4xx", "4xx"), ("5xx", "5xx")] {
+                    @for (v, l) in [("", "any"), ("1xx", "101 WebSocket"), ("2xx", "2xx"), ("4xx", "4xx"), ("5xx", "5xx")] {
                         option value=(v) selected[q.status.as_deref() == Some(v)] { (l) }
                     }
                 }
@@ -562,6 +563,12 @@ pub async fn log_download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_websocket_is_not_an_error() {
+        assert!(status_badge(101).into_string().contains("badge-success"));
+        assert_eq!(status_range(&Some("1xx".into())), Some((100, 199)));
+    }
 
     #[test]
     fn render_payload_json_pretty() {

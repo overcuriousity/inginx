@@ -4,7 +4,11 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- WebSocket connections pass through, such as `GET /v1/realtime?model=<alias>` for live voice. The model comes from the query string and is checked against the key. A connection stays out of the backend's queue and has no total time limit; it ends after `upstream_stream_idle_secs` without traffic. The dashboard lists the open ones, and each leaves one row without contents in the request log when it ends.
+
 ### Fixed
+- The value of a `Sec-WebSocket-Protocol` header, which can carry a token, is redacted in the request log.
 - The filter on the *Tools* pages failed with "cannot parse integer from empty string" when no key was chosen. An empty key now means any key there, in log exports and in the chart data, as it already did in the request log.
 
 ## [2026.12.5] - 2026-12-24

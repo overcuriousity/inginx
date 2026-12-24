@@ -1441,6 +1441,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "maud",
  "rand 0.10.5",
  "reqwest",

@@ -213,6 +213,60 @@ pub async fn route_named(db: &Db, key: &ApiKey, alias: &str, body: &Bytes) -> an
     }))
 }
 
+/// The `model` parameters of a query, decoded, with where each value is.
+/// `;` separates too: some backends read it that way.
+fn query_models(query: &str) -> Vec<(std::ops::Range<usize>, String)> {
+    let mut at = 0;
+    let mut found = Vec::new();
+    for pair in query.split(['&', ';']) {
+        let end = at + pair.len();
+        let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if *urlencoding::decode_binary(name.as_bytes()) == *b"model" {
+            let value_at = end - value.len();
+            let value = value.replace('+', " ");
+            found.push((value_at..end, String::from_utf8_lossy(&urlencoding::decode_binary(value.as_bytes())).into()));
+        }
+        at = end + 1;
+    }
+    found
+}
+
+/// Whether the query has a `model` parameter, which some backends route by.
+pub fn query_names_model(query: &str) -> bool {
+    !query_models(query).is_empty()
+}
+
+/// `route` for a WebSocket request, which has no body: its query names the
+/// model. Also returns the query to forward, naming the backend's model.
+/// `None` if the query names no model.
+pub async fn route_query(
+    db: &Db,
+    key: &ApiKey,
+    query: &str,
+) -> anyhow::Result<Option<Result<(Target, String), Refusal>>> {
+    let (at, alias) = match &query_models(query)[..] {
+        [] => return Ok(None),
+        [one] => one.clone(),
+        // Backends disagree on which one wins.
+        _ => {
+            return Ok(Some(Err(Refusal {
+                status: StatusCode::BAD_REQUEST,
+                message: "The query string must name one model.".into(),
+                code: "invalid_query",
+            })))
+        }
+    };
+    let target = match route_named(db, key, &alias, &Bytes::new()).await? {
+        Ok(target) => target,
+        Err(refusal) => return Ok(Some(Err(refusal))),
+    };
+    let mut query = query.to_string();
+    if let Some(model) = &target.upstream_model {
+        query.replace_range(at, &urlencoding::encode(model));
+    }
+    Ok(Some(Ok((target, query))))
+}
+
 /// Makes the body name `upstream_model`, whatever it named before. For a path
 /// that names the model but is mapped to a backend path that may not.
 pub fn name_model(

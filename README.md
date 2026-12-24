@@ -131,7 +131,7 @@ db_path = "inginx.db"
 log_level = "info"
 
 upstream_timeout_secs = 300      # wait for upstream response headers (0 = none)
-upstream_stream_idle_secs = 120  # max silence inside a streaming response
+upstream_stream_idle_secs = 120  # max silence inside a streaming response or a WebSocket
 upstream_retry_on_5xx = true     # retry once when the backend answers 502/503
 api_auth_max_failures = 20       # failed API keys from one IP before lockout
 api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing
@@ -206,6 +206,33 @@ If several aliases fit the path, such as `org` and `org/m`, the longest one
 the key may use is taken. If the backend itself lists both `org` and `org/m`,
 llama-swap may read a path for `org/m` as one for `org`, so a restricted key
 gets `404 model_not_found` there; the other routes still work.
+
+### WebSockets
+
+A `GET` that asks for a WebSocket is passed through on the same routes, such as
+`/v1/realtime?model=<alias>` for live voice.
+
+- The model comes from the `model` parameter of the query, which is replaced by
+  the backend's name. Naming two is a `400 invalid_query`. A restricted key has
+  to name one, except on `/upstream/<model>/…`.
+- The key goes in the `Authorization` header, as everywhere. inginx cannot read
+  a key sent as a WebSocket subprotocol.
+- The connection doesn't wait in the backend's queue or hold a slot there, so
+  requests it leads to are not held up by it. It does not count in a limit.
+- `upstream_timeout_secs` covers only the connection's start. After that it is
+  ended by either side, by `upstream_stream_idle_secs` without traffic in both
+  directions, or by inginx shutting down. Revoking its key does not end it.
+- The dashboard lists the open connections. When one ends, the request log gets
+  one row with status 101 and its duration. Contents, tokens and GPU time are
+  not recorded.
+- Your reverse proxy has to pass the upgrade on. For nginx:
+
+```nginx
+proxy_http_version 1.1;
+proxy_set_header Upgrade $http_upgrade;
+proxy_set_header Connection "upgrade";
+proxy_read_timeout 1h;
+```
 
 ### Route mappings
 

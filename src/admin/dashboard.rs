@@ -235,6 +235,7 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
         @for b in backends.iter().filter(|b| catalog.queues(b.id).in_use()) {
             div { strong { (b.name) } " " (super::pages::queues_load(&st, b.id, &catalog)) }
         }
+        (super::pages::connections(&st, &catalog, &backends))
         (charts(&format!("/admin/api/stats?range={}", r.key), r.bucket_secs))
         (breakdown_table("Top models", &top_models, None, &rates, usage::By::Model))
         (breakdown_table("Top keys", &top_keys, Some("/admin/keys/"), &rates, usage::By::Key))
