@@ -6,6 +6,7 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ### Added
 - WebSocket connections pass through, such as `GET /v1/realtime?model=<alias>` for live voice. The model comes from the query string and is checked against the key. A connection stays out of the backend's queue and has no total time limit; it ends after `upstream_stream_idle_secs` without traffic. The dashboard lists the open ones, and each leaves one row without contents in the request log when it ends.
+## [2026.12.6] - 2026-12-24
 
 ### Fixed
 - The value of a `Sec-WebSocket-Protocol` header, which can carry a token, is redacted in the request log.
