@@ -17,3 +17,4 @@ pub mod registry;
 pub mod route;
 pub mod routes;
 pub mod toolcalls;
+pub mod tunnel;

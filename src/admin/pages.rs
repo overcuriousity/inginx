@@ -593,6 +593,56 @@ pub async fn queues_part(State(st): State<AppState>, Path(id): Path<i64>) -> Res
     }
 }
 
+/// The open WebSocket connections. Polled like `queues_load`, so the element
+/// is there even when there are none.
+pub(crate) fn connections(st: &AppState, catalog: &Catalog, backends: &[crate::registry::Backend]) -> Markup {
+    let backend = |id| backends.iter().find(|b| b.id == id).map_or("—", |b| b.name.as_str());
+    let open = st.tunnels.open();
+    html! {
+        div data-poll hx-get="/admin/connections" hx-trigger="poll" hx-target="this" hx-swap="outerHTML"
+            hx-request=r#"{"timeout":10000}"# {
+            @if !open.is_empty() {
+                p class="hint" { (open.len()) @if open.len() == 1 { " open connection" } @else { " open connections" } }
+                table class="grid" {
+                    thead { tr {
+                        th { "Model" } th { "Path" } th { "Key" } th { "Backend" }
+                        th class="num" { "Open for" } th class="num" { "Last traffic" }
+                        th class="num" { "To backend" } th class="num" { "To client" }
+                    } }
+                    tbody {
+                        @for c in &open {
+                            tr {
+                                td class="mono" { (c.model.as_deref().unwrap_or("no model")) }
+                                td class="mono" { (c.endpoint) }
+                                td { (catalog.key_name(c.key_id).unwrap_or("revoked key")) }
+                                td { (backend(c.backend_id)) }
+                                td class="num" { (fmt_wait(c.open_for)) }
+                                td class="num" { (fmt_wait(c.silent_for)) " ago" }
+                                td class="num" { (fmt_kb(c.to_backend)) }
+                                td class="num" { (fmt_kb(c.to_client)) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fmt_kb(bytes: u64) -> String {
+    match bytes {
+        b if b < 1_000_000 => format!("{} kB", b.div_ceil(1000)),
+        b => format!("{:.1} MB", b as f64 / 1e6),
+    }
+}
+
+pub async fn connections_part(State(st): State<AppState>) -> Response {
+    match (st.db.catalog(), crate::registry::list_backends(&st.db).await) {
+        (Ok(cat), Ok(backends)) => Html(connections(&st, &cat, &backends).into_string()).into_response(),
+        (Err(e), _) | (_, Err(e)) => err500(e),
+    }
+}
+
 /// The settings of a backend's queues. `models` are its model names.
 fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &BTreeSet<&str>) -> Markup {
     let cfg = st.queues.config();

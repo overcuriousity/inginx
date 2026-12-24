@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "inginx"
-version = "2026.12.5"
+version = "2026.12.6"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1441,6 +1441,8 @@ dependencies = [
  "bytes",
  "futures-util",
  "hex",
+ "hyper",
+ "hyper-util",
  "maud",
  "rand 0.10.5",
  "reqwest",
