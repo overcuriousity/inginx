@@ -316,9 +316,10 @@ per kWh is in.
 
 ## Retention & export
 
-*Settings* → retention prunes request logs hourly by max age and/or a total
-database size cap, with a separate (default: unlimited) age limit for the
-usage rollup. Export (GUI or `GET /admin/export?format=native|otel&from=&to=&key=&model=`,
+*Settings* → retention prunes request logs hourly by max age and/or a cap on
+stored data, with a separate (default: unlimited) age limit for the usage
+rollup. The database file does not shrink: SQLite reuses the freed space for
+new requests. Export (GUI or `GET /admin/export?format=native|otel&from=&to=&key=&model=`,
 admin session required) produces:
 
 - `native` — one JSON object per request with full decompressed payloads.

@@ -504,8 +504,19 @@ pub fn spawn_writer_with(db: Db, max_queue_bytes: usize) -> (LogWriter, LogDrain
     (LogWriter(shared.clone()), LogDrain { handle, shared })
 }
 
+/// Bytes of the database in use. Deleting rows frees pages inside the file for
+/// reuse but never shrinks it, so the file size cannot show that a prune worked.
+pub fn used_bytes(c: &rusqlite::Connection) -> Result<i64> {
+    Ok(c.query_row(
+        "SELECT (page_count - freelist_count) * page_size
+         FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
 /// Deletes request rows older than `max_age_secs`, then oldest-first until the
-/// DB fits `max_db_bytes`. Returns rows deleted.
+/// data in the DB fits `max_db_bytes`. Returns rows deleted.
 ///
 /// The hourly usage rollup has its own, separate age limit. It used to share
 /// the request cutoff, which meant a week of body retention also threw away
@@ -532,12 +543,7 @@ pub async fn prune(
         }
         if let Some(max_bytes) = max_db_bytes {
             loop {
-                let size: i64 = c.query_row(
-                    "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()",
-                    [],
-                    |r| r.get(0),
-                )?;
-                if size <= max_bytes {
+                if used_bytes(c)? <= max_bytes {
                     break;
                 }
                 // The same 200 requests' tool calls first, by primary-key
@@ -557,8 +563,6 @@ pub async fn prune(
                     break;
                 }
                 deleted += n as u64;
-                // reclaim pages so the size check sees progress
-                c.execute_batch("PRAGMA incremental_vacuum;")?;
             }
         }
         Ok(deleted)
@@ -944,6 +948,26 @@ pub(crate) mod tests {
         assert_eq!(scalar(&db, "SELECT count(*) FROM tool_usage_hourly").await, 2);
         prune(&db, None, None, Some(7 * 86_400)).await.unwrap();
         assert_eq!(scalar(&db, "SELECT count(*) FROM tool_usage_hourly").await, 1);
+    }
+
+    #[tokio::test]
+    async fn size_prune_keeps_what_fits() {
+        let db = testdb().await;
+        db.call(|c| {
+            Ok(c.execute_batch(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 1000)
+                 INSERT INTO requests (id, ts, endpoint, status, latency_ms, usage_source, req_body)
+                 SELECT printf('%04d', i), i, '/v1/x', 200, 1, 'none', randomblob(8000) FROM n",
+            )?)
+        })
+        .await
+        .unwrap();
+        let cap = db.call(|c| used_bytes(c)).await.unwrap() / 2;
+
+        assert_eq!(prune(&db, None, Some(cap), None).await.unwrap(), 600);
+        assert_eq!(scalar(&db, "SELECT min(ts) FROM requests").await, 601);
+        assert!(db.call(|c| used_bytes(c)).await.unwrap() <= cap);
+        assert_eq!(prune(&db, None, Some(cap), None).await.unwrap(), 0);
     }
 
     #[tokio::test]
