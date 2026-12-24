@@ -78,6 +78,11 @@ pub struct Config {
     /// How long one key may occupy a queue while another waits, unless the
     /// queue has its own time.
     pub queue_key_turn_secs: u64,
+    /// How long a free slot is held for the route of a priority request that
+    /// just ended, unless the queue has its own time. 0: not at all.
+    pub queue_hold_secs: u64,
+    /// A request that has waited this long is not held back any more.
+    pub queue_hold_max_wait_secs: u64,
     /// Requests that may wait per queue before new ones get 429.
     pub queue_max_waiting: usize,
     /// Request bodies held by waiting requests, across all backends.
@@ -106,6 +111,8 @@ impl Default for Config {
             queue_max_wait_secs: 0,
             queue_fairness_window_secs: 300,
             queue_key_turn_secs: 60,
+            queue_hold_secs: 3,
+            queue_hold_max_wait_secs: 120,
             queue_max_waiting: 256,
             queue_max_waiting_bytes: 1024 * 1024 * 1024,
         }
@@ -119,6 +126,8 @@ impl Config {
             max_wait: (self.queue_max_wait_secs > 0).then(|| std::time::Duration::from_secs(self.queue_max_wait_secs)),
             fairness_window: std::time::Duration::from_secs(self.queue_fairness_window_secs),
             key_turn: std::time::Duration::from_secs(self.queue_key_turn_secs),
+            hold: std::time::Duration::from_secs(self.queue_hold_secs),
+            hold_max_wait: std::time::Duration::from_secs(self.queue_hold_max_wait_secs),
             max_waiting: self.queue_max_waiting,
             max_waiting_bytes: self.queue_max_waiting_bytes,
         }
@@ -166,6 +175,7 @@ mod tests {
         assert_eq!(q.switch_deadline, std::time::Duration::from_secs(30));
         assert!(q.max_wait.is_none());
         assert_eq!(q.fairness_window, std::time::Duration::from_secs(300));
+        assert_eq!((q.hold.as_secs(), q.hold_max_wait.as_secs()), (3, 120));
         assert_eq!(q.max_waiting, 256);
         assert_eq!(q.max_waiting_bytes, 1024 * 1024 * 1024);
         let c: Config = toml::from_str("queue_max_wait_secs = 90\n").unwrap();

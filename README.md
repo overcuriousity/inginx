@@ -48,7 +48,9 @@ the common single-operator case:
   none is left or a request for another model has waited 30 s; then the
   models take turns. A key that has occupied the queue for 60 s hands the next
   slot to another waiting key. A model can have priority: its requests go
-  before all others waiting, but never cut off a running one. Models can be moved to queues of their own that
+  before all others waiting, but never cut off a running one, and the slot is
+  held for 3 s after each, so that a follow-up finds the model still loaded.
+  Models can be moved to queues of their own that
   run beside the main one. The dashboard and the *Backends* page show each queue
   live as a bar of blocks, one per request and coloured by model, with the next
   switch and the last ones with their reason. It is set on the *Backends* page.
@@ -143,6 +145,8 @@ queue_switch_deadline_secs = 30  # a request waiting this long for another model
 queue_max_wait_secs = 0          # 0 = a queued request waits as long as its client does; else 503
 queue_fairness_window_secs = 300 # compute time per key counted over this window
 queue_key_turn_secs = 60         # a key that occupied a queue this long hands over to a waiting one
+queue_hold_secs = 3              # after a priority request, hold the slot this long for its model's next one (0 = off)
+queue_hold_max_wait_secs = 120   # but not once another request has waited this long
 queue_max_waiting = 256          # waiting requests per queue before 429
 queue_max_waiting_bytes = 1073741824 # bodies of waiting requests, all queues
 ```

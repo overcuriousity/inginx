@@ -134,6 +134,7 @@ use super::pages::backends_area;
 use crate::queue::{BackendQueues, ModelQueue};
 use crate::registry;
 use std::collections::HashSet;
+use std::ops::RangeInclusive;
 
 async fn render_backends(st: &AppState, notice: Option<String>) -> Response {
     match backends_area(st, notice).await {
@@ -201,18 +202,18 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
 }
 
 /// An optional whole number from a form field.
-fn optional_number(raw: &str, max: u32, name: &str) -> Result<Option<u32>, String> {
+fn optional_number(raw: &str, range: RangeInclusive<u32>, name: &str) -> Result<Option<u32>, String> {
     if raw.is_empty() {
         return Ok(None);
     }
     match raw.parse() {
-        Ok(n) if (1..=max).contains(&n) => Ok(Some(n)),
-        _ => Err(format!("{name} must be an integer from 1 to {max}, or empty.")),
+        Ok(n) if range.contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{name} must be an integer from {} to {}, or empty.", range.start(), range.end())),
     }
 }
 
 /// `queues` with the submitted fields changed: `limit.<queue>`,
-/// `switch.<queue>` and `turn.<queue>` by queue id, 0 for the main queue,
+/// `switch.<queue>`, `turn.<queue>` and `hold.<queue>` by queue id, 0 for the main queue,
 /// `name.<queue>` for the others, and
 /// `queue.<model>`, `same.<model>` and `priority.<model>` by the backend's model name.
 fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Result<BackendQueues, String> {
@@ -220,7 +221,7 @@ fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Res
         let raw = raw.trim();
         let Some((field, of)) = name.split_once('.') else { continue };
         match field {
-            "limit" | "switch" | "turn" => {
+            "limit" | "switch" | "turn" | "hold" => {
                 let rules = match of.parse::<i64>() {
                     Ok(0) => &mut queues.main,
                     id => match queues.side.iter_mut().find(|q| id == Ok(q.id)) {
@@ -229,9 +230,10 @@ fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Res
                     },
                 };
                 match field {
-                    "limit" => rules.max_concurrent = optional_number(raw, 64, "Concurrency limit")?,
-                    "switch" => rules.switch_secs = optional_number(raw, 86_400, "Switch after")?,
-                    _ => rules.key_turn_secs = optional_number(raw, 86_400, "Key turn after")?,
+                    "limit" => rules.max_concurrent = optional_number(raw, 1..=64, "Concurrency limit")?,
+                    "switch" => rules.switch_secs = optional_number(raw, 1..=86_400, "Switch after")?,
+                    "turn" => rules.key_turn_secs = optional_number(raw, 1..=86_400, "Key turn after")?,
+                    _ => rules.hold_secs = optional_number(raw, 0..=600, "Hold after priority")?,
                 }
             }
             "name" => match queues.side.iter_mut().find(|q| of.parse() == Ok(q.id)) {

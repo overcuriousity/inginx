@@ -532,7 +532,13 @@ fn queue_bar(load: &QueueLoad, limit: usize, key: impl Fn(i64) -> String) -> Mar
                     span class=(format!("queue-block running {}", route_colour(load, &r.route)))
                         title=(format!("{} · {} · running", route_name(&r.route), key(r.key_id))) {}
                 }
-                @for _ in 0..free { span class="queue-block" title="Free slot" {} }
+                @for _ in 0..free {
+                    @match &load.held {
+                        Some((route, _)) => span class=(format!("queue-block held {}", route_colour(load, route)))
+                            title=(format!("Held for {}", route_name(route))) {},
+                        None => span class="queue-block" title="Free slot" {},
+                    }
+                }
             }
             @if waiting > 0 {
                 div class="queue-line" {
@@ -570,6 +576,9 @@ pub(crate) fn queues_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> 
                     @if !queues.side.is_empty() { strong { (name.unwrap_or("Main queue")) } " · " }
                     "Running " (load.running.len()) " of " (rules.max_concurrent.unwrap_or_default())
                     " · Waiting " (load.waiting.iter().map(|g| g.count).sum::<usize>())
+                    @if let Some((route, _)) = &load.held {
+                        " · Held for the next request to " span class="mono" { (route_name(route)) }
+                    }
                     @if let Some((route, left)) = &load.next_switch {
                         " · Next switch to " span class="mono" { (route_name(route)) }
                         @if left.is_zero() { " when the running request ends" }
@@ -715,7 +724,8 @@ fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &
         form hx-post=(format!("/admin/backends/{backend_id}/queues"))
             hx-target="#backends-area" hx-swap="outerHTML" {
             table class="grid" {
-                thead { tr { th { "Queue" } th { "Concurrency limit" } th { "Switch after (s)" } th { "Key turn after (s)" } th {} } }
+                thead { tr { th { "Queue" } th { "Concurrency limit" } th { "Switch after (s)" } th { "Key turn after (s)" }
+                    th { "Hold after priority (s)" } th {} } }
                 tbody {
                     @for (id, name, rules) in queues.all() {
                         @let title = name.unwrap_or("Main queue");
@@ -743,6 +753,11 @@ fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &
                                     placeholder=(cfg.key_turn.as_secs()) value=[rules.key_turn_secs];
                             }
                             td {
+                                input type="number" min="0" max="600" name=(format!("hold.{id}")) class="alias-input"
+                                    aria-label=(format!("Hold after priority, {title}"))
+                                    placeholder=(cfg.hold.as_secs()) value=[rules.hold_secs];
+                            }
+                            td {
                                 @if id != 0 {
                                     button type="button" class="danger btn-sm"
                                         hx-post=(format!("/admin/backends/{backend_id}/queues/{id}/delete"))
@@ -753,7 +768,7 @@ fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &
                     }
                 }
             }
-            p class="hint" { "Requests past the limit wait. Requests for one route run in a row until none is left or a request for another route has waited for \"Switch after\"; then the routes take turns. When one API key has occupied the queue for \"Key turn after\", a waiting request of another key gets the next slot. A running request is never cut off. No limit on the main queue: nothing waits there. Backends sharing one server are scheduled independently." }
+            p class="hint" { "Requests past the limit wait. Requests for one route run in a row until none is left or a request for another route has waited for \"Switch after\"; then the routes take turns. When one API key has occupied the queue for \"Key turn after\", a waiting request of another key gets the next slot. When a request with priority (set under \"Routes and queues\") ends, its queue holds the free slot for \"Hold after priority\", so that a follow-up for the same route can go before other routes; 0 turns this off, and a request that has waited " (cfg.hold_max_wait.as_secs()) " s is held back no more. A running request is never cut off. No limit on the main queue: nothing waits there. Backends sharing one server are scheduled independently." }
             @if !models.is_empty() {
                 details class="advanced" data-keep-open=(format!("models-{backend_id}")) open[!queues.models.is_empty()] {
                     summary { "Routes and queues" }

@@ -13,6 +13,9 @@ pub struct QueueRules {
     /// How long one key may occupy the queue while another waits, in seconds.
     /// `None`: `QueueConfig::key_turn`.
     pub key_turn_secs: Option<u32>,
+    /// How long a free slot is held for the route of a priority request that
+    /// just ended, in seconds. `None`: `QueueConfig::hold`.
+    pub hold_secs: Option<u32>,
 }
 
 impl QueueRules {

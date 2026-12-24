@@ -38,6 +38,12 @@ pub struct Snapshot<'a> {
     pub deadline_ms: u64,
     /// How long one key may occupy the queue while another waits.
     pub key_turn_ms: u64,
+    /// Until when the slot is held for the current series, because a request
+    /// with priority ended.
+    pub hold_until_ms: Option<u64>,
+    /// A request for another route that has waited this long is held back no
+    /// more.
+    pub hold_max_wait_ms: u64,
 }
 
 /// Why a request was chosen.
@@ -110,6 +116,17 @@ impl Snapshot<'_> {
         (!ahead.is_empty() && ahead.len() < self.waiting.len()).then_some(ahead)
     }
 
+    /// Until when the free slot waits for a follow-up to the series, if that
+    /// holds a request back.
+    pub fn held_until(&self) -> Option<u64> {
+        let until = self.hold_until_ms.filter(|_| self.running == 0)?;
+        if self.waiting.iter().any(|w| w.priority || !self.outside_series(w)) {
+            return None;
+        }
+        let longest = self.waiting.iter().map(|w| w.arrived_ms).min()?;
+        Some(until.min(longest.saturating_add(self.hold_max_wait_ms))).filter(|at| *at > self.now_ms)
+    }
+
     /// The next `n` requests in the order they would run if no other came and
     /// each took no time.
     pub fn order(&self, n: usize) -> Vec<u64> {
@@ -125,6 +142,7 @@ impl Snapshot<'_> {
                 served: &served,
                 running: 0,
                 occupied,
+                hold_until_ms: None,
                 ..*self
             });
             let Some(i) = next.and_then(|(seq, _)| waiting.iter().position(|w| w.seq == seq)) else { break };
@@ -144,6 +162,10 @@ impl Snapshot<'_> {
 
     /// The route that ends the current series next, and when at the latest.
     pub fn next_switch(&self) -> Option<(String, u64)> {
+        if let Some(until) = self.held_until() {
+            let (seq, _) = pick(&Snapshot { hold_until_ms: None, now_ms: until, ..*self })?;
+            return self.waiting.iter().find(|w| w.seq == seq).map(|w| (w.route.clone(), until));
+        }
         if let Some(ahead) = self.ahead() {
             let (seq, _) = pick(&Snapshot { waiting: &ahead, running: 0, ..*self })?;
             let next = ahead.iter().find(|w| w.seq == seq)?;
@@ -169,12 +191,14 @@ impl Snapshot<'_> {
 /// also if that ends the series.
 ///
 /// Requests with priority go before all others, under the same rules among
-/// themselves. They too wait for the running requests.
+/// themselves. They too wait for the running requests. When one ends, the slot
+/// is held for a moment for the next request of its route, which a client often
+/// sends only once it has the answer.
 ///
 /// A series ends only once its running requests have finished, so requests for
 /// two routes never run together.
 pub fn pick(s: &Snapshot) -> Option<(u64, Reason)> {
-    if s.running >= s.limit {
+    if s.running >= s.limit || s.held_until().is_some() {
         return None;
     }
     if let Some(ahead) = s.ahead() {
@@ -223,6 +247,7 @@ mod tests {
         usage: HashMap<i64, u64>,
         occupied: Occupied,
         now: u64,
+        hold_until: Option<u64>,
     }
 
     impl S {
@@ -236,6 +261,7 @@ mod tests {
                 usage: HashMap::new(),
                 occupied: Occupied::default(),
                 now,
+                hold_until: None,
             }
         }
         fn with<R>(&self, f: impl Fn(&Snapshot) -> R) -> R {
@@ -250,6 +276,8 @@ mod tests {
                 now_ms: self.now,
                 deadline_ms: 30_000,
                 key_turn_ms: 60_000,
+                hold_until_ms: self.hold_until,
+                hold_max_wait_ms: 120_000,
             })
         }
         fn pick(&self) -> Option<(u64, Reason)> {
@@ -403,6 +431,31 @@ mod tests {
     }
 
     #[test]
+    fn a_held_slot_waits_for_the_series_or_priority() {
+        let mut s = S::new(vec![w(1, 1, "B", 40_000)], Some("A"), 100_000);
+        s.occupied = Occupied { key_id: 1, ms: 90_000 };
+        s.hold_until = Some(103_000);
+        assert_eq!(s.pick(), None, "neither the timeout nor the key's turn ends it");
+        assert_eq!(s.next_switch(), Some(("B".into(), 103_000)));
+        s.waiting.push(w(2, 2, "A", 100_000));
+        assert_eq!(s.with(|s| s.held_until()), None, "a request of the series can go");
+        s.waiting[1] = first(2, 2, "C", 100_000);
+        assert_eq!(s.pick(), Some((2, Reason::Empty)), "priority goes at once, whatever the route");
+        s.waiting.pop();
+        s.now = 103_000;
+        assert_eq!(s.pick(), Some((1, Reason::Timeout)));
+    }
+
+    #[test]
+    fn a_request_is_held_back_only_so_long() {
+        let mut s = S::new(vec![w(1, 1, "B", 0), w(2, 1, "B", 110_000)], Some("A"), 119_000);
+        s.hold_until = Some(122_000);
+        assert_eq!(s.with(|s| s.held_until()), Some(120_000));
+        s.now = 120_000;
+        assert_eq!(s.pick(), Some((1, Reason::Timeout)));
+    }
+
+    #[test]
     fn the_order_follows_the_rules() {
         let mut waiting = vec![w(1, 1, "a", 0), w(2, 1, "b", 0), w(3, 1, "a", 0), first(4, 1, "c", 5)];
         let usage_ms = HashMap::new();
@@ -419,6 +472,8 @@ mod tests {
                 now_ms: 10,
                 deadline_ms: 1_000,
                 key_turn_ms: 1_000,
+                hold_until_ms: Some(500),
+                hold_max_wait_ms: 1_000,
             }
             .order(n)
         };
