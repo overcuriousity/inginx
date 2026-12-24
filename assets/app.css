@@ -287,6 +287,30 @@ table.grid td:last-child:has(button), table.grid td:last-child:has(form) { width
 .health-dot.up { background: var(--color-success); }
 .health-dot.down { background: var(--color-danger); }
 
+/* A queue drawn as blocks: solid for running, tinted for waiting, empty for a
+   free slot. The table below names the colours. */
+.queue-bar { display: flex; gap: 0.75rem; margin: 0.5rem 0 0.75rem; height: 1.5rem; }
+.queue-slots, .queue-line { display: flex; gap: 2px; min-width: 0; }
+.queue-slots { flex: 0 1 auto; }
+.queue-line { flex: 1 1 0; padding-left: 0.75rem; border-left: 1px solid var(--color-border-strong); }
+.queue-block, .queue-swatch {
+  border: 1px solid var(--queue-colour, var(--color-border-strong)); border-radius: var(--radius-sm);
+}
+.queue-block { flex: 0 1 3rem; width: 3rem; min-width: 3px; }
+.queue-slots .queue-block { flex-basis: 6rem; width: 6rem; }
+.queue-swatch { display: inline-block; width: 12px; height: 12px; margin-right: 0.5rem; vertical-align: -1px; }
+.queue-block.running, .queue-swatch.running { background: var(--queue-colour, var(--color-fg-muted)); }
+.queue-block.waiting, .queue-swatch.waiting { background: color-mix(in srgb, var(--queue-colour, var(--color-fg-muted)) 30%, transparent); }
+.queue-more { align-self: center; margin-left: 0.375rem; font-size: var(--text-xs); color: var(--color-fg-secondary); }
+.q-1 { --queue-colour: var(--viz-series-1); }
+.q-2 { --queue-colour: var(--viz-series-2); }
+.q-3 { --queue-colour: var(--viz-series-3); }
+.q-4 { --queue-colour: var(--viz-series-4); }
+.q-5 { --queue-colour: var(--viz-series-5); }
+.q-6 { --queue-colour: var(--viz-series-6); }
+.q-7 { --queue-colour: var(--viz-series-7); }
+.q-8 { --queue-colour: var(--viz-series-8); }
+
 /* The upstream URL beside a backend's name: quieter and lighter than the name,
    a caption rather than a second title. Was an inline style until the CSP
    dropped `style-src` to `'self'`. */

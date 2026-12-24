@@ -49,8 +49,9 @@ the common single-operator case:
   models take turns. A key that has occupied the queue for 60 s hands the next
   slot to another waiting key. A model can have priority: its requests go
   before all others waiting, but never cut off a running one. Models can be moved to queues of their own that
-  run beside the main one. The *Backends* page shows what runs and waits, the
-  next switch and the last ones with their reason, and all of it is set there.
+  run beside the main one. The dashboard and the *Backends* page show each queue
+  live as a bar of blocks, one per request and coloured by model, with the next
+  switch and the last ones with their reason. It is set on the *Backends* page.
 - **Full-fidelity request logging**: every request/response body stored
   verbatim (zstd-compressed) in SQLite, browsable in the GUI, with
   age/size-based retention and export as **native JSONL** or **OpenTelemetry

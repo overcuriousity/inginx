@@ -4,6 +4,12 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- The dashboard and the *Backends* page draw each queue as a bar with one block per request: the running ones, free slots, then the waiting ones in the order they are expected to run. Every model has its own colour, repeated in the table below the bar.
+
+### Changed
+- The queue view updates as soon as a request arrives, starts, ends or gives up, and its times count every second. The server announces changes on `/admin/live` (server-sent events). If a reverse proxy holds these back, the page asks every two seconds as before.
+
 ## [2026.12.7] - 2026-12-24
 
 ### Added
