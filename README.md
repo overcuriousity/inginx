@@ -227,7 +227,8 @@ Clients keep calling `/v1/systemone`; for that model the request goes to
   what the prefix left over: `/v1/decide/*` → `/decide/*`.
 - `{model}` in the backend path becomes the backend's model name.
 - The most specific row wins. Mapping rows come before the built-in routes.
-- Only paths change. Bodies are not converted, and the query string is kept.
+- The query string is kept. Bodies pass unchanged unless the row converts them,
+  see below.
 - `/admin`, `/v1/models` and `/*` cannot be exposed. Write non-ASCII
   characters in an exposed path percent-encoded, as clients send them.
 - A mapped path outside `/v1` needs a body that names the model, so it does
@@ -245,6 +246,29 @@ llama-swap's control routes (`/unload`, `/running`, `/logs`, `/ui`, `/metrics`
 and its `/api/…` routes), to its `/comfyui` and `/audiocpp`, or through
 `/upstream/` to another model get a 404. inginx cannot know the control routes
 of other backends, so avoid broad `*` rows there.
+
+#### Converting bodies
+
+A row can also translate between two API formats: choose it under *Bodies* when
+you add the path. There is one conversion, *OpenAI Decisions → System One*, for
+clients that call `/v1/decisions` with a decision model that only answers
+`/v1/systemone`:
+
+```
+/v1/decisions  →  /v1/systemone   (OpenAI Decisions → System One)
+```
+
+- Predicate, choice and score questions are converted, and the answers come
+  back in the order of the questions.
+- `prompt_cache_key`, `prompt_cache_options`, `safety_identifier` and an image's
+  `detail` have no counterpart and are dropped. The cached token counts in the
+  answer are always 0.
+- Images are passed on from the `content` of input messages, as `image_url`
+  parts. Images in instructions or tool outputs are refused with a 400, and so
+  are the choices `true` and `"true"` in one question.
+- The request log keeps what the client sent and what the backend answered,
+  each in its own format.
+- If the backend leaves a question unanswered, the client gets a 502.
 
 ## Manual models
 

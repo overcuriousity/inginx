@@ -613,7 +613,8 @@ pub async fn proxy_handler(
 
     let rows = route_map_id.and_then(|id| cat.route_rows(id));
     let is_upstream = upstream_rest.is_some();
-    let mapped = rows.is_some_and(|rows| routes::match_rows(rows, &endpoint).is_some());
+    let row = rows.and_then(|rows| routes::match_rows(rows, &endpoint)).map(|(row, _)| row);
+    let mapped = row.is_some();
     // Below `/upstream/<model>/` the backend goes by the path. Anywhere else
     // it goes by the body or the query, which must not name another model.
     if mapped || !is_upstream {
@@ -657,6 +658,17 @@ pub async fn proxy_handler(
         && url[routes::backend_root(&backend.base_url).len()..].starts_with("/upstream/")
     {
         return path_model_not_found();
+    }
+
+    let mut pending = None;
+    if let Some(conversion) = row.and_then(|row| row.convert) {
+        match conversion.request(&upstream_body) {
+            Ok((converted, p)) => {
+                upstream_body = converted.into();
+                pending = Some(p);
+            }
+            Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message, "invalid_body"),
+        }
     }
 
     // 3. Forward
@@ -822,18 +834,26 @@ pub async fn proxy_handler(
     let gpu =
         shares.map(|s| crate::gpu::Measured::new(s, metering::extract_timings_json(&resp_body), usage, usage_source));
 
+    let converted = pending.filter(|_| status.is_success()).map(|p| p.response(&resp_body));
+    let unconvertible = matches!(converted, Some(None));
+    let client_status = if unconvertible { StatusCode::BAD_GATEWAY } else { status };
+
     st.log.send(LogRecord {
         id: log_base.id.clone(),
         ts: now(),
         key_id: log_base.key_id,
         model: log_base.model.clone(),
         endpoint: log_base.endpoint.clone(),
-        status: status.as_u16(),
+        status: client_status.as_u16(),
         latency_ms: started.elapsed().as_millis() as u32,
         ttfb_ms: Some(ttfb_ms),
         usage,
         usage_source,
-        error: (!status.is_success()).then(|| format!("upstream status {status}")),
+        error: if unconvertible {
+            Some(UNCONVERTIBLE.into())
+        } else {
+            (!status.is_success()).then(|| format!("upstream status {status}"))
+        },
         req_headers: log_base.req_headers,
         resp_headers,
         req_body: log_base.req_body,
@@ -841,6 +861,12 @@ pub async fn proxy_handler(
         queue_ms: log_base.queue_ms,
         gpu,
     });
+
+    let resp_body = match converted {
+        Some(Some(body)) => Bytes::from(body),
+        Some(None) => return openai_error(client_status, UNCONVERTIBLE, "upstream_error"),
+        None => resp_body,
+    };
 
     // An upstream failure is passed through with its status, but clients parse
     // `{"error": {...}}` and nothing else: llama-swap's plain-text 502 reached
@@ -868,6 +894,8 @@ pub async fn proxy_handler(
         .body(axum::body::Body::from(client_body))
         .unwrap_or_else(|_| openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal"))
 }
+
+const UNCONVERTIBLE: &str = "The backend's answer could not be converted to the format of this path.";
 
 pub(crate) struct LogBase {
     /// The log row's id, also returned to the client and sent upstream as

@@ -4,6 +4,9 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- A route mapping row can convert bodies between API formats. The first conversion, *OpenAI Decisions → System One*, lets clients of `/v1/decisions` use decision models that only answer `/v1/systemone`. Existing rows pass bodies unchanged.
+
 ### Fixed
 - The filter on the *Tools* pages failed with "cannot parse integer from empty string" when no key was chosen. An empty key now means any key there, in log exports and in the chart data, as it already did in the request log.
 

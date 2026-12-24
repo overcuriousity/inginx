@@ -386,6 +386,7 @@ form:has([data-all-models]:checked) .model-picker {
 .routes-status { display: flex; flex-wrap: wrap; gap: 0.25rem; }
 .route-forms { margin: 1rem 0 0; }
 .route-forms input { width: 16rem; max-width: 100%; }
+.route-forms select[name="convert"] { max-width: 100%; }
 form:not(:has([name="custom_map"]:checked)) > .custom-map { display: none; }
 
 /* The range selector above the usage charts. Links, not buttons: a chosen

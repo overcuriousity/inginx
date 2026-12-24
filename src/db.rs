@@ -170,6 +170,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("models", "route_map_id", "INTEGER"),
     ("models", "suspended", "TEXT"),
     ("backends", "listed_models", "TEXT"),
+    // `convert::Conversion::id`. NULL: bodies pass unchanged.
+    ("route_map_rows", "convert", "TEXT"),
     // GPU time, see `gpu::Measured`. NULL: not measured.
     ("requests", "gpu_prompt_ms", "INTEGER"),
     ("requests", "gpu_output_ms", "INTEGER"),

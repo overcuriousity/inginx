@@ -1,6 +1,7 @@
 pub mod admin;
 pub mod catalog;
 pub mod config;
+pub mod convert;
 pub mod cost;
 pub mod db;
 pub mod export;
