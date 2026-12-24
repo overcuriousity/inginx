@@ -1,6 +1,6 @@
 [package]
 name = "inginx"
-version = "2026.12.3"
+version = "2026.12.4"
 edition = "2021"
 rust-version = "1.99"
 license = "MIT OR Apache-2.0"
