@@ -4,7 +4,7 @@ use super::{pick, BackendQueues, Ledger, Occupied, QueueRules, Reason, Snapshot,
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
 
 #[derive(Debug, Clone)]
@@ -54,7 +54,7 @@ pub struct QueueId {
 #[derive(Debug, Clone, Default)]
 pub struct QueueLoad {
     pub running: Vec<Running>,
-    /// Longest wait first.
+    /// In the order they are expected to run.
     pub waiting: Vec<WaitingGroup>,
     /// The route that ends the current series next, and in how long at the
     /// latest.
@@ -63,6 +63,32 @@ pub struct QueueLoad {
     pub switch_count: u64,
     /// The latest of them, newest first.
     pub switches: Vec<Switch>,
+    /// A number below `COLOURS` for each route above, the same in all queues
+    /// of the backend. Missing when more routes than that are busy at once.
+    pub colours: HashMap<String, usize>,
+}
+
+/// Colours the GUI has for routes.
+pub const COLOURS: usize = 8;
+
+/// Which route has which colour. A route keeps its colour until all are taken
+/// and another busy route needs one.
+#[derive(Default)]
+struct Colours {
+    /// The route and when it was last shown.
+    slots: [Option<(String, u64)>; COLOURS],
+}
+
+impl Colours {
+    fn get(&mut self, route: &str, now: u64, busy: impl Fn(&str) -> bool) -> Option<usize> {
+        let has = |s: &Option<(String, u64)>| s.as_ref().is_some_and(|(r, _)| r == route);
+        let i = self.slots.iter().position(has).or_else(|| {
+            let free = |s: &Option<(String, u64)>| s.as_ref().is_none_or(|(r, _)| !busy(r));
+            (0..COLOURS).filter(|i| free(&self.slots[*i])).min_by_key(|i| self.slots[*i].as_ref().map(|s| s.1))
+        })?;
+        self.slots[i] = Some((route.to_string(), now));
+        Some(i)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +117,9 @@ pub struct Switch {
     pub to: String,
     pub reason: Reason,
 }
+
+/// Waiting requests put in order for the GUI; the others follow by age.
+const ORDERED: usize = 40;
 
 const SWITCHES_KEPT: usize = 10;
 
@@ -193,8 +222,22 @@ impl Queue {
 
     fn load(&mut self, cfg: &QueueConfig, now: u64) -> QueueLoad {
         let since = |ms: u64| Duration::from_millis(now.saturating_sub(ms));
+        let running = self
+            .active
+            .iter()
+            .map(|a| Running { route: a.route.clone(), key_id: a.key_id, elapsed: since(a.started_ms) })
+            .collect();
+        // As if the running request ended now.
+        let occupied = self.active.first().map_or(self.occupied, |a| {
+            let before = if a.key_id == self.occupied.key_id { self.occupied.ms } else { 0 };
+            Occupied { key_id: a.key_id, ms: before + now.saturating_sub(a.started_ms) }
+        });
+        let (order, next_switch) = self.with_snapshot(cfg, now, occupied, |s| (s.order(ORDERED), s.next_switch()));
+        let place = |w: &Waiting| order.iter().position(|seq| *seq == w.seq).unwrap_or(ORDERED);
+        let mut ordered: Vec<&Waiting> = self.waiting.iter().collect();
+        ordered.sort_by_key(|w| (place(w), w.arrived_ms));
         let mut waiting: Vec<WaitingGroup> = Vec::new();
-        for w in &self.waiting {
+        for w in ordered {
             let longest = since(w.arrived_ms);
             match waiting.iter_mut().find(|g| (&g.route, g.key_id, g.priority) == (&w.route, w.key_id, w.priority)) {
                 Some(g) => {
@@ -210,25 +253,14 @@ impl Queue {
                 }),
             }
         }
-        waiting.sort_by_key(|g| std::cmp::Reverse(g.longest));
-        let running = self
-            .active
-            .iter()
-            .map(|a| Running { route: a.route.clone(), key_id: a.key_id, elapsed: since(a.started_ms) })
-            .collect();
-        // As if the running request ended now.
-        let occupied = self.active.first().map_or(self.occupied, |a| {
-            let before = if a.key_id == self.occupied.key_id { self.occupied.ms } else { 0 };
-            Occupied { key_id: a.key_id, ms: before + now.saturating_sub(a.started_ms) }
-        });
+        let next_switch = next_switch.map(|(route, at)| (route, Duration::from_millis(at.saturating_sub(now))));
         QueueLoad {
             running,
             waiting,
-            next_switch: self
-                .with_snapshot(cfg, now, occupied, |s| s.next_switch())
-                .map(|(route, at)| (route, Duration::from_millis(at.saturating_sub(now)))),
+            next_switch,
             switch_count: self.switch_count,
             switches: self.switches.iter().cloned().collect(),
+            colours: HashMap::new(),
         }
     }
 }
@@ -236,6 +268,8 @@ impl Queue {
 #[derive(Default)]
 struct Inner {
     queues: HashMap<QueueId, Queue>,
+    /// By backend.
+    colours: HashMap<i64, Colours>,
     next_seq: u64,
     waiting_bytes: usize,
 }
@@ -244,6 +278,30 @@ pub struct Queues {
     cfg: QueueConfig,
     inner: Mutex<Inner>,
     epoch: Instant,
+    changed: watch::Sender<()>,
+    closing: watch::Sender<bool>,
+}
+
+/// Tells when a queue changed.
+pub struct Changes {
+    changed: watch::Receiver<()>,
+    closing: watch::Receiver<bool>,
+}
+
+/// The most often `Changes` reports.
+const CHANGES_EVERY: Duration = Duration::from_millis(200);
+
+impl Changes {
+    /// Waits for a change, at most `max`. `None` once inginx shuts down.
+    pub async fn next(&mut self, max: Duration) -> Option<()> {
+        tokio::select! {
+            _ = self.closing.wait_for(|closing| *closing) => None,
+            _ = async {
+                tokio::time::sleep(CHANGES_EVERY).await;
+                let _ = tokio::time::timeout(max, self.changed.changed()).await;
+            } => Some(()),
+        }
+    }
 }
 
 /// The right to have one request running from a queue. Dropping it, on any
@@ -296,7 +354,13 @@ impl Drop for WaitGuard {
 
 impl Queues {
     pub fn new(cfg: QueueConfig) -> Arc<Queues> {
-        Arc::new(Queues { cfg, inner: Mutex::new(Inner::default()), epoch: Instant::now() })
+        Arc::new(Queues {
+            cfg,
+            inner: Mutex::default(),
+            epoch: Instant::now(),
+            changed: watch::Sender::new(()),
+            closing: watch::Sender::new(false),
+        })
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
@@ -317,9 +381,11 @@ impl Queues {
         Some(*id)
     }
 
-    /// Dispatches whatever `pick` allows. Returns the slots whose waiter was
-    /// already gone, for the caller to drop once the lock is released.
+    /// Every change to a queue ends here. Dispatches whatever `pick` allows.
+    /// Returns the slots whose waiter was already gone, for the caller to drop
+    /// once the lock is released.
     fn schedule(self: &Arc<Self>, inner: &mut Inner, id: QueueId) -> Vec<Slot> {
+        self.changed.send_replace(());
         let mut undelivered = Vec::new();
         let now = self.now_ms();
         while let Some(b) = inner.queues.get_mut(&id) {
@@ -450,7 +516,31 @@ impl Queues {
     /// Empty for a queue no request has used yet.
     pub fn load(&self, id: QueueId) -> QueueLoad {
         let now = self.now_ms();
-        self.lock().queues.get_mut(&id).map(|q| q.load(&self.cfg, now)).unwrap_or_default()
+        let mut inner = self.lock();
+        let Inner { queues, colours, .. } = &mut *inner;
+        let Some(mut load) = queues.get_mut(&id).map(|q| q.load(&self.cfg, now)) else { return QueueLoad::default() };
+        let busy = |route: &str| {
+            queues
+                .iter()
+                .filter(|(q, _)| q.backend_id == id.backend_id)
+                .any(|(_, q)| q.active.iter().any(|a| a.route == route) || q.waiting.iter().any(|w| w.route == route))
+        };
+        let colours = colours.entry(id.backend_id).or_default();
+        for route in load.running.iter().map(|r| &r.route).chain(load.waiting.iter().map(|g| &g.route)) {
+            if let Some(colour) = colours.get(route, now, busy) {
+                load.colours.insert(route.clone(), colour);
+            }
+        }
+        load
+    }
+
+    pub fn changes(&self) -> Changes {
+        Changes { changed: self.changed.subscribe(), closing: self.closing.subscribe() }
+    }
+
+    /// Ends all `Changes`: a page that follows them would hold up a shutdown.
+    pub fn close_changes(&self) {
+        self.closing.send_replace(true);
     }
 }
 
@@ -724,11 +814,12 @@ mod tests {
             count,
             longest: Duration::from_secs(secs),
         };
-        assert_eq!(load.waiting, [group("b", 8, 2, 3), group("a", 9, 1, 1)]);
+        assert_eq!(load.waiting, [group("a", 9, 1, 1), group("b", 8, 2, 3)], "the series goes on first");
         assert_eq!(load.next_switch, Some(("b".into(), Duration::from_secs(7))));
 
         tokio::time::sleep(Duration::from_secs(8)).await;
         assert_eq!(q.load(Q).next_switch, Some(("b".into(), Duration::ZERO)), "a running request is not cut off");
+        assert_eq!(q.load(Q).waiting[0].route, "b", "its turn has come");
         assert_eq!(q.load(Q).switch_count, 0);
         drop(held);
         let _b = waiting.remove(0).await.unwrap().unwrap();
@@ -758,6 +849,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_route_keeps_its_colour_until_another_needs_it() {
+        let q = queues(|_| {});
+        let run = async |route: &str| q.acquire(Q, limit(100), 1, route, 0, false).await.unwrap();
+        let first = run("m0").await;
+        let colour = q.load(Q).colours["m0"];
+        drop(first);
+        drop(run("m1").await);
+        let again = run("m0").await;
+        assert_eq!(q.load(Q).colours["m0"], colour);
+        drop(again);
+
+        let mut colours = Colours::default();
+        let got: Vec<_> = (0..=COLOURS).map(|i| colours.get(&format!("m{i}"), i as u64, |_| true)).collect();
+        assert_eq!(got[..COLOURS], (0..COLOURS).map(Some).collect::<Vec<_>>());
+        assert_eq!(got[COLOURS], None, "all are busy");
+        assert_eq!(colours.get("m8", 9, |r| r == "m0"), Some(1), "the idle one shown longest ago gives way");
+        assert_eq!(colours.get("m0", 10, |_| true), Some(0));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn changes_are_reported_until_the_end() {
+        let q = queues(|_| {});
+        let max = Duration::from_secs(10);
+        let mut changes = q.changes();
+        let began = Instant::now();
+        assert!(changes.next(max).await.is_some());
+        assert!(began.elapsed() >= max, "nothing happened");
+
+        let slot = q.acquire(Q, limit(1), 1, "a", 0, false).await.unwrap();
+        let began = Instant::now();
+        assert!(changes.next(max).await.is_some());
+        assert!(began.elapsed() < Duration::from_secs(1), "a new request is a change");
+        drop(slot);
+        let began = Instant::now();
+        assert!(changes.next(max).await.is_some());
+        assert!(began.elapsed() < Duration::from_secs(1), "a free slot is a change");
+        q.close_changes();
+        assert!(changes.next(max).await.is_none());
+    }
+
+    #[tokio::test]
     async fn priority_goes_next_but_cuts_nothing_off() {
         let q = queues(|_| {});
         let held = q.acquire(Q, limit(1), 1, "a", 0, false).await.unwrap();
@@ -769,7 +901,7 @@ mod tests {
         }
         let load = q.load(Q);
         assert_eq!((load.running.len(), load.running[0].route.as_str()), (1, "a"));
-        assert_eq!(load.waiting.iter().map(|g| g.priority).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(load.waiting.iter().map(|g| g.priority).collect::<Vec<_>>(), [true, false]);
         assert_eq!(load.next_switch, Some(("b".into(), Duration::ZERO)));
         drop(held);
         let b = waiting.pop().unwrap().await.unwrap().unwrap();

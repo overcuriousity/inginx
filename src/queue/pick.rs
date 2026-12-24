@@ -110,6 +110,38 @@ impl Snapshot<'_> {
         (!ahead.is_empty() && ahead.len() < self.waiting.len()).then_some(ahead)
     }
 
+    /// The next `n` requests in the order they would run if no other came and
+    /// each took no time.
+    pub fn order(&self, n: usize) -> Vec<u64> {
+        let mut waiting = self.waiting.to_vec();
+        let mut series = self.series.map(|(route, began)| (route.to_string(), began));
+        let mut served = self.served.to_vec();
+        let mut occupied = self.occupied;
+        let mut order = Vec::new();
+        while order.len() < n {
+            let next = pick(&Snapshot {
+                waiting: &waiting,
+                series: series.as_ref().map(|(route, began)| (route.as_str(), *began)),
+                served: &served,
+                running: 0,
+                occupied,
+                ..*self
+            });
+            let Some(i) = next.and_then(|(seq, _)| waiting.iter().position(|w| w.seq == seq)) else { break };
+            let w = waiting.remove(i);
+            order.push(w.seq);
+            if occupied.key_id != w.key_id {
+                occupied = Occupied { key_id: w.key_id, ms: 0 };
+            }
+            if series.as_ref().is_none_or(|(route, _)| *route != w.route) {
+                served.retain(|r| *r != w.route);
+                served.push(w.route.clone());
+                series = Some((w.route, self.now_ms));
+            }
+        }
+        order
+    }
+
     /// The route that ends the current series next, and when at the latest.
     pub fn next_switch(&self) -> Option<(String, u64)> {
         if let Some(ahead) = self.ahead() {
@@ -368,5 +400,31 @@ mod tests {
         assert_eq!(s.next_switch(), Some(("C".into(), 20_000)));
         s.waiting = vec![w(1, 1, "A", 0)];
         assert_eq!(s.next_switch(), None);
+    }
+
+    #[test]
+    fn the_order_follows_the_rules() {
+        let mut waiting = vec![w(1, 1, "a", 0), w(2, 1, "b", 0), w(3, 1, "a", 0), first(4, 1, "c", 5)];
+        let usage_ms = HashMap::new();
+        let served = ["a".to_string()];
+        let order = |waiting: &[Waiting], n| {
+            Snapshot {
+                waiting,
+                series: Some(("a", 0)),
+                served: &served,
+                running: 1,
+                limit: 1,
+                usage_ms: &usage_ms,
+                occupied: Occupied::default(),
+                now_ms: 10,
+                deadline_ms: 1_000,
+                key_turn_ms: 1_000,
+            }
+            .order(n)
+        };
+        assert_eq!(order(&waiting, 9), [4, 2, 1, 3], "priority ends the series of a, so b has its turn");
+        assert_eq!(order(&waiting, 2), [4, 2]);
+        waiting.pop();
+        assert_eq!(order(&waiting, 9), [1, 3, 2]);
     }
 }

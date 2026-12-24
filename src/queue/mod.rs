@@ -9,4 +9,6 @@ mod runtime;
 pub use ledger::Ledger;
 pub use pick::{pick, Occupied, Reason, Snapshot, Waiting};
 pub use rules::{BackendQueues, ModelQueue, QueueRules, SideQueue};
-pub use runtime::{QueueConfig, QueueId, QueueLoad, QueueRefusal, Queues, Running, Slot, Switch, WaitingGroup};
+pub use runtime::{
+    Changes, QueueConfig, QueueId, QueueLoad, QueueRefusal, Queues, Running, Slot, Switch, WaitingGroup, COLOURS,
+};

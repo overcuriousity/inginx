@@ -1,7 +1,7 @@
 use anyhow::Result;
-use inginx::{admin, config, db, logstore, proxy, ratelimit, registry, tunnel};
+use inginx::{admin, config, db, logstore, proxy, queue, ratelimit, registry, tunnel};
 
-async fn shutdown_signal() {
+async fn shutdown_signal(queues: std::sync::Arc<queue::Queues>) {
     let ctrl_c = async {
         tokio::signal::ctrl_c().await.ok();
     };
@@ -24,6 +24,7 @@ async fn shutdown_signal() {
         _ = terminate => {},
     }
     tracing::info!("shutting down");
+    queues.close_changes();
 }
 
 #[tokio::main]
@@ -73,7 +74,7 @@ async fn main() -> Result<()> {
             cfg.api_auth_max_failures,
             std::time::Duration::from_secs(cfg.api_auth_lockout_secs),
         )),
-        queues: inginx::queue::Queues::new(cfg.queue_config()),
+        queues: queue::Queues::new(cfg.queue_config()),
         gpu: Default::default(),
         tunnels: tunnels.clone(),
     };
@@ -98,6 +99,7 @@ async fn main() -> Result<()> {
         );
     }
 
+    let queues = state.queues.clone();
     let public = proxy::router(state.clone());
     let admin_app = admin::router(state);
 
@@ -113,10 +115,10 @@ async fn main() -> Result<()> {
             // throttle knows who to lock out.
             let public_srv =
                 axum::serve(public_listener, public.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                    .with_graceful_shutdown(shutdown_signal());
+                    .with_graceful_shutdown(shutdown_signal(queues.clone()));
             let admin_srv =
                 axum::serve(admin_listener, admin_app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                    .with_graceful_shutdown(shutdown_signal());
+                    .with_graceful_shutdown(shutdown_signal(queues.clone()));
             let (a, b) = tokio::join!(public_srv, admin_srv);
             a?;
             b?;
@@ -125,7 +127,7 @@ async fn main() -> Result<()> {
             let app = public.merge(admin_app);
             let listener = tokio::net::TcpListener::bind(cfg.listen).await?;
             axum::serve(listener, app.into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .with_graceful_shutdown(shutdown_signal())
+                .with_graceful_shutdown(shutdown_signal(queues.clone()))
                 .await?;
         }
     }

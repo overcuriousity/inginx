@@ -1,14 +1,16 @@
 use crate::catalog::Catalog;
 use crate::db::Db;
 use crate::proxy::AppState;
-use crate::queue::{BackendQueues, QueueId, Reason};
+use crate::queue::{BackendQueues, QueueId, QueueLoad, Reason, COLOURS};
 use anyhow::Result;
+use axum::response::sse::{Event, Sse};
 use axum::{
     extract::{Path, Request, State},
     http::{header, HeaderValue, StatusCode},
     middleware::Next,
     response::{Html, IntoResponse, Response},
 };
+use futures_util::stream::{self, StreamExt};
 use maud::{html, Html as Markup, DOCTYPE};
 use std::collections::BTreeSet;
 use std::time::Duration;
@@ -508,16 +510,59 @@ fn route_name(route: &str) -> &str {
     }
 }
 
-/// What a backend's queues are doing. app.js polls it while the tab is
-/// visible. Empty for a backend without a queue.
+/// Requests drawn one by one in a queue's bar; the rest are a number.
+const BLOCKS: usize = 40;
+
+/// The CSS class for a route's colour.
+fn route_colour(load: &QueueLoad, route: &str) -> &'static str {
+    const CLASSES: [&str; COLOURS] = ["q-1", "q-2", "q-3", "q-4", "q-5", "q-6", "q-7", "q-8"];
+    load.colours.get(route).map_or("", |i| CLASSES[*i])
+}
+
+/// A queue as a row of blocks, one per request: the slots, then who waits, in
+/// the order they are expected to run.
+fn queue_bar(load: &QueueLoad, limit: usize, key: impl Fn(i64) -> String) -> Markup {
+    let waiting: usize = load.waiting.iter().map(|g| g.count).sum();
+    let free = limit.min(BLOCKS).saturating_sub(load.running.len());
+    let blocks = load.waiting.iter().flat_map(|g| std::iter::repeat_n(g, g.count)).take(BLOCKS);
+    html! {
+        div class="queue-bar" role="img" aria-label=(format!("{} running, {waiting} waiting", load.running.len())) {
+            div class="queue-slots" {
+                @for r in load.running.iter().take(BLOCKS) {
+                    span class=(format!("queue-block running {}", route_colour(load, &r.route)))
+                        title=(format!("{} · {} · running", route_name(&r.route), key(r.key_id))) {}
+                }
+                @for _ in 0..free { span class="queue-block" title="Free slot" {} }
+            }
+            @if waiting > 0 {
+                div class="queue-line" {
+                    @for g in blocks {
+                        span class=(format!("queue-block waiting {}", route_colour(load, &g.route)))
+                            title=(format!("{} · {} · waiting{}", route_name(&g.route), key(g.key_id),
+                                if g.priority { ", priority" } else { "" })) {}
+                    }
+                    @if waiting > BLOCKS { span class="queue-more" { "+" (waiting - BLOCKS) } }
+                }
+            }
+        }
+    }
+}
+
+/// A duration that app.js keeps counting.
+fn timer(d: Duration, down: bool) -> Markup {
+    html! { span data-timer=(d.as_millis()) data-timer-down[down] { (fmt_wait(d)) } }
+}
+
+/// What a backend's queues are doing. app.js fetches it again when `live`
+/// reports a change. Empty for a backend without a queue.
 pub(crate) fn queues_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> Markup {
     let queues = catalog.queues(backend_id);
     if !queues.in_use() {
         return html! {};
     }
-    let key = |id: i64| catalog.key_name(id).unwrap_or("revoked key");
+    let key = |id: i64| catalog.key_name(id).unwrap_or("revoked key").to_string();
     html! {
-        div data-poll hx-get=(format!("/admin/backends/{backend_id}/queues"))
+        div data-queues hx-get=(format!("/admin/backends/{backend_id}/queues"))
             hx-trigger="poll" hx-target="this" hx-swap="outerHTML" hx-request=r#"{"timeout":10000}"# {
             @for (queue_id, name, rules) in queues.all().filter(|q| q.2.max_concurrent.is_some()) {
                 @let load = st.queues.load(QueueId { backend_id, queue_id });
@@ -528,27 +573,34 @@ pub(crate) fn queues_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> 
                     @if let Some((route, left)) = &load.next_switch {
                         " · Next switch to " span class="mono" { (route_name(route)) }
                         @if left.is_zero() { " when the running request ends" }
-                        @else { " in " (fmt_wait(*left)) " at the latest" }
+                        @else { " in " (timer(*left, true)) " at the latest" }
                     }
                 }
+                (queue_bar(&load, rules.max_concurrent.unwrap_or_default() as usize, key))
                 @if !load.running.is_empty() || !load.waiting.is_empty() {
                     table class="grid" {
                         thead { tr { th { "Route" } th { "Key" } th { "State" } th class="num" { "For" } } }
                         tbody {
                             @for r in &load.running {
                                 tr {
-                                    td class="mono" { (route_name(&r.route)) }
+                                    td class="mono" {
+                                        span class=(format!("queue-swatch running {}", route_colour(&load, &r.route))) {}
+                                        (route_name(&r.route))
+                                    }
                                     td { (key(r.key_id)) }
                                     td { "running" }
-                                    td class="num" { (fmt_wait(r.elapsed)) }
+                                    td class="num" { (timer(r.elapsed, false)) }
                                 }
                             }
                             @for g in &load.waiting {
                                 tr {
-                                    td class="mono" { (route_name(&g.route)) }
+                                    td class="mono" {
+                                        span class=(format!("queue-swatch waiting {}", route_colour(&load, &g.route))) {}
+                                        (route_name(&g.route))
+                                    }
                                     td { (key(g.key_id)) }
                                     td { (g.count) " waiting" @if g.priority { ", priority" } }
-                                    td class="num" { (fmt_wait(g.longest)) }
+                                    td class="num" { (timer(g.longest, false)) }
                                 }
                             }
                         }
@@ -594,8 +646,20 @@ pub async fn queues_part(State(st): State<AppState>, Path(id): Path<i64>) -> Res
     }
 }
 
-/// The open WebSocket connections. Polled like `queues_load`, so the element
-/// is there even when there are none.
+/// An event whenever a queue changed, and every ten seconds as a sign of life.
+/// The events say only that; the page fetches what it shows.
+pub async fn live(State(st): State<AppState>) -> Response {
+    let event = || Ok::<_, std::convert::Infallible>(Event::default().event("queues").data("changed"));
+    let first = stream::once(async move { event() });
+    let changes = stream::unfold(st.queues.changes(), move |mut changes| async move {
+        changes.next(Duration::from_secs(10)).await.map(|()| (event(), changes))
+    });
+    // nginx buffers a response unless told otherwise.
+    ([("x-accel-buffering", "no")], Sse::new(first.chain(changes))).into_response()
+}
+
+/// The open WebSocket connections. app.js polls it while the tab is visible,
+/// so the element is there even when there are none.
 pub(crate) fn connections(st: &AppState, catalog: &Catalog, backends: &[crate::registry::Backend]) -> Markup {
     let backend = |id| backends.iter().find(|b| b.id == id).map_or("—", |b| b.name.as_str());
     let open = st.tunnels.open();

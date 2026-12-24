@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/tools", get(tools::tools_page))
         .route("/admin/tools/{name}", get(tools::tool_detail))
         .route("/admin", get(dashboard::dashboard))
+        .route("/admin/live", get(pages::live))
         .route("/admin/connections", get(pages::connections_part))
         .route("/admin/api/stats", get(dashboard::stats_api))
         .route("/admin/settings", get(dashboard::settings_page))
@@ -696,10 +697,36 @@ mod tests {
         let url = format!("/admin/backends/{b}/queues");
         let (_, part) = get_page(&app, &url, &cookie).await;
         assert!(part.contains("1 waiting") && part.contains("Next switch to"), "{part}");
+        assert!(part.contains(r#"aria-label="1 running, 1 waiting""#), "{part}");
+        assert!(part.contains("queue-block running q-1") && part.contains("queue-block waiting q-2"), "{part}");
         drop(slot);
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let (_, part) = get_page(&app, &url, &cookie).await;
         assert!(part.contains("1 switch since") && part.contains("no request left"), "{part}");
+    }
+
+    #[tokio::test]
+    async fn queue_changes_are_pushed_until_shutdown() {
+        let (st, app, cookie) = logged_in().await;
+        let req = |cookie: &str| {
+            let req = axum::http::Request::builder().uri("/admin/live").header("cookie", cookie);
+            app.clone().oneshot(req.body(axum::body::Body::empty()).unwrap())
+        };
+        assert_eq!(req("").await.unwrap().status(), StatusCode::SEE_OTHER);
+        let r = req(&cookie).await.unwrap();
+        assert_eq!(r.headers()[header::CONTENT_TYPE], "text/event-stream");
+        assert_eq!(r.headers()["x-accel-buffering"], "no");
+        let mut body = r.into_body().into_data_stream();
+        let mut next = async || {
+            let got = tokio::time::timeout(std::time::Duration::from_secs(2), futures_util::StreamExt::next(&mut body));
+            got.await.expect("in time").map(|chunk| String::from_utf8(chunk.unwrap().to_vec()).unwrap())
+        };
+        let event = Some("event: queues\ndata: changed\n\n".to_string());
+        assert_eq!(next().await, event, "at once, so the page knows events get through");
+        let _slot = st.queues.acquire(main(1), QueueRules::limit(1), 1, "m", 0, false).await.unwrap();
+        assert_eq!(next().await, event);
+        st.queues.close_changes();
+        assert_eq!(next().await, None);
     }
 
     #[tokio::test]

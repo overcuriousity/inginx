@@ -61,7 +61,11 @@
   --viz-series-1: #2a78d6;
   --viz-series-2: #1baf7a;
   --viz-series-3: #eda100;
+  --viz-series-4: #008300;
+  --viz-series-5: #4a3aa7;
   --viz-series-6: #e34948;
+  --viz-series-7: #e87ba4;
+  --viz-series-8: #eb6834;
 
   color-scheme: light;
 }
@@ -102,7 +106,11 @@
     --viz-series-1: #3987e5;
     --viz-series-2: #199e70;
     --viz-series-3: #c98500;
+    --viz-series-4: #008300;
+    --viz-series-5: #9085e9;
     --viz-series-6: #e66767;
+    --viz-series-7: #d55181;
+    --viz-series-8: #d95926;
 
     color-scheme: dark;
   }
@@ -137,7 +145,11 @@
     --viz-series-1: #3987e5;
     --viz-series-2: #199e70;
     --viz-series-3: #c98500;
+    --viz-series-4: #008300;
+    --viz-series-5: #9085e9;
     --viz-series-6: #e66767;
+    --viz-series-7: #d55181;
+    --viz-series-8: #d95926;
 
     color-scheme: dark;
 }

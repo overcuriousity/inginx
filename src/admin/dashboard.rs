@@ -233,7 +233,10 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
         (range_picker("/admin", r))
         (measures(&totals, &rates, Some(health_measure)))
         @for b in backends.iter().filter(|b| catalog.queues(b.id).in_use()) {
-            div { strong { (b.name) } " " (super::pages::queues_load(&st, b.id, &catalog)) }
+            div class="card" {
+                h3 { a href="/admin/backends" { (b.name) } }
+                (super::pages::queues_load(&st, b.id, &catalog))
+            }
         }
         (super::pages::connections(&st, &catalog, &backends))
         (charts(&format!("/admin/api/stats?range={}", r.key), r.bucket_secs))

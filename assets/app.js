@@ -199,6 +199,83 @@
   });
 })();
 
+// The queues. The server says when one changed, and the page fetches that part
+// again. While no word comes, because a proxy holds the events back or inginx
+// restarts, it asks every two seconds.
+(function () {
+  if (!document.querySelector('[data-queues]')) return;
+  var source = null;
+  var heard = -Infinity;
+  var asked = 0;
+  var stale = false;
+  var started = new WeakMap();
+
+  function refresh() {
+    if (!window.htmx || document.hidden) return;
+    stale = false;
+    var sel = window.getSelection();
+    Array.prototype.forEach.call(document.querySelectorAll('[data-queues]'), function (part) {
+      if (part.classList.contains('htmx-request') || (sel && !sel.isCollapsed && part.contains(sel.anchorNode))) {
+        stale = true;
+        return;
+      }
+      window.htmx.trigger(part, 'poll');
+    });
+    asked = performance.now();
+  }
+
+  function listen() {
+    if (source && source.readyState !== EventSource.CLOSED) return;
+    source = new EventSource('/admin/live');
+    source.addEventListener('queues', function () {
+      heard = performance.now();
+      refresh();
+    });
+  }
+
+  function text(ms) {
+    var s = Math.floor(ms / 1000);
+    return s < 60 ? s + ' s' : Math.floor(s / 60) + ' min ' + (s % 60) + ' s';
+  }
+
+  function count() {
+    var now = performance.now();
+    Array.prototype.forEach.call(document.querySelectorAll('[data-timer]'), function (el) {
+      if (!started.has(el)) started.set(el, now);
+      var passed = now - started.get(el);
+      var ms = Number(el.getAttribute('data-timer'));
+      var down = el.hasAttribute('data-timer-down');
+      if (down && passed >= ms) stale = true;
+      var next = text(down ? Math.max(0, ms - passed) : ms + passed);
+      if (el.textContent !== next) el.textContent = next;
+    });
+  }
+
+  function follow() {
+    if (document.hidden) {
+      if (source) source.close();
+      return;
+    }
+    listen();
+    count();
+  }
+
+  document.addEventListener('visibilitychange', follow);
+  document.body.addEventListener('htmx:afterSwap', count);
+  setInterval(function () {
+    if (document.hidden) return;
+    count();
+    var now = performance.now();
+    if (now - heard > 15000 && now - asked >= 2000) {
+      listen();
+      refresh();
+    } else if (stale) {
+      refresh();
+    }
+  }, 250);
+  follow();
+})();
+
 // Sortable tables. A `data-sortable` table's `th[data-sort-by]` become
 // buttons; number columns sort by the cells' `data-sort`, and cells without
 // one stay last either way. The choice survives an htmx swap of the table.
