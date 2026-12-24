@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.7] - 2026-12-24
+
 ### Added
 - A model can have priority (*Backends* → *Routes and queues* → *Order*). Its requests go before all others waiting in the same queue, but the running request is finished first. The queue view marks them, and a switch they cause has the reason "priority". Without the setting nothing changes.
 
