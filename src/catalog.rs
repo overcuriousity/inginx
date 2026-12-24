@@ -5,8 +5,8 @@
 //! a request never waits on SQLite and a revoked key never works again.
 
 use crate::keys::ApiKey;
-use crate::queue::Rules;
-use crate::registry::{backend_from_row, load_queue_rules, model_from_row, Backend, Model, BACKEND_COLS, MODEL_COLS};
+use crate::queue::BackendQueues;
+use crate::registry::{backend_from_row, load_queues, model_from_row, Backend, Model, BACKEND_COLS, MODEL_COLS};
 use crate::routes::{load_maps, match_rows, RouteRow};
 use anyhow::Result;
 use rusqlite::Connection;
@@ -31,8 +31,8 @@ pub struct Catalog {
     ambiguous_paths: HashSet<i64>,
     default_backend: Option<Backend>,
     grants: HashMap<i64, HashSet<i64>>,
-    /// Queue settings by backend id.
-    queue_rules: HashMap<i64, Arc<Rules>>,
+    /// By backend id.
+    queues: HashMap<i64, Arc<BackendQueues>>,
     /// Rows of every route mapping, by mapping id.
     route_maps: HashMap<i64, Vec<RouteRow>>,
 }
@@ -88,7 +88,7 @@ impl Catalog {
             cat.grants.entry(k).or_default().insert(m);
         }
 
-        cat.queue_rules = load_queue_rules(c)?.into_iter().map(|(id, r)| (id, Arc::new(r))).collect();
+        cat.queues = load_queues(c)?.into_iter().map(|(id, q)| (id, Arc::new(q))).collect();
         cat.route_maps = load_maps(c)?.into_iter().map(|m| (m.id, m.rows)).collect();
         Ok(cat)
     }
@@ -98,8 +98,8 @@ impl Catalog {
         self.keys.values().find(|k| k.key.id == id).map(|k| k.key.name.as_str())
     }
 
-    pub fn queue_rules(&self, backend_id: i64) -> Arc<Rules> {
-        self.queue_rules.get(&backend_id).cloned().unwrap_or_default()
+    pub fn queues(&self, backend_id: i64) -> Arc<BackendQueues> {
+        self.queues.get(&backend_id).cloned().unwrap_or_default()
     }
 
     pub fn authenticate(&self, key_hash: &str, now: i64) -> Option<ApiKey> {

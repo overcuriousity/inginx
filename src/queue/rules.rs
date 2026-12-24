@@ -1,92 +1,99 @@
-//! What a backend can run at once and keep loaded, as the operator set it.
+//! The queues of a backend, as the operator set them up.
 
 use std::collections::HashMap;
 
-/// Queue settings of one model on a backend.
+/// Settings of one queue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct ModelRule {
-    /// Share of the backend's capacity the model takes, in the operator's own
-    /// unit. `Some(0)`: takes none, for example a model on the CPU. `None`:
-    /// unknown, so it takes everything.
-    pub cost: Option<u32>,
-    /// Requests of this model at once. `None`: no limit of its own.
+pub struct QueueRules {
+    /// Requests at once. `None`: unlimited, nothing waits.
     pub max_concurrent: Option<u32>,
-}
-
-/// Long enough for a client that sends its next request when it has the last
-/// answer; short beside the time it takes to load a model.
-pub const DEFAULT_LINGER_MS: u32 = 500;
-
-/// Queue settings of a backend. The default sets nothing: no queue.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Rules {
-    /// Requests at once, not counting models that cost nothing. `None`: no
-    /// queue for them, whatever `capacity` says.
-    pub max_concurrent: Option<u32>,
-    /// What the models it keeps loaded may cost together. `None`: it holds one
-    /// model at a time.
-    pub capacity: Option<u32>,
-    /// How long a request for a model that is not loaded waits before it
-    /// forces a switch, in seconds. `None`: `QueueConfig::switch_deadline`.
+    /// How long a request may wait for another route's series, in seconds.
+    /// `None`: `QueueConfig::switch_deadline`.
     pub switch_secs: Option<u32>,
-    /// How long the backend stays idle for another request to its loaded
-    /// models before it loads one that pushes them out. `None`:
-    /// `DEFAULT_LINGER_MS`.
-    pub linger_ms: Option<u32>,
-    /// By the backend's model name.
-    pub models: HashMap<String, ModelRule>,
+    /// How long one key may occupy the queue while another waits, in seconds.
+    /// `None`: `QueueConfig::key_turn`.
+    pub key_turn_secs: Option<u32>,
 }
 
-impl Rules {
-    /// Only a limit on requests, one model at a time.
-    pub fn limit_only(max_concurrent: u32) -> Rules {
-        Rules { max_concurrent: Some(max_concurrent), ..Rules::default() }
+impl QueueRules {
+    pub fn limit(max_concurrent: u32) -> QueueRules {
+        QueueRules { max_concurrent: Some(max_concurrent), ..QueueRules::default() }
+    }
+}
+
+/// A queue that runs beside the backend's main queue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideQueue {
+    pub id: i64,
+    pub name: String,
+    pub rules: QueueRules,
+}
+
+/// Where the requests of one model wait.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelQueue {
+    /// `None`: the main queue.
+    pub queue_id: Option<i64>,
+    /// The model whose route this one shares, for a second name of the same
+    /// model. Its queue counts, not `queue_id`.
+    pub same_as: Option<String>,
+}
+
+/// All queues of a backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BackendQueues {
+    pub main: QueueRules,
+    pub side: Vec<SideQueue>,
+    /// By the backend's model name.
+    pub models: HashMap<String, ModelQueue>,
+}
+
+impl BackendQueues {
+    /// Requests with the same route form one series.
+    pub fn route<'a>(&'a self, model: &'a str) -> &'a str {
+        self.models.get(model).and_then(|m| m.same_as.as_deref()).unwrap_or(model)
     }
 
-    fn model(&self, model: &str) -> ModelRule {
-        self.models.get(model).copied().unwrap_or_default()
+    /// The queue for requests to `route`: its id, 0 for the main queue, and its
+    /// settings.
+    pub fn queue_for(&self, route: &str) -> (i64, QueueRules) {
+        self.models
+            .get(route)
+            .and_then(|m| m.queue_id)
+            .and_then(|id| self.side.iter().find(|q| q.id == id))
+            .map_or((0, self.main), |q| (q.id, q.rules))
     }
 
-    /// Whether any request passes through the queue.
+    /// Every queue: its id, its name (`None` for the main queue) and settings.
+    pub fn all(&self) -> impl Iterator<Item = (i64, Option<&str>, QueueRules)> {
+        std::iter::once((0, None, self.main)).chain(self.side.iter().map(|q| (q.id, Some(q.name.as_str()), q.rules)))
+    }
+
+    /// Whether any request can wait.
     pub fn in_use(&self) -> bool {
-        self.max_concurrent.is_some() || self.models.values().any(|m| m.max_concurrent.is_some())
+        self.main.max_concurrent.is_some() || !self.side.is_empty()
     }
+}
 
-    /// Whether requests for `model` pass through the queue.
-    pub fn applies_to(&self, model: &str) -> bool {
-        self.max_concurrent.is_some() || self.model(model).max_concurrent.is_some()
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    /// Whether the operator marked `model` as taking none of the backend's
-    /// capacity.
-    pub fn is_auxiliary(&self, model: &str) -> bool {
-        self.model(model).cost == Some(0)
-    }
-
-    pub(super) fn limit(&self) -> usize {
-        self.max_concurrent.map_or(usize::MAX, |n| n.max(1) as usize)
-    }
-
-    pub(super) fn model_limit(&self, model: &str) -> usize {
-        self.model(model).max_concurrent.map_or(usize::MAX, |n| n.max(1) as usize)
-    }
-
-    pub(super) fn linger_ms(&self) -> u64 {
-        self.linger_ms.unwrap_or(DEFAULT_LINGER_MS).into()
-    }
-
-    pub(super) fn capacity(&self) -> u64 {
-        u64::from(self.capacity.unwrap_or(1).max(1))
-    }
-
-    /// The model's cost on the scale of `capacity`. One that costs more than
-    /// everything still gets to run, alone.
-    pub(super) fn cost(&self, model: &str) -> u64 {
-        match self.model(model).cost {
-            Some(0) => 0,
-            // Nothing holds these requests back.
-            _ if self.max_concurrent.is_none() => 0,
-            cost => cost.map_or(u64::MAX, u64::from).min(self.capacity()),
-        }
+    #[test]
+    fn a_second_name_shares_route_and_queue() {
+        let side = SideQueue { id: 7, name: "small".into(), rules: QueueRules::limit(2) };
+        let q = BackendQueues {
+            main: QueueRules::limit(1),
+            side: vec![side],
+            models: [
+                ("m".to_string(), ModelQueue { queue_id: Some(7), same_as: None }),
+                ("m:short".to_string(), ModelQueue { queue_id: None, same_as: Some("m".into()) }),
+            ]
+            .into(),
+        };
+        assert_eq!(q.route("m:short"), "m");
+        assert_eq!(q.queue_for(q.route("m:short")), (7, QueueRules::limit(2)));
+        assert_eq!(q.route("other"), "other");
+        assert_eq!(q.queue_for("other"), (0, QueueRules::limit(1)));
     }
 }

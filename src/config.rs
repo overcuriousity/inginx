@@ -67,16 +67,18 @@ pub struct Config {
     /// per pass — llama-swap answers it from its config without loading a
     /// model. 0 disables it; the Sync button works either way.
     pub model_sync_interval_secs: u64,
-    /// How long a model's oldest queued request may wait before the queue
-    /// switches to it, and how long any queued request may wait before its
-    /// age beats the fairness order.
+    /// How long a queued request may wait for another route's series before
+    /// the queue switches, unless the queue has its own time.
     pub queue_switch_deadline_secs: u64,
     /// Longest a request may wait in a queue before it gets 503. 0: no cap;
     /// clients time out on their own.
     pub queue_max_wait_secs: u64,
     /// How far back a key's compute time counts for fairness.
     pub queue_fairness_window_secs: u64,
-    /// Requests that may wait per backend before new ones get 429.
+    /// How long one key may occupy a queue while another waits, unless the
+    /// queue has its own time.
+    pub queue_key_turn_secs: u64,
+    /// Requests that may wait per queue before new ones get 429.
     pub queue_max_waiting: usize,
     /// Request bodies held by waiting requests, across all backends.
     pub queue_max_waiting_bytes: usize,
@@ -103,6 +105,7 @@ impl Default for Config {
             queue_switch_deadline_secs: 30,
             queue_max_wait_secs: 0,
             queue_fairness_window_secs: 300,
+            queue_key_turn_secs: 60,
             queue_max_waiting: 256,
             queue_max_waiting_bytes: 1024 * 1024 * 1024,
         }
@@ -115,6 +118,7 @@ impl Config {
             switch_deadline: std::time::Duration::from_secs(self.queue_switch_deadline_secs),
             max_wait: (self.queue_max_wait_secs > 0).then(|| std::time::Duration::from_secs(self.queue_max_wait_secs)),
             fairness_window: std::time::Duration::from_secs(self.queue_fairness_window_secs),
+            key_turn: std::time::Duration::from_secs(self.queue_key_turn_secs),
             max_waiting: self.queue_max_waiting,
             max_waiting_bytes: self.queue_max_waiting_bytes,
         }

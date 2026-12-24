@@ -231,8 +231,8 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
     let body = html! {
         (range_picker("/admin", r))
         (measures(&totals, &rates, Some(health_measure)))
-        @for b in backends.iter().filter(|b| catalog.queue_rules(b.id).in_use()) {
-            div { strong { (b.name) } " " (super::pages::queue_load(&st, b.id, &catalog)) }
+        @for b in backends.iter().filter(|b| catalog.queues(b.id).in_use()) {
+            div { strong { (b.name) } " " (super::pages::queues_load(&st, b.id, &catalog)) }
         }
         (charts(&format!("/admin/api/stats?range={}", r.key), r.bucket_secs))
         (breakdown_table("Top models", &top_models, None, &rates, usage::By::Model))

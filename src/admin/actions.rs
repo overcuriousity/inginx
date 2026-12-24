@@ -131,10 +131,8 @@ pub async fn rotate_key(State(st): State<AppState>, Path(id): Path<i64>) -> Resp
 // ---------------------------------------------------------------------------
 
 use super::pages::backends_area;
-use crate::queue::{ModelRule, Rules};
+use crate::queue::{BackendQueues, ModelQueue};
 use crate::registry;
-use std::ops::RangeInclusive;
-use std::sync::Arc;
 
 async fn render_backends(st: &AppState, notice: Option<String>) -> Response {
     match backends_area(st, notice).await {
@@ -201,60 +199,99 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
         .join(" ")
 }
 
-/// An optional whole number from a form field; empty clears it.
-fn optional_number(raw: &str, range: RangeInclusive<u32>, name: &str) -> Result<Option<u32>, String> {
+/// An optional whole number from a form field.
+fn optional_number(raw: &str, max: u32, name: &str) -> Result<Option<u32>, String> {
     if raw.is_empty() {
         return Ok(None);
     }
-    raw.parse()
-        .ok()
-        .filter(|n| range.contains(n))
-        .map(Some)
-        .ok_or_else(|| format!("{name} must be an integer from {} to {}, or empty.", range.start(), range.end()))
+    match raw.parse() {
+        Ok(n) if (1..=max).contains(&n) => Ok(Some(n)),
+        _ => Err(format!("{name} must be an integer from 1 to {max}, or empty.")),
+    }
 }
 
-const MAX_COST: u32 = 1_000_000_000;
-
-/// `rules` with the submitted fields changed: `max_concurrent`, `capacity`,
-/// `switch_secs`, `linger_ms`, and `cost.<model>` and `parallel.<model>` by the backend's model name.
-fn changed_rules(mut rules: Rules, fields: &[(String, String)]) -> Result<Rules, String> {
+/// `queues` with the submitted fields changed: `limit.<queue>`,
+/// `switch.<queue>` and `turn.<queue>` by queue id, 0 for the main queue, and
+/// `queue.<model>` and `same.<model>` by the backend's model name.
+fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Result<BackendQueues, String> {
     for (name, raw) in fields {
         let raw = raw.trim();
-        if name == "max_concurrent" {
-            rules.max_concurrent = optional_number(raw, 1..=64, "Concurrency limit")?;
-        } else if name == "capacity" {
-            rules.capacity = optional_number(raw, 1..=MAX_COST, "Capacity")?;
-        } else if name == "switch_secs" {
-            rules.switch_secs = optional_number(raw, 1..=86_400, "Switch after")?;
-        } else if name == "linger_ms" {
-            rules.linger_ms = optional_number(raw, 0..=60_000, "Wait before a swap")?;
-        } else if let Some(model) = name.strip_prefix("cost.") {
-            let cost = optional_number(raw, 0..=MAX_COST, &format!("Cost of {model}"))?;
-            rules.models.entry(model.into()).or_default().cost = cost;
-        } else if let Some(model) = name.strip_prefix("parallel.") {
-            let limit = optional_number(raw, 1..=64, &format!("Limit of {model}"))?;
-            rules.models.entry(model.into()).or_default().max_concurrent = limit;
+        let Some((field, of)) = name.split_once('.') else { continue };
+        match field {
+            "limit" | "switch" | "turn" => {
+                let rules = match of.parse::<i64>() {
+                    Ok(0) => &mut queues.main,
+                    id => match queues.side.iter_mut().find(|q| id == Ok(q.id)) {
+                        Some(q) => &mut q.rules,
+                        None => return Err("This queue does not exist any more.".into()),
+                    },
+                };
+                match field {
+                    "limit" => rules.max_concurrent = optional_number(raw, 64, "Concurrency limit")?,
+                    "switch" => rules.switch_secs = optional_number(raw, 86_400, "Switch after")?,
+                    _ => rules.key_turn_secs = optional_number(raw, 86_400, "Key turn after")?,
+                }
+            }
+            "queue" => {
+                let id = raw.parse().ok().filter(|id| queues.side.iter().any(|q| q.id == *id));
+                if id.is_none() && raw != "0" {
+                    return Err("This queue does not exist any more.".into());
+                }
+                queues.models.entry(of.into()).or_default().queue_id = id;
+            }
+            "same" => {
+                queues.models.entry(of.into()).or_default().same_as = (!raw.is_empty()).then(|| raw.to_string());
+            }
+            _ => {}
         }
     }
-    rules.models.retain(|_, r| *r != ModelRule::default());
-    Ok(rules)
+    if let Some(q) = queues.side.iter().find(|q| q.rules.max_concurrent.is_none()) {
+        return Err(format!("Queue {} needs a concurrency limit.", q.name));
+    }
+    let shares = |model: &str| queues.models.get(model).is_some_and(|m| m.same_as.is_some());
+    if let Some((model, target)) =
+        queues.models.iter().filter_map(|(m, q)| Some((m, q.same_as.as_ref()?))).find(|(_, t)| shares(t))
+    {
+        return Err(format!("{model} cannot share the route of {target}, which has none of its own."));
+    }
+    queues.models.retain(|_, m| *m != ModelQueue::default());
+    Ok(queues)
 }
 
-pub async fn set_queue_rules(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
+/// Lets waiting requests follow changed settings, then shows the backends.
+async fn queues_changed(st: &AppState, backend_id: i64, notice: Option<String>) -> Response {
+    match st.db.catalog() {
+        Ok(cat) => st.queues.set_rules(backend_id, &cat.queues(backend_id)),
+        Err(e) => return err500(e),
+    }
+    render_backends(st, notice).await
+}
+
+pub async fn save_queues(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
     let current = match st.db.catalog() {
-        Ok(cat) => cat.queue_rules(id),
+        Ok(cat) => cat.queues(id),
         Err(e) => return err500(e),
     };
-    let rules = match changed_rules((*current).clone(), &form_fields(&body)) {
-        Ok(r) => r,
+    let queues = match changed_queues((*current).clone(), &form_fields(&body)) {
+        Ok(q) => q,
         Err(e) => return render_backends(&st, Some(e)).await,
     };
-    match registry::set_queue_rules(&st.db, id, rules.clone()).await {
-        Ok(()) => {
-            // Requests already waiting follow the new settings now.
-            st.queues.set_rules(id, Arc::new(rules));
-            render_backends(&st, None).await
-        }
+    match registry::save_queues(&st.db, id, queues).await {
+        Ok(()) => queues_changed(&st, id, None).await,
+        Err(e) => err500(e),
+    }
+}
+
+pub async fn add_queue(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
+    let fields = form_fields(&body);
+    let name = fields.iter().find(|(k, _)| k == "name").map_or("", |(_, v)| v.as_str());
+    let notice = registry::add_queue(&st.db, id, name).await.err().map(|e| format!("Queue not added: {e}."));
+    render_backends(&st, notice).await
+}
+
+pub async fn delete_queue(State(st): State<AppState>, Path((id, queue_id)): Path<(i64, i64)>) -> Response {
+    match registry::delete_queue(&st.db, id, queue_id).await {
+        Ok(()) => queues_changed(&st, id, None).await,
         Err(e) => err500(e),
     }
 }

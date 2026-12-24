@@ -1,7 +1,7 @@
 use crate::catalog::Catalog;
 use crate::db::Db;
 use crate::proxy::AppState;
-use crate::queue::{Rules, DEFAULT_LINGER_MS};
+use crate::queue::{BackendQueues, QueueId, Reason};
 use anyhow::Result;
 use axum::{
     extract::{Path, Request, State},
@@ -500,72 +500,81 @@ fn fmt_wait(d: Duration) -> String {
     }
 }
 
-/// What a backend's queue is doing. app.js polls it while the tab is visible.
-/// Empty for a backend without queue settings.
-pub(crate) fn queue_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> Markup {
-    let rules = catalog.queue_rules(backend_id);
-    if !rules.in_use() {
+fn route_name(route: &str) -> &str {
+    if route.is_empty() {
+        "no model"
+    } else {
+        route
+    }
+}
+
+/// What a backend's queues are doing. app.js polls it while the tab is
+/// visible. Empty for a backend without a queue.
+pub(crate) fn queues_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> Markup {
+    let queues = catalog.queues(backend_id);
+    if !queues.in_use() {
         return html! {};
     }
-    let load = st.queues.loads().into_iter().find(|l| l.backend_id == backend_id);
-    let name = |m: &str| if m.is_empty() { "no model".to_string() } else { m.to_string() };
-    let names = |models: &[String]| models.iter().map(|m| name(m)).collect::<Vec<_>>().join(", ");
-    let queued = |auxiliary: bool| load.iter().flat_map(|l| &l.running).filter(|r| r.auxiliary == auxiliary).count();
-    let (running, beside) = (queued(false), queued(true));
-    let waiting: usize = load.iter().flat_map(|l| &l.waiting).map(|(_, n, _)| n).sum();
+    let key = |id: i64| catalog.key_name(id).unwrap_or("revoked key");
     html! {
-        div class="queue-load" data-poll hx-get=(format!("/admin/backends/{backend_id}/queue"))
+        div data-poll hx-get=(format!("/admin/backends/{backend_id}/queues"))
             hx-trigger="poll" hx-target="this" hx-swap="outerHTML" hx-request=r#"{"timeout":10000}"# {
-            p class="hint" {
-                "Running " (running) @if let Some(limit) = rules.max_concurrent { " of " (limit) }
-                @if beside > 0 { " · Beside the queue " (beside) }
-                " · Waiting " (waiting)
-                " · Probably loaded " (load.as_ref().map(|l| names(&l.loaded)).filter(|n| !n.is_empty()).unwrap_or_else(|| "—".into()))
-            }
-            @if let Some(l) = &load {
-                @if !l.running.is_empty() || !l.waiting.is_empty() {
+            @for (queue_id, name, rules) in queues.all().filter(|q| q.2.max_concurrent.is_some()) {
+                @let load = st.queues.load(QueueId { backend_id, queue_id });
+                p class="hint" {
+                    @if !queues.side.is_empty() { strong { (name.unwrap_or("Main queue")) } " · " }
+                    "Running " (load.running.len()) " of " (rules.max_concurrent.unwrap_or_default())
+                    " · Waiting " (load.waiting.iter().map(|g| g.count).sum::<usize>())
+                    @if let Some((route, left)) = &load.next_switch {
+                        " · Next switch to " span class="mono" { (route_name(route)) }
+                        @if left.is_zero() { " when the running request ends" }
+                        @else { " in " (fmt_wait(*left)) " at the latest" }
+                    }
+                }
+                @if !load.running.is_empty() || !load.waiting.is_empty() {
                     table class="grid" {
-                        thead { tr { th { "Model" } th { "State" } th class="num" { "For" } } }
+                        thead { tr { th { "Route" } th { "Key" } th { "State" } th class="num" { "For" } } }
                         tbody {
-                            @for r in &l.running {
+                            @for r in &load.running {
                                 tr {
-                                    td class="mono" { (name(&r.model)) }
-                                    td {
-                                        "Running" @if r.auxiliary { " beside the queue" }
-                                        " for " (catalog.key_name(r.key_id).unwrap_or("a revoked key"))
-                                    }
+                                    td class="mono" { (route_name(&r.route)) }
+                                    td { (key(r.key_id)) }
+                                    td { "running" }
                                     td class="num" { (fmt_wait(r.elapsed)) }
                                 }
                             }
-                            @for (model, n, longest) in &l.waiting {
+                            @for g in &load.waiting {
                                 tr {
-                                    td class="mono" { (name(model)) }
-                                    td { (n) " waiting" }
-                                    td class="num" { (fmt_wait(*longest)) }
+                                    td class="mono" { (route_name(&g.route)) }
+                                    td { (key(g.key_id)) }
+                                    td { (g.count) " waiting" }
+                                    td class="num" { (fmt_wait(g.longest)) }
                                 }
                             }
                         }
                     }
                 }
-                @if let Some((model, left)) = &l.next_switch {
-                    p class="hint" {
-                        "Next switch: " span class="mono" { (name(model)) }
-                        @if left.is_zero() { ", as soon as the running request ends." }
-                        @else { ", in " (fmt_wait(*left)) " at the latest." }
-                    }
-                }
-                @if !l.swaps.is_empty() {
-                    details class="advanced" data-keep-open=(format!("swaps-{backend_id}")) {
-                        summary { (l.swap_count) @if l.swap_count == 1 { " model swap" } @else { " model swaps" } " since inginx started" }
+                @if !load.switches.is_empty() {
+                    details class="advanced" data-keep-open=(format!("switches-{backend_id}-{queue_id}")) {
+                        summary {
+                            (load.switch_count) @if load.switch_count == 1 { " switch" } @else { " switches" }
+                            " since inginx started"
+                        }
                         table class="grid" {
-                            thead { tr { th { "Time (UTC)" } th { "Loaded" } th { "Pushed out" } th { "Reason" } } }
+                            thead { tr { th { "Time (UTC)" } th { "From" } th { "To" } th { "Reason" } } }
                             tbody {
-                                @for s in &l.swaps {
+                                @for s in &load.switches {
                                     tr {
                                         td { (fmt_ts(s.at)) }
-                                        td class="mono" { (name(&s.model)) }
-                                        td class="mono" { (names(&s.displaced)) }
-                                        td { @if s.forced { "Waited too long" } @else { "Nothing left for the loaded models" } }
+                                        td class="mono" { (route_name(&s.from)) }
+                                        td class="mono" { (route_name(&s.to)) }
+                                        td {
+                                            @match s.reason {
+                                                Reason::Series | Reason::Empty => "no request left",
+                                                Reason::Timeout => "timeout",
+                                                Reason::KeyTurn => "another key's turn",
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -577,68 +586,91 @@ pub(crate) fn queue_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> M
     }
 }
 
-pub async fn queue_load_part(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+pub async fn queues_part(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
     match st.db.catalog() {
-        Ok(cat) => Html(queue_load(&st, id, &cat).into_string()).into_response(),
+        Ok(cat) => Html(queues_load(&st, id, &cat).into_string()).into_response(),
         Err(e) => err500(e),
     }
 }
 
-/// The form for one backend's queue settings. `models` are its model names.
-fn queue_form(backend_id: i64, rules: &Rules, default_switch_secs: u64, models: &BTreeSet<&str>) -> Markup {
+/// The settings of a backend's queues. `models` are its model names.
+fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &BTreeSet<&str>) -> Markup {
+    let cfg = st.queues.config();
     html! {
-        form hx-post=(format!("/admin/backends/{backend_id}/queue"))
+        form hx-post=(format!("/admin/backends/{backend_id}/queues"))
             hx-target="#backends-area" hx-swap="outerHTML" {
-            div class="cell-form" {
-                label class="advanced-label" for=(format!("limit-{backend_id}")) { "Concurrency limit" }
-                input type="number" min="1" max="64" name="max_concurrent" id=(format!("limit-{backend_id}"))
-                    class="alias-input" placeholder="unlimited" value=[rules.max_concurrent];
-                button type="submit" class="ghost btn-sm" { "Save" }
-            }
-            p class="hint" { "Maximum concurrent requests to this backend; further requests are queued. Empty: unlimited, no queue. Backends sharing one server are scheduled independently." }
-            div class="cell-form" {
-                label class="advanced-label" for=(format!("switch-{backend_id}")) { "Switch after (s)" }
-                input type="number" min="1" max="86400" name="switch_secs" id=(format!("switch-{backend_id}"))
-                    class="alias-input" placeholder=(default_switch_secs) value=[rules.switch_secs];
-                label class="advanced-label" for=(format!("linger-{backend_id}")) { "Wait before a swap (ms)" }
-                input type="number" min="0" max="60000" name="linger_ms" id=(format!("linger-{backend_id}"))
-                    class="alias-input" placeholder=(DEFAULT_LINGER_MS) value=[rules.linger_ms];
-            }
-            p class="hint" { "The queue stays on the loaded models until they have no request left or another model has waited this long; a running request is never cut off. The wait before a swap gives a client time for its next request, such as the one after a tool call; 0 turns it off." }
-            details class="advanced" open[rules.capacity.is_some() || !rules.models.is_empty()] {
-                summary { "Loaded models" }
-                p class="hint" { "Tells the queue which models the backend can keep loaded together, so that it changes models less often. Use any unit, such as MiB of GPU memory, for the capacity and the costs. Empty: one model at a time. This does not raise the concurrency limit." }
-                div class="cell-form" {
-                    label class="advanced-label" for=(format!("capacity-{backend_id}")) { "Capacity" }
-                    input type="number" min="1" name="capacity" id=(format!("capacity-{backend_id}"))
-                        class="alias-input" placeholder="one model" value=[rules.capacity];
+            table class="grid" {
+                thead { tr { th { "Queue" } th { "Concurrency limit" } th { "Switch after (s)" } th { "Key turn after (s)" } th {} } }
+                tbody {
+                    @for (id, name, rules) in queues.all() {
+                        @let title = name.unwrap_or("Main queue");
+                        tr {
+                            td { (title) }
+                            td {
+                                input type="number" min="1" max="64" name=(format!("limit.{id}")) class="alias-input"
+                                    aria-label=(format!("Concurrency limit of {title}"))
+                                    placeholder=[(id == 0).then_some("unlimited")] value=[rules.max_concurrent];
+                            }
+                            td {
+                                input type="number" min="1" max="86400" name=(format!("switch.{id}")) class="alias-input"
+                                    aria-label=(format!("Switch after, {title}"))
+                                    placeholder=(cfg.switch_deadline.as_secs()) value=[rules.switch_secs];
+                            }
+                            td {
+                                input type="number" min="1" max="86400" name=(format!("turn.{id}")) class="alias-input"
+                                    aria-label=(format!("Key turn after, {title}"))
+                                    placeholder=(cfg.key_turn.as_secs()) value=[rules.key_turn_secs];
+                            }
+                            td {
+                                @if id != 0 {
+                                    button type="button" class="danger btn-sm"
+                                        hx-post=(format!("/admin/backends/{backend_id}/queues/{id}/delete"))
+                                        hx-target="#backends-area" hx-swap="outerHTML" { "Delete" }
+                                }
+                            }
+                        }
+                    }
                 }
-                @if !models.is_empty() {
+            }
+            p class="hint" { "Requests past the limit wait. Requests for one route run in a row until none is left or a request for another route has waited for \"Switch after\"; then the routes take turns. When one API key has occupied the queue for \"Key turn after\", a waiting request of another key gets the next slot. A running request is never cut off. No limit on the main queue: nothing waits there. Backends sharing one server are scheduled independently." }
+            @if !models.is_empty() {
+                details class="advanced" data-keep-open=(format!("models-{backend_id}")) open[!queues.models.is_empty()] {
+                    summary { "Routes and queues" }
+                    p class="hint" { "Each model of the backend is a route. Queues run beside each other, each with its own limit. If two names reach the same model, let one share the route of the other, so that their requests form one series." }
                     table class="grid" {
-                        thead { tr { th { "Model" } th { "Cost" } th { "Own limit" } } }
+                        thead { tr { th { "Model" } th { "Queue" } th { "Same route as" } } }
                         tbody {
                             @for m in models {
-                                @let rule = rules.models.get(*m).copied().unwrap_or_default();
+                                @let set = queues.models.get(*m).cloned().unwrap_or_default();
                                 tr {
                                     td class="mono" { (m) }
                                     td {
-                                        input type="number" min="0" name=(format!("cost.{m}"))
-                                            class="alias-input" aria-label=(format!("Cost of {m}"))
-                                            placeholder="everything" value=[rule.cost];
+                                        select name=(format!("queue.{m}")) aria-label=(format!("Queue of {m}")) {
+                                            @for (id, name, _) in queues.all() {
+                                                option value=(id) selected[set.queue_id.unwrap_or(0) == id] { (name.unwrap_or("Main queue")) }
+                                            }
+                                        }
                                     }
                                     td {
-                                        input type="number" min="1" max="64" name=(format!("parallel.{m}"))
-                                            class="alias-input" aria-label=(format!("Limit of {m}"))
-                                            placeholder="none" value=[rule.max_concurrent];
+                                        select name=(format!("same.{m}")) aria-label=(format!("Same route as, {m}")) {
+                                            option value="" { "—" }
+                                            @for other in models.iter().filter(|o| *o != m) {
+                                                option value=(other) selected[set.same_as.as_deref() == Some(*other)] { (other) }
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                     }
-                    p class="hint" { "Cost 0: the model takes no capacity, for example because it runs on the CPU. Its requests run beside the queue, bound only by their own limit, and count no GPU time." }
                 }
-                button type="submit" class="ghost btn-sm" { "Save" }
             }
+            button type="submit" class="primary btn-sm" { "Save queues" }
+        }
+        form class="cell-form" hx-post=(format!("/admin/backends/{backend_id}/queues/add"))
+            hx-target="#backends-area" hx-swap="outerHTML" {
+            input type="text" name="name" required class="alias-input" placeholder="queue name" aria-label="Name of the new queue";
+            button type="submit" class="ghost btn-sm" { "Add queue" }
         }
     }
 }
@@ -685,12 +717,12 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                                 hx-target="#backends-area" hx-swap="outerHTML" { "Make default" }
                         }
                     }
-                    @let rules = catalog.queue_rules(b.id);
-                    (queue_load(st, b.id, &catalog))
-                    (queue_form(b.id, &rules, st.queues.default_switch_secs(), &models.iter()
+                    @let queues = catalog.queues(b.id);
+                    (queues_load(st, b.id, &catalog))
+                    (queues_form(st, b.id, &queues, &models.iter()
                         .filter(|m| m.backend_id == b.id)
                         .map(|m| m.upstream_name.as_str())
-                        .chain(rules.models.keys().map(String::as_str))
+                        .chain(queues.models.keys().map(String::as_str))
                         .collect()))
                 }
             }
