@@ -165,6 +165,7 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("backends", "max_concurrent", "INTEGER"),
     ("backends", "switch_secs", "INTEGER"),
     ("backends", "key_turn_secs", "INTEGER"),
+    ("model_queue", "priority", "INTEGER NOT NULL DEFAULT 0"),
     ("requests", "queue_ms", "INTEGER"),
     ("models", "manual", "INTEGER NOT NULL DEFAULT 0"),
     ("models", "route_map_id", "INTEGER"),

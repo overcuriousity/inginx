@@ -10,6 +10,8 @@ pub struct Waiting {
     /// `""` for a request that names no model.
     pub route: String,
     pub arrived_ms: u64,
+    /// Goes before every request without it.
+    pub priority: bool,
 }
 
 /// The time one key has had the queue without another key in between.
@@ -49,6 +51,8 @@ pub enum Reason {
     Timeout,
     /// Another key had occupied the queue for too long.
     KeyTurn,
+    /// A request with priority went before the series.
+    Priority,
 }
 
 impl Snapshot<'_> {
@@ -100,8 +104,21 @@ impl Snapshot<'_> {
             .or_else(|| self.next_route(of_key).and_then(|route| self.next_on(route, of_key)))
     }
 
+    /// The waiting requests with priority, if others wait too.
+    fn ahead(&self) -> Option<Vec<Waiting>> {
+        let ahead: Vec<Waiting> = self.waiting.iter().filter(|w| w.priority).cloned().collect();
+        (!ahead.is_empty() && ahead.len() < self.waiting.len()).then_some(ahead)
+    }
+
     /// The route that ends the current series next, and when at the latest.
     pub fn next_switch(&self) -> Option<(String, u64)> {
+        if let Some(ahead) = self.ahead() {
+            let (seq, _) = pick(&Snapshot { waiting: &ahead, running: 0, ..*self })?;
+            let next = ahead.iter().find(|w| w.seq == seq)?;
+            if self.outside_series(next) {
+                return Some((next.route.clone(), self.now_ms));
+            }
+        }
         let timeout = self.timeout_ms().zip(self.next_route(|w| self.outside_series(w)));
         let turn = self.next_of_another_key().filter(|w| self.outside_series(w)).map(|w| {
             let left = self.key_turn_ms.saturating_sub(self.occupied.ms);
@@ -119,11 +136,19 @@ impl Snapshot<'_> {
 /// that has occupied the queue for too long hands the next slot to another key,
 /// also if that ends the series.
 ///
+/// Requests with priority go before all others, under the same rules among
+/// themselves. They too wait for the running requests.
+///
 /// A series ends only once its running requests have finished, so requests for
 /// two routes never run together.
 pub fn pick(s: &Snapshot) -> Option<(u64, Reason)> {
     if s.running >= s.limit {
         return None;
+    }
+    if let Some(ahead) = s.ahead() {
+        let (seq, reason) = pick(&Snapshot { waiting: &ahead, ..*s })?;
+        let cuts_in = reason != Reason::Series && s.waiting.iter().any(|w| !s.outside_series(w));
+        return Some((seq, if cuts_in { Reason::Priority } else { reason }));
     }
     let current = s.series.map(|(route, _)| route);
     let timed_out = s.timeout_ms().is_some_and(|at| s.now_ms > at);
@@ -150,7 +175,11 @@ mod tests {
     use super::*;
 
     fn w(seq: u64, key_id: i64, route: &str, arrived_ms: u64) -> Waiting {
-        Waiting { seq, key_id, route: route.into(), arrived_ms }
+        Waiting { seq, key_id, route: route.into(), arrived_ms, priority: false }
+    }
+
+    fn first(seq: u64, key_id: i64, route: &str, arrived_ms: u64) -> Waiting {
+        Waiting { priority: true, ..w(seq, key_id, route, arrived_ms) }
     }
 
     struct S {
@@ -296,6 +325,38 @@ mod tests {
         assert_eq!(s.pick(), None);
         s.running = 0;
         assert_eq!(s.pick(), Some((1, Reason::KeyTurn)));
+    }
+
+    #[test]
+    fn priority_goes_before_the_series_and_older_requests() {
+        let mut s = S::new(vec![w(1, 1, "A", 0), w(2, 1, "B", 0), first(3, 1, "C", 9)], Some("A"), 40_000);
+        assert_eq!(s.next_switch(), Some(("C".into(), 40_000)));
+        assert_eq!(s.pick(), Some((3, Reason::Priority)));
+        s.now = 20_000;
+        s.waiting.push(first(4, 1, "A", 10));
+        assert_eq!(s.pick(), Some((4, Reason::Series)), "among them the series goes on");
+        s.waiting = vec![w(2, 1, "B", 0), first(3, 1, "C", 9)];
+        assert_eq!(s.pick(), Some((3, Reason::Empty)), "no series was cut short");
+    }
+
+    #[test]
+    fn priority_goes_before_another_keys_turn() {
+        let mut s = S::new(vec![first(1, 1, "A", 0), w(2, 2, "A", 0)], Some("A"), 200);
+        s.occupied = Occupied { key_id: 1, ms: 60_000 };
+        assert_eq!(s.pick(), Some((1, Reason::Series)));
+        s.waiting.push(first(3, 2, "A", 5));
+        assert_eq!(s.pick(), Some((3, Reason::Series)), "keys with priority take turns");
+    }
+
+    #[test]
+    fn priority_waits_for_running_requests() {
+        let mut s = S::new(vec![w(1, 1, "A", 0), first(2, 1, "B", 5)], Some("A"), 10);
+        s.running = 1;
+        assert_eq!(s.pick(), None, "full");
+        s.limit = 2;
+        assert_eq!(s.pick(), None, "no new one of the series starts either");
+        s.waiting[1].route = "A".into();
+        assert_eq!(s.pick(), Some((2, Reason::Series)));
     }
 
     #[test]

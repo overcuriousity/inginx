@@ -214,7 +214,7 @@ fn optional_number(raw: &str, max: u32, name: &str) -> Result<Option<u32>, Strin
 /// `queues` with the submitted fields changed: `limit.<queue>`,
 /// `switch.<queue>` and `turn.<queue>` by queue id, 0 for the main queue,
 /// `name.<queue>` for the others, and
-/// `queue.<model>` and `same.<model>` by the backend's model name.
+/// `queue.<model>`, `same.<model>` and `priority.<model>` by the backend's model name.
 fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Result<BackendQueues, String> {
     for (name, raw) in fields {
         let raw = raw.trim();
@@ -249,6 +249,7 @@ fn changed_queues(mut queues: BackendQueues, fields: &[(String, String)]) -> Res
             "same" => {
                 queues.models.entry(of.into()).or_default().same_as = (!raw.is_empty()).then(|| raw.to_string());
             }
+            "priority" => queues.models.entry(of.into()).or_default().priority = raw == "1",
             _ => {}
         }
     }
