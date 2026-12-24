@@ -746,11 +746,12 @@ pub async fn proxy_handler(
     // slot forever.
     let queues = cat.queues(backend.id);
     let route = queues.route(upstream_model.as_deref().unwrap_or(""));
+    let priority = queues.has_priority(upstream_model.as_deref().unwrap_or(""));
     let (queue_id, rules) = queues.queue_for(route);
     if rules.max_concurrent.is_some() && on_upgrade.is_none() {
         let waited = Instant::now();
         let id = QueueId { backend_id: backend.id, queue_id };
-        let got = st.queues.acquire(id, rules, key.id, route, upstream_body.len()).await;
+        let got = st.queues.acquire(id, rules, key.id, route, upstream_body.len(), priority).await;
         log_base.queue_ms = Some(waited.elapsed().as_millis() as u32);
         match got {
             Ok(slot) => log_base.slot = Some(slot),

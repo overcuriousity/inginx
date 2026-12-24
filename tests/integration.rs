@@ -1577,7 +1577,8 @@ async fn a_side_queue_runs_beside_the_main_one() {
     limit_backend(&ctx, Some(1)).await;
     let queue_id = registry::add_queue(&ctx.db, b, "small").await.unwrap();
     let mut queues = (*ctx.db.catalog().unwrap().queues(b)).clone();
-    let to = |queue_id, same_as: Option<&str>| ModelQueue { queue_id, same_as: same_as.map(Into::into) };
+    let to =
+        |queue_id, same_as: Option<&str>| ModelQueue { queue_id, same_as: same_as.map(Into::into), priority: false };
     queues.models.insert("side-upstream".into(), to(Some(queue_id), None));
     queues.models.insert("side-second-name".into(), to(None, Some("side-upstream")));
     registry::save_queues(&ctx.db, b, queues).await.unwrap();
@@ -1591,6 +1592,29 @@ async fn a_side_queue_runs_beside_the_main_one() {
     let t = std::time::Instant::now();
     tokio::join!(slow_model(&ctx, "side"), slow_model(&ctx, "side2"));
     assert!(t.elapsed() >= std::time::Duration::from_millis(600), "its own limit holds: {:?}", t.elapsed());
+}
+
+#[tokio::test]
+async fn a_model_with_priority_goes_before_requests_waiting_longer() {
+    let ctx = setup().await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::add_model(&ctx.db, b, "urgent-upstream", "urgent").await.unwrap();
+    limit_backend(&ctx, Some(1)).await;
+    let mut queues = (*ctx.db.catalog().unwrap().queues(b)).clone();
+    queues.models.insert("urgent-upstream".into(), ModelQueue { priority: true, ..ModelQueue::default() });
+    registry::save_queues(&ctx.db, b, queues).await.unwrap();
+
+    let start = std::time::Instant::now();
+    let after = |ms, model| {
+        let ctx = &ctx;
+        async move {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            assert_eq!(slow_model(ctx, model).await.status(), 200);
+            start.elapsed()
+        }
+    };
+    let (running, waiting, urgent) = tokio::join!(after(0, "m"), after(60, "m"), after(120, "urgent"));
+    assert!(running < urgent && urgent < waiting, "{running:?} {urgent:?} {waiting:?}");
 }
 
 #[tokio::test]

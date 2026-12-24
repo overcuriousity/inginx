@@ -635,7 +635,7 @@ mod tests {
         let id = queues().side[0].id;
 
         let form = format!(
-            "limit.0=1&switch.0=20&turn.0=90&limit.{id}=2&switch.{id}=&turn.{id}=&queue.org%2Fa%3Aq4={id}&same.b=org%2Fa%3Aq4"
+            "limit.0=1&switch.0=20&turn.0=90&limit.{id}=2&switch.{id}=&turn.{id}=&queue.org%2Fa%3Aq4={id}&same.b=org%2Fa%3Aq4&priority.b=1"
         );
         let (_, page) = post_form(&app, &url, &form, &cookie).await;
         assert!(page.contains("queue.org/a:q4"), "{page}");
@@ -643,6 +643,11 @@ mod tests {
         let main = QueueRules { max_concurrent: Some(1), switch_secs: Some(20), key_turn_secs: Some(90) };
         assert_eq!(saved.main, main);
         assert_eq!(saved.queue_for(saved.route("b")), (id, QueueRules::limit(2)));
+        assert!(saved.has_priority("b") && !saved.has_priority("org/a:q4"));
+        post_form(&app, &url, "priority.b=0&priority.org%2Fa%3Aq4=1", &cookie).await;
+        assert!(!queues().has_priority("b") && queues().has_priority("org/a:q4"));
+        let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
+        assert!(page.contains(r#"<option value="1" selected>Priority"#), "{page}");
 
         post_form(&app, &format!("{url}/add"), "name=other", &cookie).await;
         let other = queues().side[1].id;
@@ -676,7 +681,7 @@ mod tests {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
         crate::registry::save_queues(&st.db, b, one_at_a_time()).await.unwrap();
-        let slot = st.queues.acquire(main(b), QueueRules::limit(1), 1, "m-upstream", 0).await.unwrap();
+        let slot = st.queues.acquire(main(b), QueueRules::limit(1), 1, "m-upstream", 0, false).await.unwrap();
         let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
         assert!(page.contains("Running 1 of 1"), "{page}");
         assert!(page.contains("Waiting 0"), "{page}");
@@ -685,7 +690,8 @@ mod tests {
         assert!(dash.contains("Running 1 of 1"), "{dash}");
 
         let q = st.queues.clone();
-        let _waiting = tokio::spawn(async move { q.acquire(main(b), QueueRules::limit(1), 1, "other", 0).await });
+        let _waiting =
+            tokio::spawn(async move { q.acquire(main(b), QueueRules::limit(1), 1, "other", 0, false).await });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let url = format!("/admin/backends/{b}/queues");
         let (_, part) = get_page(&app, &url, &cookie).await;
@@ -763,9 +769,10 @@ mod tests {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
         crate::registry::save_queues(&st.db, b, one_at_a_time()).await.unwrap();
-        let _held = st.queues.acquire(main(b), QueueRules::limit(1), 1, "m", 0).await.unwrap();
+        let _held = st.queues.acquire(main(b), QueueRules::limit(1), 1, "m", 0, false).await.unwrap();
         let q = st.queues.clone();
-        let waiting = tokio::spawn(async move { q.acquire(main(b), QueueRules::limit(1), 2, "m", 0).await.is_ok() });
+        let waiting =
+            tokio::spawn(async move { q.acquire(main(b), QueueRules::limit(1), 2, "m", 0, false).await.is_ok() });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         post_form(&app, &format!("/admin/backends/{b}/queues"), "limit.0=", &cookie).await;
         let served = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;

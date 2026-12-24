@@ -37,6 +37,9 @@ pub struct ModelQueue {
     /// The model whose route this one shares, for a second name of the same
     /// model. Its queue counts, not `queue_id`.
     pub same_as: Option<String>,
+    /// Its requests go before all others in the queue. Counts for this name
+    /// alone, also if it shares a route.
+    pub priority: bool,
 }
 
 /// All queues of a backend.
@@ -52,6 +55,10 @@ impl BackendQueues {
     /// Requests with the same route form one series.
     pub fn route<'a>(&'a self, model: &'a str) -> &'a str {
         self.models.get(model).and_then(|m| m.same_as.as_deref()).unwrap_or(model)
+    }
+
+    pub fn has_priority(&self, model: &str) -> bool {
+        self.models.get(model).is_some_and(|m| m.priority)
     }
 
     /// The queue for requests to `route`: its id, 0 for the main queue, and its
@@ -86,13 +93,14 @@ mod tests {
             main: QueueRules::limit(1),
             side: vec![side],
             models: [
-                ("m".to_string(), ModelQueue { queue_id: Some(7), same_as: None }),
-                ("m:short".to_string(), ModelQueue { queue_id: None, same_as: Some("m".into()) }),
+                ("m".to_string(), ModelQueue { queue_id: Some(7), ..ModelQueue::default() }),
+                ("m:short".to_string(), ModelQueue { queue_id: None, same_as: Some("m".into()), priority: true }),
             ]
             .into(),
         };
         assert_eq!(q.route("m:short"), "m");
         assert_eq!(q.queue_for(q.route("m:short")), (7, QueueRules::limit(2)));
+        assert!(q.has_priority("m:short") && !q.has_priority("m"), "each name has its own priority");
         assert_eq!(q.route("other"), "other");
         assert_eq!(q.queue_for("other"), (0, QueueRules::limit(1)));
     }

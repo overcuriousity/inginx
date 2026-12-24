@@ -278,9 +278,13 @@ pub(crate) fn load_queues(c: &rusqlite::Connection) -> Result<HashMap<i64, Backe
         let (backend, queue) = row?;
         out.entry(backend).or_default().side.push(queue);
     }
-    let mut stmt = c.prepare("SELECT backend_id, upstream_name, queue_id, same_as FROM model_queue")?;
+    let mut stmt = c.prepare("SELECT backend_id, upstream_name, queue_id, same_as, priority FROM model_queue")?;
     for row in stmt.query_map([], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, ModelQueue { queue_id: r.get(2)?, same_as: r.get(3)? }))
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            ModelQueue { queue_id: r.get(2)?, same_as: r.get(3)?, priority: r.get(4)? },
+        ))
     })? {
         let (backend, model, m) = row?;
         out.entry(backend).or_default().models.insert(model, m);
@@ -318,8 +322,9 @@ pub async fn save_queues(db: &Db, backend_id: i64, queues: BackendQueues) -> Res
         tx.execute("DELETE FROM model_queue WHERE backend_id = ?1", [backend_id])?;
         for (model, m) in queues.models.iter().filter(|(_, m)| **m != ModelQueue::default()) {
             tx.execute(
-                "INSERT INTO model_queue (backend_id, upstream_name, queue_id, same_as) VALUES (?1, ?2, ?3, ?4)",
-                rusqlite::params![backend_id, model, m.queue_id, m.same_as],
+                "INSERT INTO model_queue (backend_id, upstream_name, queue_id, same_as, priority) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![backend_id, model, m.queue_id, m.same_as, m.priority],
             )?;
         }
         tx.commit()?;

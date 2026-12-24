@@ -547,7 +547,7 @@ pub(crate) fn queues_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> 
                                 tr {
                                     td class="mono" { (route_name(&g.route)) }
                                     td { (key(g.key_id)) }
-                                    td { (g.count) " waiting" }
+                                    td { (g.count) " waiting" @if g.priority { ", priority" } }
                                     td class="num" { (fmt_wait(g.longest)) }
                                 }
                             }
@@ -573,6 +573,7 @@ pub(crate) fn queues_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> 
                                                 Reason::Series | Reason::Empty => "no request left",
                                                 Reason::Timeout => "timeout",
                                                 Reason::KeyTurn => "another key's turn",
+                                                Reason::Priority => "priority",
                                             }
                                         }
                                     }
@@ -692,9 +693,9 @@ fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &
             @if !models.is_empty() {
                 details class="advanced" data-keep-open=(format!("models-{backend_id}")) open[!queues.models.is_empty()] {
                     summary { "Routes and queues" }
-                    p class="hint" { "Each model of the backend is a route. Queues run beside each other, each with its own limit. If two names reach the same model, let one share the route of the other, so that their requests form one series." }
+                    p class="hint" { "Each model of the backend is a route. Queues run beside each other, each with its own limit. If two names reach the same model, let one share the route of the other, so that their requests form one series. Requests with priority go before all others in their queue, but wait for the running one; as long as they keep coming, the others wait." }
                     table class="grid" {
-                        thead { tr { th { "Model" } th { "Queue" } th { "Same route as" } } }
+                        thead { tr { th { "Model" } th { "Queue" } th { "Same route as" } th { "Order" } } }
                         tbody {
                             @for m in models {
                                 @let set = queues.models.get(*m).cloned().unwrap_or_default();
@@ -713,6 +714,12 @@ fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &
                                             @for other in models.iter().filter(|o| *o != m) {
                                                 option value=(other) selected[set.same_as.as_deref() == Some(*other)] { (other) }
                                             }
+                                        }
+                                    }
+                                    td {
+                                        select name=(format!("priority.{m}")) aria-label=(format!("Order of {m}")) {
+                                            option value="0" { "In turn" }
+                                            option value="1" selected[set.priority] { "Priority" }
                                         }
                                     }
                                 }

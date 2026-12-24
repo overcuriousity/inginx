@@ -72,11 +72,12 @@ pub struct Running {
     pub elapsed: Duration,
 }
 
-/// The waiting requests of one key for one route.
+/// The waiting requests of one key for one route, those with priority apart.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WaitingGroup {
     pub route: String,
     pub key_id: i64,
+    pub priority: bool,
     pub count: usize,
     pub longest: Duration,
 }
@@ -195,12 +196,18 @@ impl Queue {
         let mut waiting: Vec<WaitingGroup> = Vec::new();
         for w in &self.waiting {
             let longest = since(w.arrived_ms);
-            match waiting.iter_mut().find(|g| g.route == w.route && g.key_id == w.key_id) {
+            match waiting.iter_mut().find(|g| (&g.route, g.key_id, g.priority) == (&w.route, w.key_id, w.priority)) {
                 Some(g) => {
                     g.count += 1;
                     g.longest = g.longest.max(longest);
                 }
-                None => waiting.push(WaitingGroup { route: w.route.clone(), key_id: w.key_id, count: 1, longest }),
+                None => waiting.push(WaitingGroup {
+                    route: w.route.clone(),
+                    key_id: w.key_id,
+                    priority: w.priority,
+                    count: 1,
+                    longest,
+                }),
             }
         }
         waiting.sort_by_key(|g| std::cmp::Reverse(g.longest));
@@ -350,6 +357,7 @@ impl Queues {
     /// Waits for a slot in queue `id`, which follows `rules` (the latest ones
     /// passed win). Requests with the same `route` form a series. `body_bytes`
     /// counts against the waiting-bytes budget only if the request has to wait.
+    /// With `priority` it goes before all requests without.
     pub async fn acquire(
         self: &Arc<Self>,
         id: QueueId,
@@ -357,6 +365,7 @@ impl Queues {
         key_id: i64,
         route: &str,
         body_bytes: usize,
+        priority: bool,
     ) -> Result<Slot, QueueRefusal> {
         let (tx, rx) = oneshot::channel();
         let (seq, undelivered) = {
@@ -366,7 +375,7 @@ impl Queues {
             let now = self.now_ms();
             let b = inner.queues.entry(id).or_default();
             b.rules = rules;
-            b.waiting.push(Waiting { seq, key_id, route: route.to_string(), arrived_ms: now });
+            b.waiting.push(Waiting { seq, key_id, route: route.to_string(), arrived_ms: now, priority });
             b.waiters.insert(seq, Waiter { tx, bytes: 0 });
             let undelivered = self.schedule(&mut inner, id);
             // Still waiting: now the caps apply.
@@ -401,7 +410,8 @@ impl Queues {
 
     /// Applies changed settings of a backend. Waiting requests whose route has
     /// another queue now, or whose queue is gone, move there and keep their
-    /// waiting time. Running ones are left alone.
+    /// waiting time and the priority they came with. Running ones are left
+    /// alone.
     pub fn set_rules(self: &Arc<Self>, backend_id: i64, queues: &BackendQueues) {
         let undelivered: Vec<Slot> = {
             let mut inner = self.lock();
@@ -480,7 +490,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let q = q.clone();
         let h = tokio::spawn(async move {
-            let slot = q.acquire(Q, limit(max), key, model, 0).await.unwrap();
+            let slot = q.acquire(Q, limit(max), key, model, 0, false).await.unwrap();
             done.send(label).unwrap();
             let _ = released.await;
             drop(slot);
@@ -532,10 +542,10 @@ mod tests {
     #[tokio::test]
     async fn cancelled_waiter_leaves_the_queue() {
         let q = queues(|_| {});
-        let held = q.acquire(Q, limit(1), 1, "A", 0).await.unwrap();
+        let held = q.acquire(Q, limit(1), 1, "A", 0, false).await.unwrap();
         let q2 = q.clone();
         let gone = tokio::spawn(async move {
-            let _ = q2.acquire(Q, limit(1), 2, "A", 5).await;
+            let _ = q2.acquire(Q, limit(1), 2, "A", 5, false).await;
         });
         settle().await;
         assert_eq!(q.load(Q).waiting.len(), 1);
@@ -543,24 +553,24 @@ mod tests {
         settle().await;
         assert_eq!(q.load(Q).waiting.len(), 0);
         drop(held);
-        let again = tokio::time::timeout(Duration::from_secs(1), q.acquire(Q, limit(1), 3, "A", 0)).await;
+        let again = tokio::time::timeout(Duration::from_secs(1), q.acquire(Q, limit(1), 3, "A", 0, false)).await;
         assert!(again.unwrap().is_ok());
     }
 
     #[tokio::test]
     async fn slot_granted_to_a_gone_client_is_released() {
         let q = queues(|_| {});
-        let held = q.acquire(Q, limit(1), 1, "A", 0).await.unwrap();
+        let held = q.acquire(Q, limit(1), 1, "A", 0, false).await.unwrap();
         let q2 = q.clone();
         let gone = tokio::spawn(async move {
-            let _ = q2.acquire(Q, limit(1), 2, "A", 0).await;
+            let _ = q2.acquire(Q, limit(1), 2, "A", 0, false).await;
         });
         settle().await;
         // The grant and the client going away race: drop the slot and abort
         // the waiter together.
         drop(held);
         gone.abort();
-        let third = tokio::time::timeout(Duration::from_secs(1), q.acquire(Q, limit(1), 3, "A", 0)).await;
+        let third = tokio::time::timeout(Duration::from_secs(1), q.acquire(Q, limit(1), 3, "A", 0, false)).await;
         let third = third.unwrap().unwrap();
         assert_eq!(q.load(Q).running.len(), 1);
         drop(third);
@@ -569,34 +579,34 @@ mod tests {
     #[tokio::test]
     async fn wait_cap_times_out() {
         let q = queues(|c| c.max_wait = Some(Duration::from_millis(100)));
-        let _held = q.acquire(Q, limit(1), 1, "A", 0).await.unwrap();
-        assert!(matches!(q.acquire(Q, limit(1), 2, "A", 0).await, Err(QueueRefusal::TimedOut)));
+        let _held = q.acquire(Q, limit(1), 1, "A", 0, false).await.unwrap();
+        assert!(matches!(q.acquire(Q, limit(1), 2, "A", 0, false).await, Err(QueueRefusal::TimedOut)));
         assert_eq!(q.load(Q).waiting.len(), 0);
     }
 
     #[tokio::test]
     async fn full_by_count() {
         let q = queues(|c| c.max_waiting = 1);
-        let _held = q.acquire(Q, limit(1), 1, "A", 0).await.unwrap();
+        let _held = q.acquire(Q, limit(1), 1, "A", 0, false).await.unwrap();
         let q2 = q.clone();
         let _w = tokio::spawn(async move {
-            let _ = q2.acquire(Q, limit(1), 2, "A", 0).await;
+            let _ = q2.acquire(Q, limit(1), 2, "A", 0, false).await;
         });
         settle().await;
-        assert!(matches!(q.acquire(Q, limit(1), 3, "A", 0).await, Err(QueueRefusal::Full)));
+        assert!(matches!(q.acquire(Q, limit(1), 3, "A", 0, false).await, Err(QueueRefusal::Full)));
     }
 
     #[tokio::test]
     async fn full_by_bytes() {
         let q = queues(|c| c.max_waiting_bytes = 10);
-        let _held = q.acquire(Q, limit(1), 1, "A", 0).await.unwrap();
-        assert!(matches!(q.acquire(Q, limit(1), 2, "A", 11).await, Err(QueueRefusal::Full)));
+        let _held = q.acquire(Q, limit(1), 1, "A", 0, false).await.unwrap();
+        assert!(matches!(q.acquire(Q, limit(1), 2, "A", 11, false).await, Err(QueueRefusal::Full)));
     }
 
     #[tokio::test]
     async fn oversized_body_with_a_free_slot_is_served() {
         let q = queues(|c| c.max_waiting_bytes = 10);
-        assert!(q.acquire(Q, limit(1), 1, "A", 11).await.is_ok());
+        assert!(q.acquire(Q, limit(1), 1, "A", 11, false).await.is_ok());
     }
 
     #[tokio::test]
@@ -631,18 +641,18 @@ mod tests {
         let q = queues(|_| {});
         let q2 = q.clone();
         let h = tokio::spawn(async move {
-            let _slot = q2.acquire(Q, limit(1), 1, "A", 0).await.unwrap();
+            let _slot = q2.acquire(Q, limit(1), 1, "A", 0, false).await.unwrap();
             panic!("handler blew up");
         });
         assert!(h.await.is_err());
-        let next = tokio::time::timeout(Duration::from_secs(1), q.acquire(Q, limit(1), 2, "A", 0)).await;
+        let next = tokio::time::timeout(Duration::from_secs(1), q.acquire(Q, limit(1), 2, "A", 0, false)).await;
         assert!(next.unwrap().is_ok());
     }
 
     #[tokio::test]
     async fn usage_is_recorded_on_release() {
         let q = queues(|_| {});
-        let s = q.acquire(Q, limit(1), 1, "A", 0).await.unwrap();
+        let s = q.acquire(Q, limit(1), 1, "A", 0, false).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(s);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -697,11 +707,11 @@ mod tests {
     async fn the_load_tells_what_runs_waits_and_switches() {
         let q = queues(|_| {});
         let rules = QueueRules { switch_secs: Some(10), ..limit(1) };
-        let held = q.acquire(Q, rules, 7, "a", 0).await.unwrap();
+        let held = q.acquire(Q, rules, 7, "a", 0, false).await.unwrap();
         let mut waiting = Vec::new();
         for (key, route) in [(8, "b"), (8, "b"), (9, "a")] {
             let q = q.clone();
-            waiting.push(tokio::spawn(async move { q.acquire(Q, rules, key, route, 0).await }));
+            waiting.push(tokio::spawn(async move { q.acquire(Q, rules, key, route, 0, false).await }));
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         let load = q.load(Q);
@@ -710,6 +720,7 @@ mod tests {
         let group = |route: &str, key_id, count, secs| WaitingGroup {
             route: route.into(),
             key_id,
+            priority: false,
             count,
             longest: Duration::from_secs(secs),
         };
@@ -729,7 +740,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_long_answer_hands_the_next_slot_to_another_key() {
         let q = queues(|c| c.switch_deadline = Duration::from_secs(3600));
-        let held = q.acquire(Q, limit(1), 1, "a", 0).await.unwrap();
+        let held = q.acquire(Q, limit(1), 1, "a", 0, false).await.unwrap();
         tokio::time::sleep(Duration::from_secs(60)).await;
         let (tx, mut rx) = mpsc::unbounded_channel();
         let mut release = Vec::new();
@@ -747,13 +758,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn priority_goes_next_but_cuts_nothing_off() {
+        let q = queues(|_| {});
+        let held = q.acquire(Q, limit(1), 1, "a", 0, false).await.unwrap();
+        let mut waiting = Vec::new();
+        for (route, priority) in [("a", false), ("b", true)] {
+            let q = q.clone();
+            waiting.push(tokio::spawn(async move { q.acquire(Q, limit(1), 1, route, 0, priority).await }));
+            settle().await;
+        }
+        let load = q.load(Q);
+        assert_eq!((load.running.len(), load.running[0].route.as_str()), (1, "a"));
+        assert_eq!(load.waiting.iter().map(|g| g.priority).collect::<Vec<_>>(), [false, true]);
+        assert_eq!(load.next_switch, Some(("b".into(), Duration::ZERO)));
+        drop(held);
+        let b = waiting.pop().unwrap().await.unwrap().unwrap();
+        let load = q.load(Q);
+        assert_eq!((load.running[0].route.as_str(), load.switches[0].reason), ("b", Reason::Priority));
+        drop(b);
+        assert!(waiting.pop().unwrap().await.unwrap().is_ok(), "the others go on after it");
+    }
+
+    #[tokio::test]
     async fn queues_of_a_backend_run_beside_each_other() {
         let q = queues(|_| {});
         let side = QueueId { queue_id: 5, ..Q };
-        let _main = q.acquire(Q, limit(1), 1, "a", 0).await.unwrap();
-        let _side = q.acquire(side, limit(1), 1, "b", 0).await.unwrap();
+        let _main = q.acquire(Q, limit(1), 1, "a", 0, false).await.unwrap();
+        let _side = q.acquire(side, limit(1), 1, "b", 0, false).await.unwrap();
         let q2 = q.clone();
-        let waiting = tokio::spawn(async move { q2.acquire(side, limit(1), 1, "b", 0).await.is_ok() });
+        let waiting = tokio::spawn(async move { q2.acquire(side, limit(1), 1, "b", 0, false).await.is_ok() });
         settle().await;
         assert_eq!((q.load(Q).waiting.len(), q.load(side).waiting.len()), (0, 1));
         waiting.abort();
@@ -763,7 +796,7 @@ mod tests {
     /// queue.
     fn with_side() -> BackendQueues {
         let side = SideQueue { id: 5, name: "side".into(), rules: limit(1) };
-        let b = ModelQueue { queue_id: Some(5), same_as: None };
+        let b = ModelQueue { queue_id: Some(5), ..ModelQueue::default() };
         BackendQueues { main: limit(1), side: vec![side], models: [("b".to_string(), b)].into() }
     }
 
@@ -772,12 +805,12 @@ mod tests {
         let q = queues(|_| {});
         let side = QueueId { queue_id: 5, ..Q };
         q.set_rules(1, &with_side());
-        let main_held = q.acquire(Q, limit(1), 1, "a", 0).await.unwrap();
-        let side_held = q.acquire(side, limit(1), 1, "b", 0).await.unwrap();
+        let main_held = q.acquire(Q, limit(1), 1, "a", 0, false).await.unwrap();
+        let side_held = q.acquire(side, limit(1), 1, "b", 0, false).await.unwrap();
         let mut waiting: Vec<_> = (0..3)
             .map(|_| {
                 let q = q.clone();
-                tokio::spawn(async move { q.acquire(side, limit(1), 1, "b", 7).await })
+                tokio::spawn(async move { q.acquire(side, limit(1), 1, "b", 7, false).await })
             })
             .collect();
         tokio::time::sleep(Duration::from_secs(5)).await;
@@ -806,11 +839,11 @@ mod tests {
     async fn waiting_requests_follow_their_route_to_another_queue() {
         let q = queues(|_| {});
         let side = QueueId { queue_id: 5, ..Q };
-        let _main_held = q.acquire(Q, limit(1), 1, "a", 0).await.unwrap();
+        let _main_held = q.acquire(Q, limit(1), 1, "a", 0, false).await.unwrap();
         let mut waiting: Vec<_> = (0..2)
             .map(|_| {
                 let q = q.clone();
-                tokio::spawn(async move { q.acquire(Q, limit(1), 1, "b", 0).await })
+                tokio::spawn(async move { q.acquire(Q, limit(1), 1, "b", 0, false).await })
             })
             .collect();
         settle().await;
@@ -826,10 +859,10 @@ mod tests {
         let q = queues(|_| {});
         let mut held = Vec::new();
         for _ in 0..3 {
-            held.push(q.acquire(Q, limit(3), 1, "a", 0).await.unwrap());
+            held.push(q.acquire(Q, limit(3), 1, "a", 0, false).await.unwrap());
         }
         let q2 = q.clone();
-        let waiting = tokio::spawn(async move { q2.acquire(Q, limit(3), 1, "a", 0).await.is_ok() });
+        let waiting = tokio::spawn(async move { q2.acquire(Q, limit(3), 1, "a", 0, false).await.is_ok() });
         settle().await;
         q.set_rules(1, &backend(limit(1)));
         for left in [2, 1] {
