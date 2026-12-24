@@ -1,5 +1,5 @@
 use anyhow::Result;
-use inginx::{admin, config, db, logstore, proxy, ratelimit, registry};
+use inginx::{admin, config, db, logstore, proxy, ratelimit, registry, tunnel};
 
 async fn shutdown_signal() {
     let ctrl_c = async {
@@ -49,12 +49,14 @@ async fn main() -> Result<()> {
     // A connect timeout so a dead or black-holed backend cannot pin a request
     // task waiting for a TCP handshake that never completes. No total timeout:
     // a streamed completion is meant to stay open for minutes.
-    let http = reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10)).build()?;
+    let http = || reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10));
+    let tunnels = std::sync::Arc::<tunnel::Tunnels>::default();
 
     let state = proxy::AppState {
         db: db.clone(),
         log,
-        http,
+        http: http().build()?,
+        http_upgrade: http().http1_only().build()?,
         login_throttle: std::sync::Arc::new(ratelimit::LoginThrottle::new(
             cfg.login_max_failures,
             std::time::Duration::from_secs(cfg.login_lockout_secs),
@@ -73,6 +75,7 @@ async fn main() -> Result<()> {
         )),
         queues: inginx::queue::Queues::new(cfg.queue_config()),
         gpu: Default::default(),
+        tunnels: tunnels.clone(),
     };
 
     if let Some(token) = admin::auth::ensure_setup_token(&db).await? {
@@ -128,6 +131,7 @@ async fn main() -> Result<()> {
     }
 
     // Both listeners have stopped: write what the log still holds.
+    tunnels.close(std::time::Duration::from_secs(5)).await;
     log_closer.close();
     let left = log_drain.finish(std::time::Duration::from_secs(30)).await;
     if left > 0 {

@@ -42,6 +42,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/tools", get(tools::tools_page))
         .route("/admin/tools/{name}", get(tools::tool_detail))
         .route("/admin", get(dashboard::dashboard))
+        .route("/admin/connections", get(pages::connections_part))
         .route("/admin/api/stats", get(dashboard::stats_api))
         .route("/admin/settings", get(dashboard::settings_page))
         .route("/admin/settings/retention", post(dashboard::save_retention))
@@ -693,6 +694,33 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
         let (_, part) = get_page(&app, &url, &cookie).await;
         assert!(part.contains("1 switch since") && part.contains("no request left"), "{part}");
+    }
+
+    #[tokio::test]
+    async fn dashboard_shows_open_connections() {
+        let (st, app, cookie) = logged_in().await;
+        let backend_id = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
+        let key = crate::keys::create(&st.db, "webui", true, &[], None).await.unwrap();
+        let key_id = crate::keys::authenticate(&st.db, &key).await.unwrap().unwrap().id;
+        let (_, dash) = get_page(&app, "/admin", &cookie).await;
+        assert!(dash.contains("hx-get=\"/admin/connections\""), "{dash}");
+        assert!(!dash.contains("open connection"), "{dash}");
+
+        let tunnel = st.tunnels.register(crate::tunnel::Peers {
+            backend_id,
+            key_id,
+            model: Some("voice".into()),
+            endpoint: "/v1/realtime".into(),
+        });
+        let (_, dash) = get_page(&app, "/admin", &cookie).await;
+        assert!(dash.contains("1 open connection"), "{dash}");
+        let (_, part) = get_page(&app, "/admin/connections", &cookie).await;
+        for text in ["voice", "/v1/realtime", "webui", "gpu"] {
+            assert!(part.contains(text), "{text}: {part}");
+        }
+        drop(tunnel);
+        let (_, part) = get_page(&app, "/admin/connections", &cookie).await;
+        assert!(part.contains("data-poll") && !part.contains("open connection"), "{part}");
     }
 
     #[tokio::test]

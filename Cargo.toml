@@ -26,6 +26,8 @@ webauthn-rs = { version = "0.6", features = ["danger-allow-state-serialisation"]
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 futures-util = "0.3"
+hyper = "1"
+hyper-util = { version = "0.1", features = ["tokio"] }
 bytes = "1"
 tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
 time = { version = "0.3", features = ["formatting", "parsing", "macros"] }

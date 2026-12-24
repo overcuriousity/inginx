@@ -4,6 +4,7 @@ use crate::logstore::{LogRecord, LogWriter};
 use crate::queue::QueueId;
 use crate::ratelimit::{client_ip, LoginThrottle, PeerAddr};
 use crate::routes::{self, Plan, PlanInput};
+use crate::tunnel::Peers;
 use crate::{keys, metering, registry, route};
 use axum::{
     body::Bytes,
@@ -49,6 +50,10 @@ pub struct AppState {
     pub queues: Arc<crate::queue::Queues>,
     /// GPU time of the requests now running, per backend.
     pub gpu: Arc<crate::gpu::GpuMeters>,
+    /// Like `http`, but never negotiates HTTP/2, which has no `Upgrade`.
+    pub http_upgrade: reqwest::Client,
+    /// The open WebSocket connections.
+    pub tunnels: Arc<crate::tunnel::Tunnels>,
 }
 
 impl AppState {
@@ -60,6 +65,7 @@ impl AppState {
         Self {
             db,
             log,
+            http_upgrade: http.clone(),
             http,
             login_throttle: Arc::new(LoginThrottle::new(5, std::time::Duration::from_secs(300))),
             max_body_bytes: 32 * 1024 * 1024,
@@ -70,6 +76,7 @@ impl AppState {
             api_throttle: Arc::new(LoginThrottle::new(20, std::time::Duration::from_secs(300))),
             queues: crate::queue::Queues::new(crate::queue::QueueConfig::default()),
             gpu: Arc::default(),
+            tunnels: Arc::default(),
         }
     }
 }
@@ -251,10 +258,12 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
 /// database in cleartext and rendering in the log viewer. Match by shape
 /// rather than by an exhaustive list: any name that says key, token, secret,
 /// auth, cookie, session or password is redacted, which catches the vendor
-/// headers we have not thought of as well as the ones we have.
+/// headers we have not thought of as well as the ones we have. Browsers can
+/// send a token for a WebSocket only as a subprotocol, hence `protocol`.
 fn is_sensitive_header(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    const NEEDLES: [&str; 8] = ["authorization", "cookie", "key", "token", "secret", "auth", "session", "password"];
+    const NEEDLES: [&str; 9] =
+        ["authorization", "cookie", "key", "token", "secret", "auth", "session", "password", "websocket-protocol"];
     NEEDLES.iter().any(|needle| n.contains(needle))
 }
 
@@ -544,24 +553,34 @@ fn path_model_not_found() -> Response {
     )
 }
 
-/// Whether the query has a `model` parameter, which some backends route by.
-fn query_names_model(query: &str) -> bool {
-    query
-        .split(['&', ';'])
-        .any(|pair| *urlencoding::decode_binary(pair.split('=').next().unwrap_or("").as_bytes()) == *b"model")
+/// Whether the client asks to turn this connection into a WebSocket.
+fn is_websocket_upgrade(method: &Method, headers: &HeaderMap) -> bool {
+    let has = |name, token: &str| {
+        headers
+            .get_all(name)
+            .iter()
+            .filter_map(|v| v.to_str().ok())
+            .flat_map(|v| v.split(','))
+            .any(|t| t.trim().eq_ignore_ascii_case(token))
+    };
+    method == Method::GET && has(header::CONNECTION, "upgrade") && has(header::UPGRADE, "websocket")
 }
 
 /// Serves every route but `/v1/models`: `/v1/...`, llama-server's root routes,
 /// `/upstream/<model>/...` and mapped paths.
 pub async fn proxy_handler(
     State(st): State<AppState>,
-    Extension(key): Extension<ApiKey>,
-    Extension(request_id): Extension<RequestId>,
+    (Extension(key), Extension(request_id)): (Extension<ApiKey>, Extension<RequestId>),
     method: Method,
     uri: Uri,
+    on_upgrade: Option<Extension<hyper::upgrade::OnUpgrade>>,
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    let on_upgrade = on_upgrade.map(|Extension(u)| u).filter(|_| is_websocket_upgrade(&method, &headers));
+    // A WebSocket request has no use for a body, which could name another
+    // model than the query.
+    let body = if on_upgrade.is_some() { Bytes::new() } else { body };
     let endpoint = uri.path().to_string();
     let started = Instant::now();
 
@@ -583,15 +602,28 @@ pub async fn proxy_handler(
     };
     let content_type = headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
     let mut upstream_rest = None;
-    let routed = match endpoint.strip_prefix("/upstream/") {
-        Some(path) => {
+    let mut query = uri.query().map(String::from);
+    let by_query = match (&on_upgrade, &query) {
+        (Some(_), Some(q)) if !endpoint.starts_with("/upstream/") => match route::route_query(&st.db, &key, q).await {
+            Ok(r) => r,
+            Err(e) => return lookup_failed(&e),
+        },
+        _ => None,
+    };
+    let query_checked = by_query.is_some();
+    let routed = match (by_query, endpoint.strip_prefix("/upstream/")) {
+        (Some(r), _) => Ok(r.map(|(target, q)| {
+            query = Some(q);
+            target
+        })),
+        (None, Some(path)) => {
             let Some((alias, rest)) = cat.split_alias(&key, path) else {
                 return path_model_not_found();
             };
             upstream_rest = Some(rest);
             route::route_named(&st.db, &key, alias, &body).await
         }
-        None => route::route(&st.db, &key, &content_type, &body, endpoint.starts_with("/v1/")).await,
+        (None, None) => route::route(&st.db, &key, &content_type, &body, endpoint.starts_with("/v1/")).await,
     };
     let target = match routed {
         Ok(Ok(t)) => t,
@@ -617,7 +649,7 @@ pub async fn proxy_handler(
     // Below `/upstream/<model>/` the backend goes by the path. Anywhere else
     // it goes by the body or the query, which must not name another model.
     if mapped || !is_upstream {
-        if !key.all_models && uri.query().is_some_and(query_names_model) {
+        if !key.all_models && !query_checked && query.as_deref().is_some_and(route::query_names_model) {
             return openai_error(
                 StatusCode::BAD_REQUEST,
                 "This key must name the model in the request body, not in the query string.",
@@ -635,7 +667,7 @@ pub async fn proxy_handler(
     let plan = routes::plan(&PlanInput {
         base_url: &backend.base_url,
         path: &endpoint,
-        query: uri.query(),
+        query: query.as_deref(),
         upstream_model: upstream_model.as_deref(),
         upstream_rest,
         rows,
@@ -660,7 +692,8 @@ pub async fn proxy_handler(
     }
 
     // 3. Forward
-    let mut req = st.http.request(method.clone(), &url).body(upstream_body.clone());
+    let http = if on_upgrade.is_some() { &st.http_upgrade } else { &st.http };
+    let mut req = http.request(method.clone(), &url).body(upstream_body.clone());
     // Forward the client's headers except the ones that belong to this hop or
     // that we set ourselves. Only `Content-Type` and `Accept` used to survive,
     // which silently dropped `User-Agent`, `OpenAI-Beta`, `X-Title` and the
@@ -677,6 +710,9 @@ pub async fn proxy_handler(
         req = req.bearer_auth(k);
     }
     req = req.header(REQUEST_ID, &request_id.0);
+    if on_upgrade.is_some() {
+        req = req.header(header::CONNECTION, "Upgrade").header(header::UPGRADE, "websocket");
+    }
 
     let req_headers = headers_json(&headers);
     let mut log_base = LogBase {
@@ -693,11 +729,13 @@ pub async fn proxy_handler(
         gpu: None,
     };
 
-    // A queue with a concurrency limit is waited in.
+    // A queue with a concurrency limit is waited in. A WebSocket stays out of
+    // it: it can last for hours, and requests made for it would wait for its
+    // slot forever.
     let queues = cat.queues(backend.id);
     let route = queues.route(upstream_model.as_deref().unwrap_or(""));
     let (queue_id, rules) = queues.queue_for(route);
-    if rules.max_concurrent.is_some() {
+    if rules.max_concurrent.is_some() && on_upgrade.is_none() {
         let waited = Instant::now();
         let id = QueueId { backend_id: backend.id, queue_id };
         let got = st.queues.acquire(id, rules, key.id, route, upstream_body.len()).await;
@@ -760,6 +798,16 @@ pub async fn proxy_handler(
                 upstream_resp = second;
             }
         }
+    }
+
+    if let (Some(client), StatusCode::SWITCHING_PROTOCOLS) = (on_upgrade, upstream_resp.status()) {
+        let peers = Peers {
+            backend_id: backend.id,
+            key_id: key.id,
+            model: log_base.model.clone(),
+            endpoint: log_base.endpoint.clone(),
+        };
+        return tunnel_response(st, log_base, peers, client, upstream_resp);
     }
 
     let status = upstream_resp.status();
@@ -867,6 +915,59 @@ pub async fn proxy_handler(
     builder
         .body(axum::body::Body::from(client_body))
         .unwrap_or_else(|_| openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal"))
+}
+
+/// Passes the backend's `101` on and connects both sides. The log row is
+/// written when the connection ends.
+fn tunnel_response(
+    st: AppState,
+    base: LogBase,
+    peers: Peers,
+    client: hyper::upgrade::OnUpgrade,
+    upstream: reqwest::Response,
+) -> Response {
+    let ttfb_ms = Some(base.started.elapsed().as_millis() as u32);
+    let resp_headers = resp_headers_json(upstream.headers());
+    let mut resp = StatusCode::SWITCHING_PROTOCOLS.into_response();
+    let out = resp.headers_mut();
+    for (name, value) in upstream.headers() {
+        if name.as_str().starts_with("sec-websocket-") {
+            out.append(name.clone(), value.clone());
+        }
+    }
+    out.insert(header::CONNECTION, header::HeaderValue::from_static("Upgrade"));
+    out.insert(header::UPGRADE, header::HeaderValue::from_static("websocket"));
+
+    // Registered before the client hears of it, so a shutdown can't miss it.
+    let tunnel = st.tunnels.register(peers);
+    tokio::spawn(async move {
+        let client =
+            async { client.await.map(hyper_util::rt::TokioIo::new).map_err(|e| format!("connection lost: {e}")) };
+        let backend = async { upstream.upgrade().await.map_err(|e| format!("connection lost: {e}")) };
+        let ended = tunnel.run(client, backend, st.upstream_stream_idle).await;
+        st.log.send(LogRecord {
+            id: base.id,
+            ts: now(),
+            key_id: base.key_id,
+            model: base.model,
+            endpoint: base.endpoint,
+            status: StatusCode::SWITCHING_PROTOCOLS.as_u16(),
+            latency_ms: base.started.elapsed().as_millis() as u32,
+            ttfb_ms,
+            usage: metering::Usage::default(),
+            usage_source: "none",
+            error: ended.err(),
+            req_headers: base.req_headers,
+            resp_headers,
+            req_body: Bytes::new(),
+            resp_body: Bytes::new(),
+            queue_ms: None,
+            gpu: None,
+        });
+        // Only now: shutdown closes the log once no connection is listed.
+        drop(tunnel);
+    });
+    resp
 }
 
 pub(crate) struct LogBase {

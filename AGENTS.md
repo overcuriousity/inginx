@@ -41,6 +41,7 @@ https://github.com/overcuriousity/overcuriousity-dev-manifest/tree/v2026.11.3/ma
 - `src/routes.rs` which backend URL a client path maps to, and route mapping storage; `src/admin/routes.rs` the Routes page.
 - `src/gpu.rs` GPU time per request; `src/cost.rs` electricity rates and cost formulas.
 - `src/db.rs` SQLite; `src/logstore.rs` request log; `src/export.rs` JSONL and OTLP export; `src/ratelimit.rs` lockouts.
+- `src/tunnel.rs` open WebSocket connections: relays their bytes, lists them, ends them at shutdown.
 - `assets/` CSS, JS, vendored htmx and uPlot. `tests/integration.rs` end-to-end tests.
 
 ## Commands
