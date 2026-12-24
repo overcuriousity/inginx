@@ -1,6 +1,6 @@
 use super::dashboard::or_dash;
 use super::pages::{err500, fmt_ts, layout};
-use super::usage::fmt_duration;
+use super::usage::{self, fmt_duration};
 use crate::cost::{self, Rates};
 use crate::db::Db;
 use crate::proxy::AppState;
@@ -17,21 +17,13 @@ const PAGE_SIZE: i64 = 100;
 
 #[derive(Deserialize, Default, Clone)]
 pub struct LogQuery {
-    #[serde(default, deserialize_with = "empty_as_none")]
+    #[serde(default, deserialize_with = "usage::empty_as_none")]
     pub key: Option<i64>,
     pub model: Option<String>,
     pub status: Option<String>,
     pub from: Option<String>,
     pub to: Option<String>,
     pub page: Option<i64>,
-}
-
-/// The filter form sends `key=` for "any".
-fn empty_as_none<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<i64>, D::Error> {
-    match Option::<String>::deserialize(d)?.as_deref().map(str::trim) {
-        None | Some("") => Ok(None),
-        Some(s) => s.parse().map(Some).map_err(serde::de::Error::custom),
-    }
 }
 
 const GPU_COLS: &str = "r.gpu_prompt_ms, r.gpu_output_ms, r.gpu_unsplit_ms, r.first_token_ms, r.gen_ms";

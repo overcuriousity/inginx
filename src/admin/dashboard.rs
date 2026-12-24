@@ -21,6 +21,7 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub struct StatsQuery {
     pub range: Option<String>,
+    #[serde(default, deserialize_with = "usage::empty_as_none")]
     pub key_id: Option<i64>,
     pub model: Option<String>,
 }
@@ -628,6 +629,7 @@ pub struct ExportQuery {
     format: Option<String>,
     from: Option<String>,
     to: Option<String>,
+    #[serde(default, deserialize_with = "usage::empty_as_none")]
     key: Option<i64>,
     model: Option<String>,
 }
