@@ -1,7 +1,9 @@
 use crate::db::{unique_or, Db};
 use crate::keys::ApiKey;
+use crate::queue::{ModelRule, Rules};
 use anyhow::{Context, Result};
 use rusqlite::OptionalExtension;
+use std::collections::HashMap;
 
 const ALIAS_TAKEN: &str = "alias already in use";
 
@@ -256,9 +258,53 @@ pub async fn set_model_route_map(db: &Db, model_id: i64, map_id: Option<i64>) ->
     .await
 }
 
-pub async fn set_backend_limit(db: &Db, backend_id: i64, limit: Option<u32>) -> Result<()> {
+/// The queue settings of every backend.
+pub(crate) fn load_queue_rules(c: &rusqlite::Connection) -> Result<HashMap<i64, Rules>> {
+    let mut stmt = c.prepare("SELECT id, max_concurrent, capacity, switch_secs, linger_ms FROM backends")?;
+    let mut rules = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                Rules {
+                    max_concurrent: r.get(1)?,
+                    capacity: r.get(2)?,
+                    switch_secs: r.get(3)?,
+                    linger_ms: r.get(4)?,
+                    models: HashMap::new(),
+                },
+            ))
+        })?
+        .collect::<rusqlite::Result<HashMap<i64, Rules>>>()?;
+    let mut stmt = c.prepare("SELECT backend_id, upstream_name, cost, max_concurrent FROM model_queue")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, ModelRule { cost: r.get(2)?, max_concurrent: r.get(3)? }))
+    })?;
+    for row in rows {
+        let (backend, model, rule) = row?;
+        if let Some(r) = rules.get_mut(&backend) {
+            r.models.insert(model, rule);
+        }
+    }
+    Ok(rules)
+}
+
+/// Replaces a backend's queue settings.
+pub async fn set_queue_rules(db: &Db, backend_id: i64, rules: Rules) -> Result<()> {
     db.call(move |c| {
-        c.execute("UPDATE backends SET max_concurrent = ?1 WHERE id = ?2", rusqlite::params![limit, backend_id])?;
+        let tx = c.transaction()?;
+        let n = tx.execute(
+            "UPDATE backends SET max_concurrent = ?1, capacity = ?2, switch_secs = ?3, linger_ms = ?4 WHERE id = ?5",
+            rusqlite::params![rules.max_concurrent, rules.capacity, rules.switch_secs, rules.linger_ms, backend_id],
+        )?;
+        anyhow::ensure!(n > 0, "backend does not exist");
+        tx.execute("DELETE FROM model_queue WHERE backend_id = ?1", [backend_id])?;
+        for (model, rule) in rules.models.iter().filter(|(_, r)| **r != ModelRule::default()) {
+            tx.execute(
+                "INSERT INTO model_queue (backend_id, upstream_name, cost, max_concurrent) VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![backend_id, model, rule.cost, rule.max_concurrent],
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     })
     .await

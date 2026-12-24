@@ -44,7 +44,7 @@ pub struct AppState {
     /// Brute-force wall for `/v1` API-key authentication, keyed on the client
     /// address exactly as the admin login's is.
     pub api_throttle: Arc<LoginThrottle>,
-    /// Queues for backends with a concurrency limit.
+    /// Queues for backends with queue settings.
     pub queues: Arc<crate::queue::Queues>,
     /// GPU time of the requests now running, per backend.
     pub gpu: Arc<crate::gpu::GpuMeters>,
@@ -692,11 +692,12 @@ pub async fn proxy_handler(
         gpu: None,
     };
 
-    // A backend with a concurrency limit is reached through its queue.
-    if let Some(limit) = backend.max_concurrent {
+    // A backend with queue settings is reached through its queue.
+    let rules = cat.queue_rules(backend.id);
+    let queued_as = upstream_model.as_deref().unwrap_or("");
+    if rules.applies_to(queued_as) {
         let waited = Instant::now();
-        let model = upstream_model.as_deref().unwrap_or("");
-        let got = st.queues.acquire(backend.id, limit as usize, key.id, model, upstream_body.len()).await;
+        let got = st.queues.acquire(backend.id, &rules, key.id, queued_as, upstream_body.len()).await;
         log_base.queue_ms = Some(waited.elapsed().as_millis() as u32);
         match got {
             Ok(slot) => log_base.slot = Some(slot),
@@ -720,8 +721,9 @@ pub async fn proxy_handler(
     }
 
     // Metered from here: the queue is behind it, the backend's work begins.
-    // Text-only routes and plain GETs don't use the GPU.
-    let metered = model_id.is_some() && log_base.estimate_usage && method == Method::POST;
+    // Text-only routes, plain GETs and auxiliary models don't use the GPU.
+    let metered =
+        model_id.is_some() && log_base.estimate_usage && method == Method::POST && !rules.is_auxiliary(queued_as);
     let start_gpu = || metered.then(|| st.gpu.start(backend.id));
     log_base.gpu = start_gpu();
 

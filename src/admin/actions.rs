@@ -131,7 +131,10 @@ pub async fn rotate_key(State(st): State<AppState>, Path(id): Path<i64>) -> Resp
 // ---------------------------------------------------------------------------
 
 use super::pages::backends_area;
+use crate::queue::{ModelRule, Rules};
 use crate::registry;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 async fn render_backends(st: &AppState, notice: Option<String>) -> Response {
     match backends_area(st, notice).await {
@@ -198,27 +201,58 @@ fn sync_notice(sync: &registry::ModelSync) -> String {
         .join(" ")
 }
 
-pub async fn set_backend_limit(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
-    let fields = form_fields(&body);
-    let raw = fields.iter().find(|(k, _)| k == "max_concurrent").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
-    let limit = if raw.is_empty() {
-        None
-    } else {
-        match raw.parse::<u32>() {
-            Ok(n) if (1..=64).contains(&n) => Some(n),
-            _ => {
-                return render_backends(
-                    &st,
-                    Some("Concurrency limit must be an integer from 1 to 64, or empty for unlimited.".into()),
-                )
-                .await
-            }
+/// An optional whole number from a form field; empty clears it.
+fn optional_number(raw: &str, range: RangeInclusive<u32>, name: &str) -> Result<Option<u32>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse()
+        .ok()
+        .filter(|n| range.contains(n))
+        .map(Some)
+        .ok_or_else(|| format!("{name} must be an integer from {} to {}, or empty.", range.start(), range.end()))
+}
+
+const MAX_COST: u32 = 1_000_000_000;
+
+/// `rules` with the submitted fields changed: `max_concurrent`, `capacity`,
+/// `switch_secs`, `linger_ms`, and `cost.<model>` and `parallel.<model>` by the backend's model name.
+fn changed_rules(mut rules: Rules, fields: &[(String, String)]) -> Result<Rules, String> {
+    for (name, raw) in fields {
+        let raw = raw.trim();
+        if name == "max_concurrent" {
+            rules.max_concurrent = optional_number(raw, 1..=64, "Concurrency limit")?;
+        } else if name == "capacity" {
+            rules.capacity = optional_number(raw, 1..=MAX_COST, "Capacity")?;
+        } else if name == "switch_secs" {
+            rules.switch_secs = optional_number(raw, 1..=86_400, "Switch after")?;
+        } else if name == "linger_ms" {
+            rules.linger_ms = optional_number(raw, 0..=60_000, "Wait before a swap")?;
+        } else if let Some(model) = name.strip_prefix("cost.") {
+            let cost = optional_number(raw, 0..=MAX_COST, &format!("Cost of {model}"))?;
+            rules.models.entry(model.into()).or_default().cost = cost;
+        } else if let Some(model) = name.strip_prefix("parallel.") {
+            let limit = optional_number(raw, 1..=64, &format!("Limit of {model}"))?;
+            rules.models.entry(model.into()).or_default().max_concurrent = limit;
         }
+    }
+    rules.models.retain(|_, r| *r != ModelRule::default());
+    Ok(rules)
+}
+
+pub async fn set_queue_rules(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
+    let current = match st.db.catalog() {
+        Ok(cat) => cat.queue_rules(id),
+        Err(e) => return err500(e),
     };
-    match registry::set_backend_limit(&st.db, id, limit).await {
+    let rules = match changed_rules((*current).clone(), &form_fields(&body)) {
+        Ok(r) => r,
+        Err(e) => return render_backends(&st, Some(e)).await,
+    };
+    match registry::set_queue_rules(&st.db, id, rules.clone()).await {
         Ok(()) => {
-            // Requests already waiting follow the new limit now.
-            st.queues.set_limit(id, limit);
+            // Requests already waiting follow the new settings now.
+            st.queues.set_rules(id, Arc::new(rules));
             render_backends(&st, None).await
         }
         Err(e) => err500(e),

@@ -213,6 +213,10 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
     for b in &backends {
         health.push(backend_up(&st.http, b).await);
     }
+    let catalog = match st.db.catalog() {
+        Ok(c) => c,
+        Err(e) => return err500(e),
+    };
     let health_measure = html! {
         div class="measure" {
             div class="measure-figure" {
@@ -227,8 +231,8 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
     let body = html! {
         (range_picker("/admin", r))
         (measures(&totals, &rates, Some(health_measure)))
-        @for b in backends.iter().filter(|b| b.max_concurrent.is_some()) {
-            div { strong { (b.name) } " " (super::pages::queue_load(&st, b)) }
+        @for b in backends.iter().filter(|b| catalog.queue_rules(b.id).in_use()) {
+            div { strong { (b.name) } " " (super::pages::queue_load(&st, b.id, &catalog)) }
         }
         (charts(&format!("/admin/api/stats?range={}", r.key), r.bucket_secs))
         (breakdown_table("Top models", &top_models, None, &rates, usage::By::Model))

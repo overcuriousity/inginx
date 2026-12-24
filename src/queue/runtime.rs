@@ -1,7 +1,7 @@
-//! The live queues: one per backend with a concurrency limit.
+//! The live queues: one per backend with queue settings.
 
-use super::{pick, Ledger, Snapshot, Waiting};
-use std::collections::HashMap;
+use super::{pick, Ledger, Pick, Rules, Snapshot, Waiting};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -43,11 +43,41 @@ pub enum QueueRefusal {
 #[derive(Debug, Clone)]
 pub struct BackendLoad {
     pub backend_id: i64,
-    pub limit: usize,
-    pub running: usize,
-    pub waiting: usize,
-    pub hot: Option<String>,
+    pub running: Vec<Running>,
+    /// Waiting requests per model with the longest wait, longest first.
+    pub waiting: Vec<(String, usize, Duration)>,
+    /// Models the backend probably still holds, the last used first.
+    pub loaded: Vec<String>,
+    /// The model whose wait forces a switch next, and in how long.
+    pub next_switch: Option<(String, Duration)>,
+    /// Swaps since the start of inginx.
+    pub swap_count: u64,
+    /// The latest of them, newest first.
+    pub swaps: Vec<Swap>,
 }
+
+#[derive(Debug, Clone)]
+pub struct Running {
+    pub model: String,
+    pub key_id: i64,
+    pub elapsed: Duration,
+    /// The model costs nothing, so it runs beside the queue.
+    pub auxiliary: bool,
+}
+
+/// A model sent to the backend that pushed out others, as far as inginx knows.
+#[derive(Debug, Clone)]
+pub struct Swap {
+    /// Unix seconds.
+    pub at: i64,
+    pub model: String,
+    pub displaced: Vec<String>,
+    /// It had waited past the deadline while the displaced models still had
+    /// requests waiting. Otherwise they had none left.
+    pub forced: bool,
+}
+
+const SWAPS_KEPT: usize = 10;
 
 struct Waiter {
     tx: oneshot::Sender<Slot>,
@@ -55,18 +85,102 @@ struct Waiter {
     bytes: usize,
 }
 
+/// A request that holds a slot.
+struct Active {
+    seq: u64,
+    key_id: i64,
+    model: String,
+    started_ms: u64,
+}
+
 #[derive(Default)]
 struct BackendQueue {
-    limit: usize,
-    running: usize,
-    /// All running requests share one model; see `pick`.
-    running_model: Option<String>,
-    hot: Option<String>,
+    rules: Arc<Rules>,
+    active: Vec<Active>,
+    /// Models the backend probably still holds, the last used first. Together
+    /// they fit its capacity, and every running model that costs something is
+    /// among them.
+    loaded: Vec<String>,
     waiting: Vec<Waiting>,
     waiters: HashMap<u64, Waiter>,
     ledger: Ledger,
-    /// When each model last lost the GPU to another; see `pick`.
+    /// When each model last lost its place to another; see `pick`.
     lost_at: HashMap<String, u64>,
+    /// When the last request of a model that costs something ended.
+    last_done: Option<u64>,
+    /// When a timer will decide again.
+    wake_at: Option<u64>,
+    swap_count: u64,
+    /// Newest first.
+    swaps: VecDeque<Swap>,
+}
+
+impl BackendQueue {
+    /// Running requests per model.
+    fn running(&self) -> HashMap<String, usize> {
+        let mut running = HashMap::new();
+        for a in &self.active {
+            *running.entry(a.model.clone()).or_insert(0) += 1;
+        }
+        running
+    }
+
+    fn deadline_ms(&self, cfg: &QueueConfig) -> u64 {
+        self.rules.switch_secs.map_or(cfg.switch_deadline.as_millis() as u64, |s| u64::from(s) * 1000)
+    }
+
+    /// Calls `f` with the state `pick` decides on.
+    fn with_snapshot<R>(&mut self, cfg: &QueueConfig, now: u64, f: impl FnOnce(&Snapshot) -> R) -> R {
+        f(&Snapshot {
+            waiting: &self.waiting,
+            rules: &self.rules,
+            running: &self.running(),
+            loaded: &self.loaded,
+            usage_ms: &self.ledger.usage(now, cfg.fairness_window.as_millis() as u64),
+            lost_at_ms: &self.lost_at,
+            now_ms: now,
+            deadline_ms: self.deadline_ms(cfg),
+            last_done_ms: self.last_done,
+        })
+    }
+
+    /// Notes that `model` was sent a request, which may have pushed out others.
+    fn touch(&mut self, model: &str, now: u64) {
+        if self.rules.cost(model) > 0 {
+            self.loaded.retain(|m| m != model);
+            self.loaded.insert(0, model.to_string());
+        }
+        let displaced = self.forget_displaced(now);
+        if displaced.is_empty() {
+            return;
+        }
+        self.swap_count += 1;
+        let forced = self.waiting.iter().any(|w| displaced.contains(&w.model));
+        self.swaps.push_front(Swap { at: crate::db::now(), model: model.to_string(), displaced, forced });
+        self.swaps.truncate(SWAPS_KEPT);
+    }
+
+    /// Drops the models from `loaded` that no longer fit, the last used stay.
+    /// Returns the dropped ones.
+    fn forget_displaced(&mut self, now: u64) -> Vec<String> {
+        let running = self.running();
+        let is_running = |m: &String| running.contains_key(m);
+        let mut used: u64 = running.keys().map(|m| self.rules.cost(m)).fold(0, u64::saturating_add);
+        let (kept, lost): (Vec<String>, Vec<String>) = std::mem::take(&mut self.loaded).into_iter().partition(|m| {
+            let cost = self.rules.cost(m);
+            if is_running(m) {
+                return true;
+            }
+            let fits = cost > 0 && used.saturating_add(cost) <= self.rules.capacity();
+            if fits {
+                used += cost;
+            }
+            fits
+        });
+        self.loaded = kept;
+        self.lost_at.extend(lost.iter().map(|m| (m.clone(), now)));
+        lost
+    }
 }
 
 #[derive(Default)]
@@ -87,8 +201,7 @@ pub struct Queues {
 pub struct Slot {
     queues: Arc<Queues>,
     backend_id: i64,
-    key_id: i64,
-    started: Instant,
+    seq: u64,
 }
 
 impl Drop for Slot {
@@ -98,11 +211,13 @@ impl Drop for Slot {
             let mut inner = q.lock();
             let now = q.now_ms();
             if let Some(b) = inner.backends.get_mut(&self.backend_id) {
-                b.running = b.running.saturating_sub(1);
-                if b.running == 0 {
-                    b.running_model = None;
+                if let Some(i) = b.active.iter().position(|a| a.seq == self.seq) {
+                    let done = b.active.swap_remove(i);
+                    if b.rules.cost(&done.model) > 0 {
+                        b.ledger.record(done.key_id, now, now - done.started_ms);
+                        b.last_done = Some(now);
+                    }
                 }
-                b.ledger.record(self.key_id, now, self.started.elapsed().as_millis() as u64);
             }
             q.schedule(&mut inner, self.backend_id)
         };
@@ -163,19 +278,14 @@ impl Queues {
         let mut undelivered = Vec::new();
         let now = self.now_ms();
         while let Some(b) = inner.backends.get_mut(&backend_id) {
-            let usage = b.ledger.usage(now, self.cfg.fairness_window.as_millis() as u64);
-            let chosen = pick(&Snapshot {
-                waiting: &b.waiting,
-                hot: b.hot.as_deref(),
-                running_model: b.running_model.as_deref(),
-                running: b.running,
-                limit: b.limit,
-                usage_ms: &usage,
-                lost_at_ms: &b.lost_at,
-                now_ms: now,
-                deadline_ms: self.cfg.switch_deadline.as_millis() as u64,
-            });
-            let Some(seq) = chosen else { break };
+            let seq = match b.with_snapshot(&self.cfg, now, pick) {
+                Pick::Run(seq) => seq,
+                Pick::WaitUntil(at) => {
+                    self.wake_at(b, backend_id, at);
+                    break;
+                }
+                Pick::Nothing => break,
+            };
             match self.dispatch(inner, backend_id, seq, now) {
                 Some(Err(slot)) => undelivered.push(slot),
                 Some(Ok(())) => {}
@@ -185,6 +295,30 @@ impl Queues {
         undelivered
     }
 
+    /// Decides again at `at`, unless a timer for that time already runs.
+    fn wake_at(self: &Arc<Self>, b: &mut BackendQueue, backend_id: i64, at: u64) {
+        if b.wake_at == Some(at) {
+            return;
+        }
+        b.wake_at = Some(at);
+        let queues = Arc::downgrade(self);
+        let when = self.epoch + Duration::from_millis(at);
+        tokio::spawn(async move {
+            tokio::time::sleep_until(when).await;
+            let Some(q) = queues.upgrade() else { return };
+            let undelivered = {
+                let mut inner = q.lock();
+                match inner.backends.get_mut(&backend_id) {
+                    Some(b) if b.wake_at == Some(at) => b.wake_at = None,
+                    // Another timer took over.
+                    _ => return,
+                }
+                q.schedule(&mut inner, backend_id)
+            };
+            drop(undelivered);
+        });
+    }
+
     /// Hands waiter `seq` its slot. `Some(Err(slot))` when its client is
     /// gone; the caller drops that slot once the lock is released.
     fn dispatch(self: &Arc<Self>, inner: &mut Inner, backend_id: i64, seq: u64, now: u64) -> Option<Result<(), Slot>> {
@@ -192,25 +326,21 @@ impl Queues {
         let pos = b.waiting.iter().position(|w| w.seq == seq)?;
         let w = b.waiting.remove(pos);
         let waiter = b.waiters.remove(&seq)?;
-        b.running += 1;
-        b.running_model = Some(w.model.clone());
-        if let Some(prev) = b.hot.take().filter(|h| *h != w.model) {
-            b.lost_at.insert(prev, now);
-        }
-        b.hot = Some(w.model);
+        b.active.push(Active { seq, key_id: w.key_id, model: w.model.clone(), started_ms: now });
+        b.touch(&w.model, now);
         inner.waiting_bytes -= waiter.bytes;
-        let slot = Slot { queues: self.clone(), backend_id, key_id: w.key_id, started: Instant::now() };
+        let slot = Slot { queues: self.clone(), backend_id, seq };
         Some(waiter.tx.send(slot))
     }
 
-    /// Waits for a slot on `backend_id`, which allows `limit` requests at
-    /// once (the latest value passed wins). `model` is the backend's model
+    /// Waits for a slot on `backend_id`, which runs what `rules` allow (the
+    /// latest ones passed win). `model` is the backend's model
     /// name; `body_bytes` counts against the waiting-bytes budget only if the
     /// request has to wait.
     pub async fn acquire(
         self: &Arc<Self>,
         backend_id: i64,
-        limit: usize,
+        rules: &Arc<Rules>,
         key_id: i64,
         model: &str,
         body_bytes: usize,
@@ -222,7 +352,10 @@ impl Queues {
             inner.next_seq += 1;
             let now = self.now_ms();
             let b = inner.backends.entry(backend_id).or_default();
-            b.limit = limit.max(1);
+            if b.rules != *rules {
+                b.rules = rules.clone();
+                b.forget_displaced(now);
+            }
             b.waiting.push(Waiting { seq, key_id, model: model.to_string(), arrived_ms: now });
             b.waiters.insert(seq, Waiter { tx, bytes: 0 });
             let undelivered = self.schedule(&mut inner, backend_id);
@@ -256,43 +389,56 @@ impl Queues {
         res
     }
 
-    /// Applies a changed limit to the requests already waiting. `None` means
-    /// no queue: every waiter goes now, whatever its model.
-    pub fn set_limit(self: &Arc<Self>, backend_id: i64, limit: Option<u32>) {
+    /// Applies changed settings to the requests already waiting.
+    pub fn set_rules(self: &Arc<Self>, backend_id: i64, rules: Arc<Rules>) {
         let undelivered = {
             let mut inner = self.lock();
+            let now = self.now_ms();
             let Some(b) = inner.backends.get_mut(&backend_id) else { return };
-            match limit {
-                Some(n) => {
-                    b.limit = (n as usize).max(1);
-                    self.schedule(&mut inner, backend_id)
-                }
-                None => {
-                    b.limit = usize::MAX;
-                    let mut seqs: Vec<(u64, u64)> = b.waiting.iter().map(|w| (w.arrived_ms, w.seq)).collect();
-                    seqs.sort_unstable();
-                    let now = self.now_ms();
-                    seqs.into_iter()
-                        .filter_map(|(_, seq)| self.dispatch(&mut inner, backend_id, seq, now))
-                        .filter_map(Result::err)
-                        .collect()
-                }
-            }
+            b.rules = rules;
+            b.forget_displaced(now);
+            self.schedule(&mut inner, backend_id)
         };
         drop(undelivered);
     }
 
+    pub fn default_switch_secs(&self) -> u64 {
+        self.cfg.switch_deadline.as_secs()
+    }
+
     pub fn loads(&self) -> Vec<BackendLoad> {
-        let inner = self.lock();
+        let mut inner = self.lock();
+        let now = self.now_ms();
         let mut out: Vec<BackendLoad> = inner
             .backends
-            .iter()
-            .map(|(id, b)| BackendLoad {
-                backend_id: *id,
-                limit: b.limit,
-                running: b.running,
-                waiting: b.waiting.len(),
-                hot: b.hot.clone(),
+            .iter_mut()
+            .map(|(id, b)| {
+                let since = |ms: u64| Duration::from_millis(now.saturating_sub(ms));
+                let mut waiting: HashMap<&str, (usize, u64)> = HashMap::new();
+                for w in &b.waiting {
+                    let e = waiting.entry(&w.model).or_insert((0, w.arrived_ms));
+                    *e = (e.0 + 1, e.1.min(w.arrived_ms));
+                }
+                let mut waiting: Vec<_> =
+                    waiting.into_iter().map(|(m, (n, oldest))| (m.to_string(), n, since(oldest))).collect();
+                waiting.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+                let running = b.active.iter().map(|a| Running {
+                    model: a.model.clone(),
+                    key_id: a.key_id,
+                    elapsed: since(a.started_ms),
+                    auxiliary: b.rules.cost(&a.model) == 0,
+                });
+                BackendLoad {
+                    backend_id: *id,
+                    running: running.collect(),
+                    waiting,
+                    loaded: b.loaded.clone(),
+                    next_switch: b
+                        .with_snapshot(&self.cfg, now, |s| s.next_switch())
+                        .map(|(m, due)| (m, Duration::from_millis(due.saturating_sub(now)))),
+                    swap_count: b.swap_count,
+                    swaps: b.swaps.iter().cloned().collect(),
+                }
             })
             .collect();
         out.sort_by_key(|l| l.backend_id);
@@ -303,8 +449,13 @@ impl Queues {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::ModelRule;
     use std::time::Duration;
     use tokio::sync::mpsc;
+
+    fn limit(n: u32) -> Arc<Rules> {
+        Arc::new(Rules { linger_ms: Some(0), ..Rules::limit_only(n) })
+    }
 
     fn queues(f: impl FnOnce(&mut QueueConfig)) -> Arc<Queues> {
         let mut cfg = QueueConfig::default();
@@ -316,7 +467,7 @@ mod tests {
     /// it holds a slot, then holds it until `release` fires.
     fn waiter(
         q: &Arc<Queues>,
-        limit: usize,
+        max: u32,
         key: i64,
         model: &'static str,
         label: &'static str,
@@ -325,7 +476,7 @@ mod tests {
         let (release, released) = tokio::sync::oneshot::channel::<()>();
         let q = q.clone();
         let h = tokio::spawn(async move {
-            let slot = q.acquire(1, limit, key, model, 0).await.unwrap();
+            let slot = q.acquire(1, &limit(max), key, model, 0).await.unwrap();
             done.send(label).unwrap();
             let _ = released.await;
             drop(slot);
@@ -377,71 +528,71 @@ mod tests {
     #[tokio::test]
     async fn cancelled_waiter_leaves_the_queue() {
         let q = queues(|_| {});
-        let held = q.acquire(1, 1, 1, "A", 0).await.unwrap();
+        let held = q.acquire(1, &limit(1), 1, "A", 0).await.unwrap();
         let q2 = q.clone();
         let gone = tokio::spawn(async move {
-            let _ = q2.acquire(1, 1, 2, "A", 5).await;
+            let _ = q2.acquire(1, &limit(1), 2, "A", 5).await;
         });
         settle().await;
-        assert_eq!(q.loads()[0].waiting, 1);
+        assert_eq!(q.loads()[0].waiting.len(), 1);
         gone.abort();
         settle().await;
-        assert_eq!(q.loads()[0].waiting, 0);
+        assert_eq!(q.loads()[0].waiting.len(), 0);
         drop(held);
-        let again = tokio::time::timeout(Duration::from_secs(1), q.acquire(1, 1, 3, "A", 0)).await;
+        let again = tokio::time::timeout(Duration::from_secs(1), q.acquire(1, &limit(1), 3, "A", 0)).await;
         assert!(again.unwrap().is_ok());
     }
 
     #[tokio::test]
     async fn slot_granted_to_a_gone_client_is_released() {
         let q = queues(|_| {});
-        let held = q.acquire(1, 1, 1, "A", 0).await.unwrap();
+        let held = q.acquire(1, &limit(1), 1, "A", 0).await.unwrap();
         let q2 = q.clone();
         let gone = tokio::spawn(async move {
-            let _ = q2.acquire(1, 1, 2, "A", 0).await;
+            let _ = q2.acquire(1, &limit(1), 2, "A", 0).await;
         });
         settle().await;
         // The grant and the client going away race: drop the slot and abort
         // the waiter together.
         drop(held);
         gone.abort();
-        let third = tokio::time::timeout(Duration::from_secs(1), q.acquire(1, 1, 3, "A", 0)).await;
+        let third = tokio::time::timeout(Duration::from_secs(1), q.acquire(1, &limit(1), 3, "A", 0)).await;
         let third = third.unwrap().unwrap();
-        assert_eq!(q.loads()[0].running, 1);
+        assert_eq!(q.loads()[0].running.len(), 1);
         drop(third);
     }
 
     #[tokio::test]
     async fn wait_cap_times_out() {
         let q = queues(|c| c.max_wait = Some(Duration::from_millis(100)));
-        let _held = q.acquire(1, 1, 1, "A", 0).await.unwrap();
-        assert!(matches!(q.acquire(1, 1, 2, "A", 0).await, Err(QueueRefusal::TimedOut)));
-        assert_eq!(q.loads()[0].waiting, 0);
+        let _held = q.acquire(1, &limit(1), 1, "A", 0).await.unwrap();
+        assert!(matches!(q.acquire(1, &limit(1), 2, "A", 0).await, Err(QueueRefusal::TimedOut)));
+        assert_eq!(q.loads()[0].waiting.len(), 0);
     }
 
     #[tokio::test]
     async fn full_by_count() {
         let q = queues(|c| c.max_waiting = 1);
-        let _held = q.acquire(1, 1, 1, "A", 0).await.unwrap();
+        let _held = q.acquire(1, &limit(1), 1, "A", 0).await.unwrap();
         let q2 = q.clone();
         let _w = tokio::spawn(async move {
-            let _ = q2.acquire(1, 1, 2, "A", 0).await;
+            let _ = q2.acquire(1, &limit(1), 2, "A", 0).await;
         });
         settle().await;
-        assert!(matches!(q.acquire(1, 1, 3, "A", 0).await, Err(QueueRefusal::Full)));
+        assert!(matches!(q.acquire(1, &limit(1), 3, "A", 0).await, Err(QueueRefusal::Full)));
     }
 
     #[tokio::test]
     async fn full_by_bytes() {
         let q = queues(|c| c.max_waiting_bytes = 10);
-        let _held = q.acquire(1, 1, 1, "A", 0).await.unwrap();
-        assert!(matches!(q.acquire(1, 1, 2, "A", 11).await, Err(QueueRefusal::Full)));
+        let _held = q.acquire(1, &limit(1), 1, "A", 0).await.unwrap();
+        assert!(matches!(q.acquire(1, &limit(1), 2, "A", 11).await, Err(QueueRefusal::Full)));
     }
 
     #[tokio::test]
     async fn oversized_body_with_a_free_slot_is_served() {
         let q = queues(|c| c.max_waiting_bytes = 10);
-        assert!(q.acquire(1, 1, 1, "A", 11).await.is_ok());
+        assert!(q.acquire(1, &limit(1), 1, "A", 11).await.is_ok());
     }
 
     #[tokio::test]
@@ -476,18 +627,18 @@ mod tests {
         let q = queues(|_| {});
         let q2 = q.clone();
         let h = tokio::spawn(async move {
-            let _slot = q2.acquire(1, 1, 1, "A", 0).await.unwrap();
+            let _slot = q2.acquire(1, &limit(1), 1, "A", 0).await.unwrap();
             panic!("handler blew up");
         });
         assert!(h.await.is_err());
-        let next = tokio::time::timeout(Duration::from_secs(1), q.acquire(1, 1, 2, "A", 0)).await;
+        let next = tokio::time::timeout(Duration::from_secs(1), q.acquire(1, &limit(1), 2, "A", 0)).await;
         assert!(next.unwrap().is_ok());
     }
 
     #[tokio::test]
     async fn usage_is_recorded_on_release() {
         let q = queues(|_| {});
-        let s = q.acquire(1, 1, 1, "A", 0).await.unwrap();
+        let s = q.acquire(1, &limit(1), 1, "A", 0).await.unwrap();
         tokio::time::sleep(Duration::from_millis(50)).await;
         drop(s);
         let (tx, mut rx) = mpsc::unbounded_channel();
@@ -515,12 +666,12 @@ mod tests {
         let (_r3, _h3) = waiter(&q, 1, 3, "B", "w3", tx.clone());
         settle().await;
         assert_eq!(rx.try_recv().unwrap(), "w1");
-        q.set_limit(1, None);
+        q.set_rules(1, Arc::default());
         settle().await;
         let mut got = vec![rx.try_recv().unwrap(), rx.try_recv().unwrap()];
         got.sort();
         assert_eq!(got, ["w2", "w3"]);
-        assert_eq!(q.loads()[0].waiting, 0);
+        assert_eq!(q.loads()[0].waiting.len(), 0);
     }
 
     #[tokio::test]
@@ -533,8 +684,68 @@ mod tests {
         settle().await;
         assert_eq!(rx.try_recv().unwrap(), "w1");
         assert!(rx.try_recv().is_err());
-        q.set_limit(1, Some(2));
+        q.set_rules(1, limit(2));
         settle().await;
         assert_eq!(rx.try_recv().unwrap(), "w2");
+    }
+
+    /// `a` and `b` fill the backend alone, `c` costs nothing.
+    fn timed(switch_secs: u32, linger_ms: u32) -> Arc<Rules> {
+        let c = ModelRule { cost: Some(0), max_concurrent: None };
+        Arc::new(Rules {
+            max_concurrent: Some(1),
+            switch_secs: Some(switch_secs),
+            linger_ms: Some(linger_ms),
+            models: [("c".to_string(), c)].into(),
+            ..Rules::default()
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_follow_up_within_the_pause_saves_two_swaps() {
+        let q = queues(|_| {});
+        let rules = timed(30, 2_000);
+        let first = q.acquire(1, &rules, 1, "a", 0).await.unwrap();
+        let (q2, r2) = (q.clone(), rules.clone());
+        let other = tokio::spawn(async move { drop(q2.acquire(1, &r2, 2, "b", 0).await.unwrap()) });
+        settle().await;
+        drop(first);
+        tokio::time::sleep(Duration::from_millis(1_500)).await;
+        drop(q.acquire(1, &rules, 1, "a", 0).await.unwrap());
+        assert!(!other.is_finished());
+        assert_eq!(q.loads()[0].swap_count, 0);
+
+        let paused = Instant::now();
+        other.await.unwrap();
+        assert_eq!(paused.elapsed().as_millis(), 2_000, "the timer starts it without another request");
+        let load = &q.loads()[0];
+        assert_eq!((load.swap_count, load.swaps[0].forced), (1, false));
+        assert_eq!((load.swaps[0].model.as_str(), load.swaps[0].displaced.join(",")), ("b", "a".into()));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_load_tells_what_runs_waits_and_switches() {
+        let q = queues(|_| {});
+        let rules = timed(10, 0);
+        let held = q.acquire(1, &rules, 7, "a", 0).await.unwrap();
+        let _beside = q.acquire(1, &rules, 8, "c", 0).await.unwrap();
+        let mut waiting = Vec::new();
+        for model in ["b", "b", "a"] {
+            let (q, rules) = (q.clone(), rules.clone());
+            waiting.push(tokio::spawn(async move { q.acquire(1, &rules, 9, model, 0).await }));
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let load = q.loads().remove(0);
+        let running: Vec<_> = load.running.iter().map(|r| (r.model.as_str(), r.key_id, r.auxiliary)).collect();
+        assert_eq!(running, [("a", 7, false), ("c", 8, true)]);
+        assert_eq!(load.waiting[0], ("b".into(), 2, Duration::from_secs(3)));
+        assert_eq!(load.waiting[1], ("a".into(), 1, Duration::from_secs(1)));
+        assert_eq!(load.next_switch, Some(("b".into(), Duration::from_secs(7))));
+
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        assert_eq!(q.loads()[0].next_switch, Some(("b".into(), Duration::ZERO)), "a running request is not cut off");
+        drop(held);
+        let _b = waiting.remove(0).await.unwrap().unwrap();
+        assert!(q.loads()[0].swaps[0].forced, "a still had a request waiting");
     }
 }

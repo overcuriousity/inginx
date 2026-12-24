@@ -45,10 +45,14 @@ the common single-operator case:
   `x-request-id` is kept in the logged headers but not used.
 - **A queue that keeps the loaded model busy.** Give a backend a
   concurrency limit and requests past it wait. The queue runs as many
-  requests in a row as it can for the model already in VRAM, switches when
-  another model's oldest request has waited 30 s, never runs two models at
-  once, and serves the key with the least recent compute time first. Built
-  for llama-swap and other one-model-at-a-time backends.
+  requests in a row as it can for the model already in VRAM and switches when
+  none is left or another model's oldest request has waited 30 s. It serves
+  the key with the least recent compute time first. Tell it what the backend
+  can keep loaded and what each model costs, and models that fit together
+  count as one group, while models on the CPU (cost 0) run beside the queue.
+  The *Backends* page shows what runs, waits and is probably loaded, the next
+  switch and the last swaps. Built for llama-swap and other backends that load
+  models on demand.
 - **Full-fidelity request logging**: every request/response body stored
   verbatim (zstd-compressed) in SQLite, browsable in the GUI, with
   age/size-based retention and export as **native JSONL** or **OpenTelemetry
@@ -136,7 +140,7 @@ api_auth_max_failures = 20       # failed API keys from one IP before lockout
 api_auth_lockout_secs = 300      # base lockout, doubles while it keeps failing
 model_sync_interval_secs = 600   # sync each backend's model list from /models (0 = off)
 log_queue_max_bytes = 268435456  # bodies waiting to be logged; beyond, rows keep usage but drop bodies
-queue_switch_deadline_secs = 30  # another model's oldest request forces a switch after this
+queue_switch_deadline_secs = 30  # another model's oldest request forces a switch after this; a backend can have its own
 queue_max_wait_secs = 0          # 0 = a queued request waits as long as its client does; else 503
 queue_fairness_window_secs = 300 # compute time per key counted over this window
 queue_max_waiting = 256          # waiting requests per backend before 429

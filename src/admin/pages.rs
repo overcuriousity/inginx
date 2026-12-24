@@ -1,5 +1,7 @@
+use crate::catalog::Catalog;
 use crate::db::Db;
 use crate::proxy::AppState;
+use crate::queue::{Rules, DEFAULT_LINGER_MS};
 use anyhow::Result;
 use axum::{
     extract::{Path, Request, State},
@@ -8,6 +10,8 @@ use axum::{
     response::{Html, IntoResponse, Response},
 };
 use maud::{html, Html as Markup, DOCTYPE};
+use std::collections::BTreeSet;
+use std::time::Duration;
 
 /// One Content-Security-Policy for the whole admin. It is strict because it
 /// can be: every script and style is a served, same-origin file, so nothing
@@ -487,16 +491,154 @@ fn ago(ts: i64) -> String {
     }
 }
 
-/// `Running r of n · Waiting w · Hot model m` for a backend with a
-/// concurrency limit; empty for one without.
-pub(crate) fn queue_load(st: &AppState, b: &crate::registry::Backend) -> Markup {
-    let Some(limit) = b.max_concurrent else { return html! {} };
-    let load = st.queues.loads().into_iter().find(|l| l.backend_id == b.id);
-    let (running, waiting, hot) = load.map_or((0, 0, None), |l| (l.running, l.waiting, l.hot));
+/// `850 ms`, `12 s` or `3 min 5 s`.
+fn fmt_wait(d: Duration) -> String {
+    match d.as_secs() {
+        0 => format!("{} ms", d.as_millis()),
+        s if s < 60 => format!("{s} s"),
+        s => format!("{} min {} s", s / 60, s % 60),
+    }
+}
+
+/// What a backend's queue is doing. app.js polls it while the tab is visible.
+/// Empty for a backend without queue settings.
+pub(crate) fn queue_load(st: &AppState, backend_id: i64, catalog: &Catalog) -> Markup {
+    let rules = catalog.queue_rules(backend_id);
+    if !rules.in_use() {
+        return html! {};
+    }
+    let load = st.queues.loads().into_iter().find(|l| l.backend_id == backend_id);
+    let name = |m: &str| if m.is_empty() { "no model".to_string() } else { m.to_string() };
+    let names = |models: &[String]| models.iter().map(|m| name(m)).collect::<Vec<_>>().join(", ");
+    let queued = |auxiliary: bool| load.iter().flat_map(|l| &l.running).filter(|r| r.auxiliary == auxiliary).count();
+    let (running, beside) = (queued(false), queued(true));
+    let waiting: usize = load.iter().flat_map(|l| &l.waiting).map(|(_, n, _)| n).sum();
     html! {
-        p class="hint" {
-            "Running " (running) " of " (limit) " · Waiting " (waiting) " · Hot model "
-            (hot.filter(|h| !h.is_empty()).unwrap_or_else(|| "—".into()))
+        div class="queue-load" data-poll hx-get=(format!("/admin/backends/{backend_id}/queue"))
+            hx-trigger="poll" hx-target="this" hx-swap="outerHTML" hx-request=r#"{"timeout":10000}"# {
+            p class="hint" {
+                "Running " (running) @if let Some(limit) = rules.max_concurrent { " of " (limit) }
+                @if beside > 0 { " · Beside the queue " (beside) }
+                " · Waiting " (waiting)
+                " · Probably loaded " (load.as_ref().map(|l| names(&l.loaded)).filter(|n| !n.is_empty()).unwrap_or_else(|| "—".into()))
+            }
+            @if let Some(l) = &load {
+                @if !l.running.is_empty() || !l.waiting.is_empty() {
+                    table class="grid" {
+                        thead { tr { th { "Model" } th { "State" } th class="num" { "For" } } }
+                        tbody {
+                            @for r in &l.running {
+                                tr {
+                                    td class="mono" { (name(&r.model)) }
+                                    td {
+                                        "Running" @if r.auxiliary { " beside the queue" }
+                                        " for " (catalog.key_name(r.key_id).unwrap_or("a revoked key"))
+                                    }
+                                    td class="num" { (fmt_wait(r.elapsed)) }
+                                }
+                            }
+                            @for (model, n, longest) in &l.waiting {
+                                tr {
+                                    td class="mono" { (name(model)) }
+                                    td { (n) " waiting" }
+                                    td class="num" { (fmt_wait(*longest)) }
+                                }
+                            }
+                        }
+                    }
+                }
+                @if let Some((model, left)) = &l.next_switch {
+                    p class="hint" {
+                        "Next switch: " span class="mono" { (name(model)) }
+                        @if left.is_zero() { ", as soon as the running request ends." }
+                        @else { ", in " (fmt_wait(*left)) " at the latest." }
+                    }
+                }
+                @if !l.swaps.is_empty() {
+                    details class="advanced" data-keep-open=(format!("swaps-{backend_id}")) {
+                        summary { (l.swap_count) @if l.swap_count == 1 { " model swap" } @else { " model swaps" } " since inginx started" }
+                        table class="grid" {
+                            thead { tr { th { "Time (UTC)" } th { "Loaded" } th { "Pushed out" } th { "Reason" } } }
+                            tbody {
+                                @for s in &l.swaps {
+                                    tr {
+                                        td { (fmt_ts(s.at)) }
+                                        td class="mono" { (name(&s.model)) }
+                                        td class="mono" { (names(&s.displaced)) }
+                                        td { @if s.forced { "Waited too long" } @else { "Nothing left for the loaded models" } }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub async fn queue_load_part(State(st): State<AppState>, Path(id): Path<i64>) -> Response {
+    match st.db.catalog() {
+        Ok(cat) => Html(queue_load(&st, id, &cat).into_string()).into_response(),
+        Err(e) => err500(e),
+    }
+}
+
+/// The form for one backend's queue settings. `models` are its model names.
+fn queue_form(backend_id: i64, rules: &Rules, default_switch_secs: u64, models: &BTreeSet<&str>) -> Markup {
+    html! {
+        form hx-post=(format!("/admin/backends/{backend_id}/queue"))
+            hx-target="#backends-area" hx-swap="outerHTML" {
+            div class="cell-form" {
+                label class="advanced-label" for=(format!("limit-{backend_id}")) { "Concurrency limit" }
+                input type="number" min="1" max="64" name="max_concurrent" id=(format!("limit-{backend_id}"))
+                    class="alias-input" placeholder="unlimited" value=[rules.max_concurrent];
+                button type="submit" class="ghost btn-sm" { "Save" }
+            }
+            p class="hint" { "Maximum concurrent requests to this backend; further requests are queued. Empty: unlimited, no queue. Backends sharing one server are scheduled independently." }
+            div class="cell-form" {
+                label class="advanced-label" for=(format!("switch-{backend_id}")) { "Switch after (s)" }
+                input type="number" min="1" max="86400" name="switch_secs" id=(format!("switch-{backend_id}"))
+                    class="alias-input" placeholder=(default_switch_secs) value=[rules.switch_secs];
+                label class="advanced-label" for=(format!("linger-{backend_id}")) { "Wait before a swap (ms)" }
+                input type="number" min="0" max="60000" name="linger_ms" id=(format!("linger-{backend_id}"))
+                    class="alias-input" placeholder=(DEFAULT_LINGER_MS) value=[rules.linger_ms];
+            }
+            p class="hint" { "The queue stays on the loaded models until they have no request left or another model has waited this long; a running request is never cut off. The wait before a swap gives a client time for its next request, such as the one after a tool call; 0 turns it off." }
+            details class="advanced" open[rules.capacity.is_some() || !rules.models.is_empty()] {
+                summary { "Loaded models" }
+                p class="hint" { "Tells the queue which models the backend can keep loaded together, so that it changes models less often. Use any unit, such as MiB of GPU memory, for the capacity and the costs. Empty: one model at a time. This does not raise the concurrency limit." }
+                div class="cell-form" {
+                    label class="advanced-label" for=(format!("capacity-{backend_id}")) { "Capacity" }
+                    input type="number" min="1" name="capacity" id=(format!("capacity-{backend_id}"))
+                        class="alias-input" placeholder="one model" value=[rules.capacity];
+                }
+                @if !models.is_empty() {
+                    table class="grid" {
+                        thead { tr { th { "Model" } th { "Cost" } th { "Own limit" } } }
+                        tbody {
+                            @for m in models {
+                                @let rule = rules.models.get(*m).copied().unwrap_or_default();
+                                tr {
+                                    td class="mono" { (m) }
+                                    td {
+                                        input type="number" min="0" name=(format!("cost.{m}"))
+                                            class="alias-input" aria-label=(format!("Cost of {m}"))
+                                            placeholder="everything" value=[rule.cost];
+                                    }
+                                    td {
+                                        input type="number" min="1" max="64" name=(format!("parallel.{m}"))
+                                            class="alias-input" aria-label=(format!("Limit of {m}"))
+                                            placeholder="none" value=[rule.max_concurrent];
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    p class="hint" { "Cost 0: the model takes no capacity, for example because it runs on the CPU. Its requests run beside the queue, bound only by their own limit, and count no GPU time." }
+                }
+                button type="submit" class="ghost btn-sm" { "Save" }
+            }
         }
     }
 }
@@ -504,6 +646,7 @@ pub(crate) fn queue_load(st: &AppState, b: &crate::registry::Backend) -> Markup 
 pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Result<Markup> {
     let backends = crate::registry::list_backends(&st.db).await?;
     let models = crate::registry::list_models(&st.db).await?;
+    let catalog = st.db.catalog()?;
     let mut health = Vec::new();
     for b in &backends {
         health.push(backend_up(&st.http, b).await);
@@ -542,16 +685,13 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                                 hx-target="#backends-area" hx-swap="outerHTML" { "Make default" }
                         }
                     }
-                    form class="cell-form" hx-post=(format!("/admin/backends/{}/limit", b.id))
-                        hx-target="#backends-area" hx-swap="outerHTML" {
-                        label class="advanced-label" for=(format!("limit-{}", b.id)) { "Concurrency limit" }
-                        input type="number" min="1" max="64" name="max_concurrent" id=(format!("limit-{}", b.id))
-                            class="alias-input" placeholder="unlimited"
-                            value=[b.max_concurrent];
-                        button type="submit" class="ghost btn-sm" { "Save" }
-                    }
-                    (queue_load(st, b))
-                    p class="hint" { "Maximum concurrent requests to this backend; further requests are queued. Empty: unlimited, no queue. Backends sharing one server are scheduled independently." }
+                    @let rules = catalog.queue_rules(b.id);
+                    (queue_load(st, b.id, &catalog))
+                    (queue_form(b.id, &rules, st.queues.default_switch_secs(), &models.iter()
+                        .filter(|m| m.backend_id == b.id)
+                        .map(|m| m.upstream_name.as_str())
+                        .chain(rules.models.keys().map(String::as_str))
+                        .collect()))
                 }
             }
         }

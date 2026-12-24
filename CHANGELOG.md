@@ -4,6 +4,15 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- A backend can have a *capacity* and each of its models a *cost*. Models that stay loaded together count as one group for the queue: requests for them go first, then models that fit beside them, and those that push out a loaded model last. This does not raise the concurrency limit. Without a capacity the queue still assumes one model at a time.
+- Models with cost 0, for example on the CPU, run beside the queue, optionally with a limit of their own. They count no GPU time.
+- The time after which a waiting model forces a switch can be set per backend.
+- The *Backends* page and the dashboard show the running requests, the waiting ones per model, the models that are probably loaded, the time to the next switch and the last ten model swaps with their reason. They update themselves every two seconds.
+
+### Changed
+- Before a backend with a concurrency limit changes models, it waits half a second for another request to the loaded ones. A client that sends its requests one after another no longer loses the model between two of them. The time can be set per backend; 0 turns the wait off.
+
 ## [2026.12.4] - 2026-12-24
 
 ### Fixed

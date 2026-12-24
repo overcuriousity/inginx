@@ -1,5 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use inginx::queue::{ModelRule, Rules};
 use inginx::{db::Db, keys, logstore, proxy, registry, routes};
 use std::net::SocketAddr;
 
@@ -1428,14 +1429,18 @@ async fn backend_sees_the_same_request_id_and_client_ids_are_not_trusted() {
 
 async fn limit_backend(ctx: &Ctx, n: Option<u32>) {
     let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
-    registry::set_backend_limit(&ctx.db, b, n).await.unwrap();
+    registry::set_queue_rules(&ctx.db, b, Rules { max_concurrent: n, ..Default::default() }).await.unwrap();
 }
 
 async fn slow(ctx: &Ctx) -> reqwest::Response {
+    slow_model(ctx, "m").await
+}
+
+async fn slow_model(ctx: &Ctx, model: &str) -> reqwest::Response {
     reqwest::Client::new()
         .post(format!("http://{}/v1/slow", ctx.inginx))
         .bearer_auth(&ctx.key)
-        .json(&serde_json::json!({"model":"m"}))
+        .json(&serde_json::json!({"model":model}))
         .send()
         .await
         .unwrap()
@@ -1553,7 +1558,27 @@ async fn queue_groups_by_upstream_model() {
     limit_backend(&ctx, Some(1)).await;
     assert_eq!(slow(&ctx).await.status(), 200);
     let loads = queues.unwrap().loads();
-    assert_eq!(loads[0].hot.as_deref(), Some("m-upstream"));
+    assert_eq!(loads[0].loaded, ["m-upstream"]);
+}
+
+#[tokio::test]
+async fn an_auxiliary_model_does_not_wait_for_the_queue() {
+    let ctx = setup().await;
+    let b = registry::list_backends(&ctx.db).await.unwrap()[0].id;
+    registry::add_model(&ctx.db, b, "cpu-upstream", "cpu").await.unwrap();
+    let cpu = ModelRule { cost: Some(0), max_concurrent: Some(1) };
+    let rules = Rules { max_concurrent: Some(1), models: [("cpu-upstream".into(), cpu)].into(), ..Default::default() };
+    registry::set_queue_rules(&ctx.db, b, rules).await.unwrap();
+    assert_eq!(slow(&ctx).await.status(), 200);
+
+    let t = std::time::Instant::now();
+    let beside = tokio::join!(slow(&ctx), slow_model(&ctx, "cpu"));
+    assert_eq!((beside.0.status(), beside.1.status()), (reqwest::StatusCode::OK, reqwest::StatusCode::OK));
+    assert!(t.elapsed() < std::time::Duration::from_millis(550), "{:?}", t.elapsed());
+
+    let t = std::time::Instant::now();
+    tokio::join!(slow_model(&ctx, "cpu"), slow_model(&ctx, "cpu"));
+    assert!(t.elapsed() >= std::time::Duration::from_millis(600), "its own limit holds: {:?}", t.elapsed());
 }
 
 #[tokio::test]

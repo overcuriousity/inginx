@@ -21,7 +21,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/backends", get(pages::backends_page).post(actions::add_backend))
         .route("/admin/backends/{id}/import", post(actions::import_backend))
         .route("/admin/backends/{id}/default", post(actions::make_default_backend))
-        .route("/admin/backends/{id}/limit", post(actions::set_backend_limit))
+        .route("/admin/backends/{id}/queue", get(pages::queue_load_part).post(actions::set_queue_rules))
         .route("/admin/routes", get(routes::routes_page))
         .route("/admin/models", post(routes::add_model))
         .route("/admin/models/{id}/alias", post(routes::rename_model))
@@ -65,7 +65,9 @@ mod tests {
     use super::*;
     use crate::keys::testdb;
     use crate::logstore::spawn_writer;
+    use crate::queue::{ModelRule, Rules};
     use axum::http::{header, StatusCode};
+    use std::sync::Arc;
     use tower::ServiceExt;
 
     async fn logged_in() -> (AppState, Router, String) {
@@ -594,15 +596,15 @@ mod tests {
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
         let limit = |st: &AppState| st.db.catalog().unwrap().default_backend().unwrap().max_concurrent;
 
-        let (status, _) = post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=1", &cookie).await;
+        let (status, _) = post_form(&app, &format!("/admin/backends/{b}/queue"), "max_concurrent=1", &cookie).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(limit(&st), Some(1));
 
-        let (_, html) = post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=0", &cookie).await;
-        assert!(html.contains("Concurrency limit must be an integer from 1 to 64, or empty for unlimited."), "{html}");
+        let (_, html) = post_form(&app, &format!("/admin/backends/{b}/queue"), "max_concurrent=0", &cookie).await;
+        assert!(html.contains("Concurrency limit must be an integer from 1 to 64, or empty."), "{html}");
         assert_eq!(limit(&st), Some(1));
 
-        post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=", &cookie).await;
+        post_form(&app, &format!("/admin/backends/{b}/queue"), "max_concurrent=", &cookie).await;
         assert_eq!(limit(&st), None);
 
         let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
@@ -610,17 +612,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn queue_settings_are_saved_per_model() {
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
+        crate::registry::add_model(&st.db, b, "org/big:q4", "big").await.unwrap();
+        let rules = |st: &AppState| st.db.catalog().unwrap().queue_rules(b);
+        let url = format!("/admin/backends/{b}/queue");
+
+        let form =
+            "max_concurrent=1&switch_secs=20&linger_ms=3000&capacity=100&cost.org%2Fbig%3Aq4=80&parallel.org%2Fbig%3Aq4=&cost.tts=0&parallel.tts=2";
+        let (status, page) = post_form(&app, &url, form, &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("cost.org/big:q4") && page.contains("cost.tts"), "{page}");
+        let saved = rules(&st);
+        assert_eq!((saved.max_concurrent, saved.capacity), (Some(1), Some(100)));
+        assert_eq!((saved.switch_secs, saved.linger_ms), (Some(20), Some(3000)));
+        assert_eq!(saved.models["org/big:q4"], ModelRule { cost: Some(80), max_concurrent: None });
+        assert_eq!(saved.models["tts"], ModelRule { cost: Some(0), max_concurrent: Some(2) });
+
+        let (_, page) = post_form(&app, &url, "capacity=200&cost.tts=-1", &cookie).await;
+        assert!(page.contains("Cost of tts must be an integer from 0"), "{page}");
+        assert_eq!(rules(&st), saved, "nothing is saved from a form with a mistake");
+
+        post_form(&app, &url, "cost.tts=&parallel.tts=", &cookie).await;
+        assert_eq!(rules(&st).capacity, Some(100), "fields that were not sent stay");
+        assert!(!rules(&st).models.contains_key("tts"));
+    }
+
+    #[tokio::test]
     async fn backends_page_shows_queue_load() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
-        crate::registry::set_backend_limit(&st.db, b, Some(1)).await.unwrap();
-        let _slot = st.queues.acquire(b, 1, 1, "m-upstream", 0).await.unwrap();
+        crate::registry::set_queue_rules(&st.db, b, Rules::limit_only(1)).await.unwrap();
+        let rules = Arc::new(Rules { linger_ms: Some(0), ..Rules::limit_only(1) });
+        let slot = st.queues.acquire(b, &rules, 1, "m-upstream", 0).await.unwrap();
         let (_, page) = get_page(&app, "/admin/backends", &cookie).await;
         assert!(page.contains("Running 1 of 1"), "{page}");
         assert!(page.contains("Waiting 0"), "{page}");
         assert!(page.contains("m-upstream"), "{page}");
         let (_, dash) = get_page(&app, "/admin", &cookie).await;
         assert!(dash.contains("Running 1 of 1"), "{dash}");
+
+        let q = st.queues.clone();
+        let _waiting = tokio::spawn(async move { q.acquire(b, &rules, 1, "other", 0).await });
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (_, part) = get_page(&app, &format!("/admin/backends/{b}/queue"), &cookie).await;
+        assert!(part.contains("1 waiting") && part.contains("Next switch"), "{part}");
+        drop(slot);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        let (_, part) = get_page(&app, &format!("/admin/backends/{b}/queue"), &cookie).await;
+        assert!(part.contains("1 model swap since") && part.contains("Nothing left"), "{part}");
     }
 
     #[tokio::test]
@@ -662,12 +703,13 @@ mod tests {
     async fn clearing_a_limit_releases_waiting_requests() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
-        crate::registry::set_backend_limit(&st.db, b, Some(1)).await.unwrap();
-        let _held = st.queues.acquire(b, 1, 1, "m", 0).await.unwrap();
+        crate::registry::set_queue_rules(&st.db, b, Rules::limit_only(1)).await.unwrap();
+        let _held = st.queues.acquire(b, &Arc::new(Rules::limit_only(1)), 1, "m", 0).await.unwrap();
         let q = st.queues.clone();
-        let waiting = tokio::spawn(async move { q.acquire(b, 1, 2, "m", 0).await.is_ok() });
+        let waiting =
+            tokio::spawn(async move { q.acquire(b, &Arc::new(Rules::limit_only(1)), 2, "m", 0).await.is_ok() });
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-        post_form(&app, &format!("/admin/backends/{b}/limit"), "max_concurrent=", &cookie).await;
+        post_form(&app, &format!("/admin/backends/{b}/queue"), "max_concurrent=", &cookie).await;
         let served = tokio::time::timeout(std::time::Duration::from_secs(1), waiting).await;
         assert!(served.expect("the waiter was released").unwrap());
     }
