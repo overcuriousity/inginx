@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.8] - 2026-12-24
+
 ### Added
 - The dashboard and the *Backends* page draw each queue as a bar with one block per request: the running ones, free slots, then the waiting ones in the order they are expected to run. Every model has its own colour, repeated in the table below the bar.
 
