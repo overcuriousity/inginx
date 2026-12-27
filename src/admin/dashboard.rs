@@ -1,6 +1,6 @@
 use super::pages::{backend_up, err500, layout};
 use crate::admin::usage;
-use crate::cost::{self, Rates};
+use crate::cost::{self, Costs};
 use crate::db::Db;
 use crate::logstore::{get_setting, set_setting};
 use crate::proxy::AppState;
@@ -38,11 +38,11 @@ impl StatsQuery {
 /// The series behind a chart. Same endpoint for the dashboard and for one
 /// key's page — the filter is in the query string.
 pub async fn stats_api(State(st): State<AppState>, Query(q): Query<StatsQuery>) -> Response {
-    let rates = match cost::rates(&st.db).await {
-        Ok(r) => r,
+    let costs = match Costs::load(&st.db).await {
+        Ok(c) => c,
         Err(e) => return err500(e),
     };
-    match usage::series(&st.db, q.range(), &q.filter(), &rates).await {
+    match usage::series(&st.db, q.range(), &q.filter(), &costs).await {
         Ok(s) => axum::Json(s).into_response(),
         Err(e) => err500(e),
     }
@@ -69,7 +69,7 @@ pub fn range_picker(base: &str, current: usage::Range) -> Markup {
 }
 
 /// The numbers above the charts.
-fn measures(t: &usage::Totals, rates: &Rates, extra: Option<Markup>) -> Markup {
+fn measures(t: &usage::Totals, spend: &usage::Spend, extra: Option<Markup>) -> Markup {
     html! {
         div class="measures" {
             div class="measure" {
@@ -91,11 +91,11 @@ fn measures(t: &usage::Totals, rates: &Rates, extra: Option<Markup>) -> Markup {
                 div class="measure-sub" { "errors" }
             }
             div class="measure" {
-                div class="measure-figure" { (cost::fmt_cost(rates.cost(t.perf.gpu_ms))) }
-                div class="measure-sub" { "electricity cost" }
+                div class="measure-figure" { (cost::fmt_cost(spend.cost().unwrap_or(0.0))) }
+                div class="measure-sub" { "cost" }
             }
             div class="measure" {
-                div class="measure-figure" { (usage::fmt_duration(t.perf.gpu_ms)) }
+                div class="measure-figure" { (usage::fmt_duration(spend.gpu_ms)) }
                 div class="measure-sub" { "GPU time" }
             }
             @if let Some(e) = extra { (e) }
@@ -133,7 +133,7 @@ pub(crate) fn or_dash(v: Option<String>) -> String {
 
 /// A leaderboard table. `link` turns the name into a link to that row's own
 /// statistics page when there is one. Models also get speed and prices.
-fn breakdown_table(title: &str, rows: &[usage::Row], link: Option<&str>, rates: &Rates, by: usage::By) -> Markup {
+fn breakdown_table(title: &str, rows: &[usage::Row], link: Option<&str>, costs: &Costs, by: usage::By) -> Markup {
     let models = by == usage::By::Model;
     let price = |v: Option<f64>| or_dash(v.map(cost::fmt_cost));
     html! {
@@ -157,7 +157,6 @@ fn breakdown_table(title: &str, rows: &[usage::Row], link: Option<&str>, rates: 
                         tr { td colspan=(if models { 13 } else { 8 }) class="muted" { "No usage recorded yet." } }
                     }
                     @for r in rows {
-                        @let measured = r.perf.gpu_ms > 0;
                         tr {
                             td {
                                 @match (link, r.id) {
@@ -174,22 +173,27 @@ fn breakdown_table(title: &str, rows: &[usage::Row], link: Option<&str>, rates: 
                                 td class="num" { (or_dash(r.perf.tokens_per_sec().map(|v| format!("{v:.1}")))) }
                                 td class="num" { (or_dash(r.perf.first_token_ms().map(usage::fmt_duration))) }
                             }
-                            td class="num" { (or_dash(measured.then(|| usage::fmt_duration(r.perf.gpu_ms)))) }
+                            td class="num" { (or_dash((r.spend.gpu_ms > 0).then(|| usage::fmt_duration(r.spend.gpu_ms)))) }
                             @if models {
-                                td class="num" { (price(r.perf.price_in(rates))) }
-                                td class="num" { (price(r.perf.price_out(rates))) }
-                                td class="num" { (price(r.perf.price_combined(rates))) }
+                                td class="num" { (price(r.spend.price_in())) }
+                                td class="num" { (price(r.spend.price_out())) }
+                                td class="num" { (price(r.spend.price_combined())) }
                             }
-                            td class="num" { (price(measured.then(|| rates.cost(r.perf.gpu_ms)))) }
+                            td class="num" { (price(r.spend.cost())) }
                         }
                     }
                 }
             }
             @if models {
                 p class="hint" {
-                    "Electricity of running requests at " (rates.watts) " W and " (rates.price_kwh)
+                    "Electricity of running requests at " (costs.rates.watts) " W and " (costs.rates.price_kwh)
                     " per kWh, without idle power or hardware. Input includes loading a model when the backend "
-                    "reports no timings. " a href="/admin/settings" { "Change rates" }
+                    "reports no timings. "
+                    @if !costs.only_electricity() {
+                        "Backends with token prices are charged for exact token counts instead, those with a flat fee "
+                        "nothing per request; neither has GPU time. " a href="/admin/backends" { "Change cost types" } " · "
+                    }
+                    a href="/admin/settings" { "Change rates" }
                 }
             }
         }
@@ -197,18 +201,18 @@ fn breakdown_table(title: &str, rows: &[usage::Row], link: Option<&str>, rates: 
 }
 
 pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) -> Response {
-    let rates = match cost::rates(&st.db).await {
-        Ok(r) => r,
+    let costs = match Costs::load(&st.db).await {
+        Ok(c) => c,
         Err(e) => return err500(e),
     };
     let r = q.range();
     let filter = usage::Filter::default();
-    let totals = match usage::totals(&st.db, r, &filter).await {
+    let (totals, spend) = match usage::totals(&st.db, r, &filter, &costs).await {
         Ok(t) => t,
         Err(e) => return err500(e),
     };
-    let top_models = usage::breakdown(&st.db, r, &filter, usage::By::Model, 10).await.unwrap_or_default();
-    let top_keys = usage::breakdown(&st.db, r, &filter, usage::By::Key, 10).await.unwrap_or_default();
+    let top_models = usage::breakdown(&st.db, r, &filter, usage::By::Model, 10, &costs).await.unwrap_or_default();
+    let top_keys = usage::breakdown(&st.db, r, &filter, usage::By::Key, 10, &costs).await.unwrap_or_default();
     let backends = crate::registry::list_backends(&st.db).await.unwrap_or_default();
     let mut health = Vec::new();
     for b in &backends {
@@ -231,7 +235,7 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
     };
     let body = html! {
         (range_picker("/admin", r))
-        (measures(&totals, &rates, Some(health_measure)))
+        (measures(&totals, &spend, Some(health_measure)))
         @for b in backends.iter().filter(|b| catalog.queues(b.id).in_use()) {
             div class="card" {
                 h3 { a href="/admin/backends" { (b.name) } }
@@ -240,8 +244,8 @@ pub async fn dashboard(State(st): State<AppState>, Query(q): Query<StatsQuery>) 
         }
         (super::pages::connections(&st, &catalog, &backends))
         (charts(&format!("/admin/api/stats?range={}", r.key), r.bucket_secs))
-        (breakdown_table("Top models", &top_models, None, &rates, usage::By::Model))
-        (breakdown_table("Top keys", &top_keys, Some("/admin/keys/"), &rates, usage::By::Key))
+        (breakdown_table("Top models", &top_models, None, &costs, usage::By::Model))
+        (breakdown_table("Top keys", &top_keys, Some("/admin/keys/"), &costs, usage::By::Key))
     };
     Html(layout("Dashboard", "dashboard", body).into_string()).into_response()
 }
@@ -258,18 +262,18 @@ pub async fn key_stats_page(
         Ok(None) => return (axum::http::StatusCode::NOT_FOUND, "no such key").into_response(),
         Err(e) => return err500(e),
     };
-    let rates = match cost::rates(&st.db).await {
-        Ok(r) => r,
+    let costs = match Costs::load(&st.db).await {
+        Ok(c) => c,
         Err(e) => return err500(e),
     };
     let r = q.range();
     let filter = usage::Filter { key_id: Some(id), model: None };
-    let totals = match usage::totals(&st.db, r, &filter).await {
+    let (totals, spend) = match usage::totals(&st.db, r, &filter, &costs).await {
         Ok(t) => t,
         Err(e) => return err500(e),
     };
-    let per_model = usage::breakdown(&st.db, r, &filter, usage::By::Model, 0).await.unwrap_or_default();
-    let all_time = usage::totals(&st.db, usage::range(Some("all")), &filter).await.unwrap_or_default();
+    let per_model = usage::breakdown(&st.db, r, &filter, usage::By::Model, 0, &costs).await.unwrap_or_default();
+    let (all_time, _) = usage::totals(&st.db, usage::range(Some("all")), &filter, &costs).await.unwrap_or_default();
     let models = match crate::registry::list_models(&st.db).await {
         Ok(m) => m,
         Err(e) => return err500(e),
@@ -297,9 +301,9 @@ pub async fn key_stats_page(
         }
         (crate::admin::pages::key_models_card(&key, &models, &granted, None))
         (range_picker(&format!("/admin/keys/{id}"), r))
-        (measures(&totals, &rates, None))
+        (measures(&totals, &spend, None))
         (charts(&format!("/admin/api/stats?range={}&key_id={id}", r.key), r.bucket_secs))
-        (breakdown_table("Per model", &per_model, None, &rates, usage::By::Model))
+        (breakdown_table("Per model", &per_model, None, &costs, usage::By::Model))
     };
     Html(layout(&format!("Key · {}", key.name), "keys", body).into_string()).into_response()
 }
@@ -352,7 +356,8 @@ pub async fn settings_page(State(st): State<AppState>) -> Response {
             h2 { "Inference cost" }
             p class="hint" {
                 "Electricity only: the GPU counts at full rated power while a request runs. "
-                "Changing these values also applies to earlier requests." }
+                "Changing these values also applies to earlier requests. For a backend that is paid by token or "
+                "by a flat fee, set the cost type on the " a href="/admin/backends" { "Backends" } " page." }
             form method="post" action="/admin/settings/cost" {
                 label for="gpu-watts" { "GPU power (watts, empty = " (cost::DEFAULT_WATTS) ")" }
                 input id="gpu-watts" type="text" inputmode="decimal" name="gpu_watts" value=(rates.watts);

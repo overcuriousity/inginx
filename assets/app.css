@@ -407,6 +407,9 @@ form:has([data-all-models]:checked) .model-picker {
 .routes-notice > .card { border-color: var(--color-danger); }
 .fold > summary > h2 { display: inline; margin: 0; }
 .fold > summary { color: var(--color-fg-primary); }
+.cost-prices { overflow-x: auto; }
+.cost-prices .alias-input { min-width: 5.5rem; }
+.cost-form:not(:has(option[value="tokens"]:checked)) .cost-prices { display: none; }
 .hint + table.grid { margin-top: 0.75rem; }
 .routes-status { display: flex; flex-wrap: wrap; gap: 0.25rem; }
 .route-forms { margin: 1rem 0 0; }

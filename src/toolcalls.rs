@@ -353,6 +353,8 @@ mod tests {
         LogRecord {
             gpu: None,
             queue_ms: None,
+            backend_id: None,
+            upstream_name: None,
             id: "R".into(),
             ts: 0,
             key_id: Some(1),

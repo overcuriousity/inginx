@@ -116,6 +116,12 @@ CREATE TABLE IF NOT EXISTS model_queue (
   queue_id INTEGER REFERENCES queues(id) ON DELETE SET NULL,
   same_as TEXT,
   PRIMARY KEY (backend_id, upstream_name));
+-- Token prices of single models; the backend's own are in `backends`.
+CREATE TABLE IF NOT EXISTS model_prices (
+  backend_id INTEGER NOT NULL REFERENCES backends(id) ON DELETE CASCADE,
+  upstream_name TEXT NOT NULL,
+  price_input REAL NOT NULL, price_cached REAL, price_output REAL NOT NULL,
+  PRIMARY KEY (backend_id, upstream_name));
 CREATE TABLE IF NOT EXISTS requests (
   id TEXT PRIMARY KEY, ts INTEGER NOT NULL, key_id INTEGER, model TEXT, endpoint TEXT NOT NULL,
   status INTEGER NOT NULL, latency_ms INTEGER NOT NULL, ttfb_ms INTEGER,
@@ -196,6 +202,18 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("usage_hourly", "first_token_n", "INTEGER NOT NULL DEFAULT 0"),
     ("usage_hourly", "gen_sum_ms", "INTEGER NOT NULL DEFAULT 0"),
     ("usage_hourly", "gen_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    // `cost::Pricing`. Prices per million tokens; NULL `price_cached`: as input.
+    ("backends", "cost_type", "TEXT NOT NULL DEFAULT 'electricity'"),
+    ("backends", "price_input", "REAL"),
+    ("backends", "price_cached", "REAL"),
+    ("backends", "price_output", "REAL"),
+    // Who served it. NULL in rows from before: the alias tells.
+    ("requests", "backend_id", "INTEGER"),
+    ("requests", "upstream_name", "TEXT"),
+    ("requests", "cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "backend_id", "INTEGER"),
+    ("usage_hourly", "upstream_name", "TEXT"),
+    ("usage_hourly", "cmp_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {

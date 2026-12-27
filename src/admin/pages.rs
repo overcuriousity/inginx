@@ -1,4 +1,5 @@
 use crate::catalog::Catalog;
+use crate::cost::{self, Costs, Pricing, TokenPrices};
 use crate::db::Db;
 use crate::proxy::AppState;
 use crate::queue::{BackendQueues, QueueId, QueueLoad, Reason, COLOURS};
@@ -817,10 +818,74 @@ fn queues_form(st: &AppState, backend_id: i64, queues: &BackendQueues, models: &
     }
 }
 
+/// How a backend's requests are charged. `models` are its model names. The
+/// stylesheet shows the prices only while token prices are chosen.
+fn cost_form(backend_id: i64, costs: &Costs, models: &BTreeSet<&str>) -> Markup {
+    let kind = match costs.backend(backend_id) {
+        Pricing::Electricity => cost::ELECTRICITY,
+        Pricing::Tokens(_) => cost::TOKENS,
+        Pricing::Flat => cost::FLAT,
+    };
+    let types = [(cost::ELECTRICITY, "Electricity"), (cost::TOKENS, "Price per token"), (cost::FLAT, "Flat fee")];
+    let own = costs.model_prices(backend_id);
+    let inputs = |suffix: &str, of: &str, p: Option<TokenPrices>, cached_hint: &str, hint: &str| {
+        let fields = [
+            ("price_input", "Input", p.map(|p| p.input), hint),
+            ("price_cached", "Cached input", p.and_then(|p| p.cached), cached_hint),
+            ("price_output", "Output", p.map(|p| p.output), hint),
+        ];
+        html! {
+            @for (name, label, value, placeholder) in fields {
+                td {
+                    input type="text" inputmode="decimal" name=(format!("{name}{suffix}")) class="alias-input"
+                        aria-label=(format!("{label} price, {of}")) placeholder=(placeholder) value=[value];
+                }
+            }
+        }
+    };
+    html! {
+        details class="advanced" data-keep-open=(format!("cost-{backend_id}")) {
+            summary { "Cost: " (types.iter().find(|(v, _)| *v == kind).map_or("", |(_, l)| l)) }
+            form class="cost-form" hx-post=(format!("/admin/backends/{backend_id}/cost"))
+                hx-target="#backends-area" hx-swap="outerHTML" {
+                label for=(format!("cost-type-{backend_id}")) { "Cost type" }
+                select id=(format!("cost-type-{backend_id}")) name="cost_type" {
+                    @for (value, label) in types { option value=(value) selected[value == kind] { (label) } }
+                }
+                p class="hint" {
+                    "Electricity: GPU time at the rates under " a href="/admin/settings" { "Settings" }
+                    ". Price per token: for paid APIs. Flat fee: for subscriptions, where a request adds no cost. "
+                    "A change also applies to earlier requests." }
+                div class="cost-prices" {
+                    p class="hint" {
+                        "Prices per million tokens, in the currency of your electricity price: costs of all backends are "
+                        "added up without conversion. An empty cached price means the input price. A model without prices "
+                        "of its own has those of the backend." }
+                    table class="grid" {
+                        thead { tr { th { "Model" } th { "Input" } th { "Cached input" } th { "Output" } } }
+                        tbody {
+                            tr { td { "All models" } (inputs("", "all models", costs.saved_prices(backend_id), "as input", "")) }
+                            @for m in models {
+                                tr {
+                                    td class="mono" { (m) }
+                                    @let p = own.get(*m).copied();
+                                    (inputs(&format!(".{m}"), m, p, if p.is_some() { "as input" } else { "as above" }, "as above"))
+                                }
+                            }
+                        }
+                    }
+                }
+                button type="submit" class="primary btn-sm" { "Save cost type" }
+            }
+        }
+    }
+}
+
 pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Result<Markup> {
     let backends = crate::registry::list_backends(&st.db).await?;
     let models = crate::registry::list_models(&st.db).await?;
     let catalog = st.db.catalog()?;
+    let costs = Costs::load(&st.db).await?;
     let mut health = Vec::new();
     for b in &backends {
         health.push(backend_up(&st.http, b).await);
@@ -861,11 +926,11 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                     }
                     @let queues = catalog.queues(b.id);
                     (queues_load(st, b.id, &catalog))
-                    (queues_form(st, b.id, &queues, &models.iter()
-                        .filter(|m| m.backend_id == b.id)
-                        .map(|m| m.upstream_name.as_str())
-                        .chain(queues.models.keys().map(String::as_str))
-                        .collect()))
+                    @let names = models.iter().filter(|m| m.backend_id == b.id).map(|m| m.upstream_name.as_str());
+                    (queues_form(st, b.id, &queues,
+                        &names.clone().chain(queues.models.keys().map(String::as_str)).collect()))
+                    @let priced = costs.model_prices(b.id);
+                    (cost_form(b.id, &costs, &names.chain(priced.keys().map(String::as_str)).collect()))
                 }
             }
         }

@@ -12,6 +12,9 @@ pub struct LogRecord {
     pub ts: i64,
     pub key_id: Option<i64>,
     pub model: Option<String>,
+    /// The backend it was routed to, and the backend's name for the model.
+    pub backend_id: Option<i64>,
+    pub upstream_name: Option<String>,
     pub endpoint: String,
     pub status: u16,
     pub latency_ms: u32,
@@ -246,8 +249,9 @@ fn insert_parts(
         "INSERT INTO requests (id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
             prompt_tokens, completion_tokens, usage_source, error, req_headers, resp_headers,
             req_body, resp_body, bodies_dropped, queue_ms,
-            gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)",
+            gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms,
+            backend_id, upstream_name, cached_tokens)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
         rusqlite::params![
             rec.id,
             rec.ts,
@@ -272,6 +276,9 @@ fn insert_parts(
             rec.gpu.map(|g| g.unsplit_ms),
             rec.gpu.and_then(|g| g.first_token_ms),
             rec.gpu.and_then(|g| g.gen_ms),
+            rec.backend_id,
+            rec.upstream_name,
+            rec.usage.cached_tokens,
         ],
     )?;
     let hour = rec.ts - rec.ts % 3600;
@@ -283,11 +290,15 @@ fn insert_parts(
     let split = exact && gpu.is_split();
     let gen_ms = gpu.gen_ms.filter(|ms| exact && *ms > 0 && completion > 0);
     let only = |cond: bool, v: u32| if cond { v } else { 0 };
+    // An alias has one backend at a time. If it moves to another one, the rest
+    // of that hour stays with the first: a backend in the primary key would
+    // leave older versions, after a downgrade, unable to write the table.
     tx.execute(
         "INSERT INTO usage_hourly (key_id, model, hour, n_requests, prompt_tokens, completion_tokens, n_errors,
             gpu_ms, cmp_gpu_ms, cmp_prompt_tokens, cmp_completion_tokens, split_prompt_ms, split_output_ms,
-            split_prompt_tokens, split_completion_tokens, first_token_sum_ms, first_token_n, gen_sum_ms, gen_tokens)
-         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+            split_prompt_tokens, split_completion_tokens, first_token_sum_ms, first_token_n, gen_sum_ms, gen_tokens,
+            backend_id, upstream_name, cmp_cached_tokens)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT(key_id, model, hour) DO UPDATE SET
             n_requests = n_requests + 1,
             prompt_tokens = prompt_tokens + excluded.prompt_tokens,
@@ -304,7 +315,10 @@ fn insert_parts(
             first_token_sum_ms = first_token_sum_ms + excluded.first_token_sum_ms,
             first_token_n = first_token_n + excluded.first_token_n,
             gen_sum_ms = gen_sum_ms + excluded.gen_sum_ms,
-            gen_tokens = gen_tokens + excluded.gen_tokens",
+            gen_tokens = gen_tokens + excluded.gen_tokens,
+            backend_id = COALESCE(backend_id, excluded.backend_id),
+            upstream_name = COALESCE(upstream_name, excluded.upstream_name),
+            cmp_cached_tokens = cmp_cached_tokens + excluded.cmp_cached_tokens",
         rusqlite::params![
             rec.key_id.unwrap_or(-1),
             rec.model.as_deref().unwrap_or(""),
@@ -324,6 +338,9 @@ fn insert_parts(
             gpu.first_token_ms.is_some() as i64,
             gen_ms.unwrap_or(0),
             only(gen_ms.is_some(), completion),
+            rec.backend_id,
+            rec.upstream_name,
+            only(exact, rec.usage.cached_tokens),
         ],
     )?;
     // Under a savepoint so a tool-call failure rolls back only itself: the
@@ -672,6 +689,8 @@ pub(crate) mod tests {
         LogRecord {
             gpu: None,
             queue_ms: None,
+            backend_id: None,
+            upstream_name: None,
             id: ulid::Ulid::generate().to_string(),
             ts,
             key_id: Some(1),
@@ -680,7 +699,7 @@ pub(crate) mod tests {
             status: 200,
             latency_ms: 50,
             ttfb_ms: Some(10),
-            usage: Usage { prompt_tokens: 5, completion_tokens: 7 },
+            usage: Usage { prompt_tokens: 5, completion_tokens: 7, ..Default::default() },
             usage_source: "upstream",
             error: None,
             req_headers: "{}".into(),
@@ -773,7 +792,7 @@ pub(crate) mod tests {
     async fn rollup_sums_gpu_time_by_kind() {
         let db = testdb().await;
         let t = 7200;
-        let usage = |prompt_tokens, completion_tokens| Usage { prompt_tokens, completion_tokens };
+        let usage = |prompt_tokens, completion_tokens| Usage { prompt_tokens, completion_tokens, ..Default::default() };
         let exact = LogRecord { usage: usage(10, 20), gpu: measured(100, 300, 50, Some(80), Some(300)), ..rec(t) };
         let id = exact.id.clone();
         log(&db, exact).await;

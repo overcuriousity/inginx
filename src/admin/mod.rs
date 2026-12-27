@@ -22,6 +22,7 @@ pub fn router(state: AppState) -> Router {
         .route("/admin/backends/{id}/import", post(actions::import_backend))
         .route("/admin/backends/{id}/default", post(actions::make_default_backend))
         .route("/admin/backends/{id}/queues", get(pages::queues_part).post(actions::save_queues))
+        .route("/admin/backends/{id}/cost", post(actions::save_backend_cost))
         .route("/admin/backends/{id}/queues/add", post(actions::add_queue))
         .route("/admin/backends/{id}/queues/{queue_id}/delete", post(actions::delete_queue))
         .route("/admin/routes", get(routes::routes_page))
@@ -371,6 +372,8 @@ mod tests {
             let rec = crate::logstore::LogRecord {
                 gpu: None,
                 queue_ms: None,
+                backend_id: None,
+                upstream_name: None,
                 id: ulid::Ulid::generate().to_string(),
                 ts: crate::db::now(),
                 key_id: None,
@@ -379,7 +382,7 @@ mod tests {
                 status,
                 latency_ms: 5,
                 ttfb_ms: None,
-                usage: crate::metering::Usage { prompt_tokens: 1, completion_tokens: 2 },
+                usage: crate::metering::Usage { prompt_tokens: 1, completion_tokens: 2, ..Default::default() },
                 usage_source: "upstream",
                 error: None,
                 req_headers: "{}".into(),
@@ -431,6 +434,8 @@ mod tests {
         st.log.send(crate::logstore::LogRecord {
             gpu: None,
             queue_ms: None,
+            backend_id: None,
+            upstream_name: None,
             id: ulid::Ulid::generate().to_string(),
             ts: crate::db::now(),
             key_id: None,
@@ -439,7 +444,7 @@ mod tests {
             status: 200,
             latency_ms: 5,
             ttfb_ms: None,
-            usage: crate::metering::Usage { prompt_tokens: 1, completion_tokens: 2 },
+            usage: crate::metering::Usage { prompt_tokens: 1, completion_tokens: 2, ..Default::default() },
             usage_source: "upstream",
             error: None,
             req_headers: "{}".into(),
@@ -780,6 +785,8 @@ mod tests {
         st.log.send(crate::logstore::LogRecord {
             gpu: None,
             queue_ms: Some(1234),
+            backend_id: None,
+            upstream_name: None,
             id: id.clone(),
             ts: crate::db::now(),
             key_id: None,
@@ -983,6 +990,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backend_cost_type_is_saved_and_checked() {
+        use crate::cost::{Costs, Pricing, TokenPrices};
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "api", "http://x", None, true).await.unwrap();
+        crate::registry::add_model(&st.db, b, "org/big.v1", "big").await.unwrap();
+        let url = format!("/admin/backends/{b}/cost");
+        let costs = || async { Costs::load(&st.db).await.unwrap() };
+
+        let form = "cost_type=tokens&price_input=0,5&price_cached=&price_output=2\
+            &price_input.org%2Fbig.v1=3&price_cached.org%2Fbig.v1=0.3&price_output.org%2Fbig.v1=15";
+        let (_, page) = post_form(&app, &url, form, &cookie).await;
+        assert!(page.contains("Cost: Price per token"), "{page}");
+        let default = Pricing::Tokens(TokenPrices { input: 0.5, cached: None, output: 2.0 });
+        let own = Pricing::Tokens(TokenPrices { input: 3.0, cached: Some(0.3), output: 15.0 });
+        assert_eq!(costs().await.pricing(Some(b), Some("other")), default);
+        assert_eq!(costs().await.pricing(Some(b), Some("org/big.v1")), own);
+
+        for (bad, message) in [
+            ("cost_type=tokens&price_input=1&price_output=", "All models need an input and an output price."),
+            ("cost_type=tokens&price_input=-1&price_output=1", "Prices must be numbers of zero or more."),
+            (
+                "cost_type=tokens&price_input=1&price_output=1&price_cached.m=1",
+                "m needs an input and an output price, or none.",
+            ),
+            ("cost_type=gold", "Unknown cost type."),
+        ] {
+            let (_, page) = post_form(&app, &url, bad, &cookie).await;
+            assert!(page.contains(message), "{bad}: {page}");
+            assert_eq!(costs().await.backend(b), default, "{bad}");
+        }
+
+        post_form(&app, &url, "cost_type=flat&price_input=&price_output=", &cookie).await;
+        assert_eq!(costs().await.pricing(Some(b), Some("org/big.v1")), Pricing::Flat);
+        post_form(&app, &url, "cost_type=electricity", &cookie).await;
+        assert!(costs().await.only_electricity());
+    }
+
+    #[tokio::test]
+    async fn log_shows_the_cost_of_each_type() {
+        use crate::cost::{save_pricing, Pricing, TokenPrices};
+        let (st, app, cookie) = logged_in().await;
+        let b = crate::registry::add_backend(&st.db, "api", "http://x", None, true).await.unwrap();
+        // Logged without a backend, as before it was recorded.
+        crate::registry::add_model(&st.db, b, "up", "m").await.unwrap();
+        log_request(&st, "01A", 200, "upstream").await;
+        log_request(&st, "01B", 200, "estimated").await;
+        let page = |path: &'static str| get_page(&app, path, &cookie);
+        assert!(page("/admin/logs/01A").await.1.contains("electricity cost · GPU time"));
+
+        let prices = TokenPrices { input: 1000.0, cached: None, output: 5000.0 };
+        save_pricing(&st.db, b, Pricing::Tokens(prices), Default::default()).await.unwrap();
+        let (_, html) = page("/admin/logs/01A").await;
+        assert!(html.contains(">0.11<") && html.contains("token cost") && !html.contains("GPU time"), "{html}");
+        let (_, html) = page("/admin/logs").await;
+        assert_eq!(html.matches(">0.11<").count(), 1, "an estimated count has no cost: {html}");
+
+        save_pricing(&st.db, b, Pricing::Flat, Default::default()).await.unwrap();
+        let (_, html) = page("/admin/logs/01A").await;
+        assert!(html.contains("flat fee") && !html.contains("GPU time"), "{html}");
+    }
+
+    #[tokio::test]
     async fn dashboard_and_key_page_show_cost_and_speed() {
         let (st, app, cookie) = logged_in().await;
         // Usage from before GPU time was measured.
@@ -1046,7 +1115,7 @@ mod tests {
             first_token_ms: Some(80),
             gen_ms: Some(500),
         };
-        let usage = crate::metering::Usage { prompt_tokens: 10, completion_tokens: 20 };
+        let usage = crate::metering::Usage { prompt_tokens: 10, completion_tokens: 20, ..Default::default() };
         log(&st.db, crate::logstore::LogRecord { usage, usage_source: source, gpu: Some(gpu), ..rec }).await;
     }
 

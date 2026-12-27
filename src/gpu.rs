@@ -276,7 +276,7 @@ mod tests {
     }
 
     fn usage(prompt_tokens: u32, completion_tokens: u32) -> Usage {
-        Usage { prompt_tokens, completion_tokens }
+        Usage { prompt_tokens, completion_tokens, ..Default::default() }
     }
 
     fn parts(m: Measured) -> (u32, u32, u32) {

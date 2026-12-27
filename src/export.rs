@@ -22,6 +22,7 @@ struct Row {
     ttfb_ms: Option<u32>,
     prompt_tokens: u32,
     completion_tokens: u32,
+    cached_tokens: u32,
     usage_source: String,
     error: Option<String>,
     req_headers: String,
@@ -49,7 +50,8 @@ async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
             "SELECT id, ts, key_id, model, endpoint, status, latency_ms, ttfb_ms,
                     prompt_tokens, completion_tokens, usage_source, error,
                     req_headers, resp_headers, req_body, resp_body, bodies_dropped,
-                    gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms
+                    gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms,
+                    cached_tokens
              FROM requests WHERE 1=1",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
@@ -92,6 +94,7 @@ async fn fetch(db: &Db, filter: &Filter) -> Result<Vec<Row>> {
                 resp_body: r.get::<_, Option<Vec<u8>>>(15)?.unwrap_or_default(),
                 bodies_dropped: r.get::<_, i64>(16)? != 0,
                 gpu: [r.get(17)?, r.get(18)?, r.get(19)?, r.get(20)?, r.get(21)?],
+                cached_tokens: r.get(22)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -129,6 +132,7 @@ pub async fn native_jsonl(db: &Db, filter: &Filter) -> Result<String> {
             "ttfb_ms": r.ttfb_ms,
             "prompt_tokens": r.prompt_tokens,
             "completion_tokens": r.completion_tokens,
+            "cached_tokens": r.cached_tokens,
             "usage_source": r.usage_source,
             "error": r.error,
             "req_headers": serde_json::from_str::<Value>(&r.req_headers).unwrap_or(Value::Null),
@@ -193,6 +197,7 @@ pub async fn otel_jsonl(db: &Db, filter: &Filter) -> Result<String> {
         if let Some(kid) = r.key_id {
             attributes.push(otel_attr("inginx.api_key_id", json!(kid)));
         }
+        attributes.push(otel_attr("inginx.cached_tokens", json!(r.cached_tokens)));
         attributes.push(otel_attr("inginx.usage_source", json!(r.usage_source)));
         if r.bodies_dropped {
             attributes.push(otel_attr("inginx.bodies_dropped", json!(true)));
@@ -253,6 +258,8 @@ mod tests {
         let rec = LogRecord {
             gpu: None,
             queue_ms: None,
+            backend_id: None,
+            upstream_name: None,
             id: ulid::Ulid::generate().to_string(),
             ts,
             key_id: Some(1),
@@ -261,7 +268,7 @@ mod tests {
             status: 200,
             latency_ms: 42,
             ttfb_ms: Some(7),
-            usage: Usage { prompt_tokens: 5, completion_tokens: 9 },
+            usage: Usage { prompt_tokens: 5, completion_tokens: 9, cached_tokens: 3 },
             usage_source: "upstream",
             error: None,
             req_headers: "{}".into(),
