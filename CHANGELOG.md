@@ -4,6 +4,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+## [2026.12.10] - 2026-12-27
+
 ### Added
 - Each backend has a cost type (*Backends* → *Cost*): electricity as before, a price per million input, cached input and output tokens with exceptions for single models, or a flat fee, where a request adds no cost. Requests to backends that are not charged by electricity no longer count as GPU time. The type also applies to earlier requests. Without the setting nothing changes. Costs of all backends are added up without converting currencies.
 - The request log keeps the backend, its name for the model and the number of cached input tokens. The export has the cached tokens as `cached_tokens` and `inginx.cached_tokens`.
