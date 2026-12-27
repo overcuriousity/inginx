@@ -1,8 +1,9 @@
 use super::dashboard::or_dash;
 use super::pages::{err500, fmt_ts, layout};
 use super::usage::{self, fmt_duration};
-use crate::cost::{self, Rates};
+use crate::cost::{self, Costs, Pricing};
 use crate::db::Db;
+use crate::metering::Usage;
 use crate::proxy::AppState;
 use anyhow::Result;
 use axum::{
@@ -26,19 +27,25 @@ pub struct LogQuery {
     pub page: Option<i64>,
 }
 
-const GPU_COLS: &str = "r.gpu_prompt_ms, r.gpu_output_ms, r.gpu_unsplit_ms, r.first_token_ms, r.gen_ms";
+/// Needs `requests r` joined with the alias's model as `m`.
+const COST_COLS: &str = "r.gpu_prompt_ms, r.gpu_output_ms, r.gpu_unsplit_ms, r.first_token_ms, r.gen_ms,
+    r.cached_tokens, COALESCE(r.backend_id, m.backend_id), COALESCE(r.upstream_name, m.upstream_name)";
 
-/// The measured times of one request, all `None` if it wasn't measured.
+/// The measured times of one request, all `None` if it wasn't measured, and
+/// what else its cost depends on.
 pub struct Times {
     prompt_ms: Option<i64>,
     output_ms: Option<i64>,
     unsplit_ms: Option<i64>,
     first_token_ms: Option<i64>,
     gen_ms: Option<i64>,
+    cached_tokens: u32,
+    backend_id: Option<i64>,
+    upstream_name: Option<String>,
 }
 
 impl Times {
-    /// Reads `GPU_COLS`, which start at column `at`.
+    /// Reads `COST_COLS`, which start at column `at`.
     fn from_row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<Times> {
         Ok(Times {
             prompt_ms: r.get(at)?,
@@ -46,6 +53,9 @@ impl Times {
             unsplit_ms: r.get(at + 2)?,
             first_token_ms: r.get(at + 3)?,
             gen_ms: r.get(at + 4)?,
+            cached_tokens: r.get(at + 5)?,
+            backend_id: r.get(at + 6)?,
+            upstream_name: r.get(at + 7)?,
         })
     }
 
@@ -53,8 +63,20 @@ impl Times {
         Some(self.prompt_ms? + self.output_ms? + self.unsplit_ms?)
     }
 
-    fn cost(&self, rates: &Rates) -> String {
-        or_dash(self.gpu_ms().map(|ms| cost::fmt_cost(rates.cost(ms))))
+    fn pricing(&self, costs: &Costs) -> Pricing {
+        costs.pricing(self.backend_id, self.upstream_name.as_deref())
+    }
+
+    /// By the same rules as `usage::Spend`.
+    fn cost(&self, costs: &Costs, prompt_tokens: u32, completion_tokens: u32, source: &str) -> String {
+        let usage = Usage { prompt_tokens, completion_tokens, cached_tokens: self.cached_tokens };
+        let cost = self.gpu_ms().and_then(|ms| match self.pricing(costs) {
+            Pricing::Electricity => Some(costs.rates.cost(ms)),
+            Pricing::Tokens(p) => crate::gpu::comparable(usage, source)
+                .then(|| p.cost(prompt_tokens.into(), self.cached_tokens.into(), completion_tokens.into())),
+            Pricing::Flat => Some(0.0),
+        });
+        or_dash(cost.map(cost::fmt_cost))
     }
 
     fn first_token(&self) -> String {
@@ -108,8 +130,8 @@ async fn fetch_summaries(db: &Db, q: &LogQuery) -> Result<Vec<LogSummary>> {
     db.call(move |c| {
         let mut sql = format!(
             "SELECT r.id, r.ts, k.name, r.model, r.endpoint, r.status, r.latency_ms,
-                    r.prompt_tokens, r.completion_tokens, r.usage_source, r.error, {GPU_COLS}
-             FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id WHERE 1=1",
+                    r.prompt_tokens, r.completion_tokens, r.usage_source, r.error, {COST_COLS}
+             FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id LEFT JOIN models m ON m.alias = r.model WHERE 1=1",
         );
         let mut params: Vec<Box<dyn rusqlite::ToSql>> = Vec::new();
         if let Some(kid) = q.key {
@@ -206,7 +228,7 @@ fn fingerprint(rows: &[LogSummary]) -> String {
 
 /// The table body. On a live page it carries the URL that app.js polls, which
 /// replaces it with its successor.
-fn rows_body(rows: &[LogSummary], q: &LogQuery, rates: &Rates) -> Markup {
+fn rows_body(rows: &[LogSummary], q: &LogQuery, costs: &Costs) -> Markup {
     let poll = is_live(q).then(|| format!("/admin/logs/rows?{}&seen={}", query_string(q, 0), fingerprint(rows)));
     html! {
         tbody id="log-rows" data-live[poll.is_some()] hx-get=[poll.as_deref()]
@@ -225,7 +247,7 @@ fn rows_body(rows: &[LogSummary], q: &LogQuery, rates: &Rates) -> Markup {
                     td class="num" { (r.times.first_token()) }
                     td class="num" { (r.times.tokens_per_sec(r.completion_tokens, &r.usage_source)) }
                     td class="num" { (r.prompt_tokens) " / " (r.completion_tokens) }
-                    td class="num" { (r.times.cost(rates)) }
+                    td class="num" { (r.times.cost(costs, r.prompt_tokens, r.completion_tokens, &r.usage_source)) }
                     td {
                         @if r.usage_source == "upstream" { span class="badge badge-success" { "exact" } }
                         // "none" is not a worse estimate, it is the
@@ -255,8 +277,8 @@ pub async fn log_rows(State(st): State<AppState>, Query(q): Query<LogQuery>, Que
     if s.seen.is_some_and(|seen| seen == fingerprint(&rows)) {
         return StatusCode::NO_CONTENT.into_response();
     }
-    match cost::rates(&st.db).await {
-        Ok(rates) => Html(rows_body(&rows, &q, &rates).into_string()).into_response(),
+    match Costs::load(&st.db).await {
+        Ok(costs) => Html(rows_body(&rows, &q, &costs).into_string()).into_response(),
         Err(e) => err500(e),
     }
 }
@@ -274,8 +296,8 @@ pub async fn logs_page(State(st): State<AppState>, Query(q): Query<LogQuery>) ->
         Ok(m) => m,
         Err(e) => return err500(e),
     };
-    let rates = match cost::rates(&st.db).await {
-        Ok(r) => r,
+    let costs = match Costs::load(&st.db).await {
+        Ok(c) => c,
         Err(e) => return err500(e),
     };
     let page = q.page.unwrap_or(0).max(0);
@@ -325,7 +347,7 @@ pub async fn logs_page(State(st): State<AppState>, Query(q): Query<LogQuery>) ->
                     th class="num" { "Tokens/s" } th class="num" { "Tokens" } th class="num" { "Cost" }
                     th { "Source" }
                 } }
-                (rows_body(&rows, &q, &rates))
+                (rows_body(&rows, &q, &costs))
             }
         }
         div class="row" {
@@ -420,8 +442,9 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                     &format!(
                         "SELECT r.ts, k.name, r.model, r.endpoint, r.status, r.latency_ms, r.ttfb_ms,
                             r.prompt_tokens, r.completion_tokens, r.usage_source, r.error,
-                            COALESCE(r.req_headers, '{{}}'), COALESCE(r.resp_headers, '{{}}'), r.queue_ms, {GPU_COLS}
-                     FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id WHERE r.id = ?1"
+                            COALESCE(r.req_headers, '{{}}'), COALESCE(r.resp_headers, '{{}}'), r.queue_ms, {COST_COLS}
+                     FROM requests r LEFT JOIN api_keys k ON k.id = r.key_id
+                     LEFT JOIN models m ON m.alias = r.model WHERE r.id = ?1"
                     ),
                     [idq],
                     |r| {
@@ -480,8 +503,8 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
         Ok(b) => b.unwrap_or_default(),
         Err(e) => return err500(e),
     };
-    let rates = match cost::rates(&st.db).await {
-        Ok(r) => r,
+    let costs = match Costs::load(&st.db).await {
+        Ok(c) => c,
         Err(e) => return err500(e),
     };
     let pretty_headers = |raw: &str| -> String {
@@ -496,11 +519,17 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                 "latency" @if let Some(t) = ttfb { " (TTFB " (t) " ms)" }
                 @if let Some(q) = queue_ms { " · Queued " (q) " ms" } } }
             @if let (Some(p), Some(o), Some(u)) = (times.prompt_ms, times.output_ms, times.unsplit_ms) {
-                div class="measure" { div class="measure-figure" { (times.cost(&rates)) } div class="measure-sub" {
-                    "electricity cost · GPU time: "
-                    @if p + o > 0 { "input " (fmt_duration(p)) ", output " (fmt_duration(o)) }
-                    @if p + o > 0 && u > 0 { ", " }
-                    @if u > 0 || p + o == 0 { "other " (fmt_duration(u)) } } }
+                div class="measure" { div class="measure-figure" { (times.cost(&costs, pt, ct, &src)) } div class="measure-sub" {
+                    @match times.pricing(&costs) {
+                        Pricing::Electricity => {
+                            "electricity cost · GPU time: "
+                            @if p + o > 0 { "input " (fmt_duration(p)) ", output " (fmt_duration(o)) }
+                            @if p + o > 0 && u > 0 { ", " }
+                            @if u > 0 || p + o == 0 { "other " (fmt_duration(u)) }
+                        }
+                        Pricing::Tokens(_) => { "token cost · " (times.cached_tokens) " input tokens cached" }
+                        Pricing::Flat => "flat fee, no cost per request",
+                    } } }
                 div class="measure" { div class="measure-figure" { (times.tokens_per_sec(ct, &src)) }
                     div class="measure-sub" { "tokens/s · first token " (times.first_token()) } }
             }

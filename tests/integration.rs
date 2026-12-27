@@ -20,7 +20,7 @@ async fn mock_chat(axum::Json(body): axum::Json<serde_json::Value>) -> axum::res
             // A real backend answers with its own model name.
             "model": body["model"],
             "choices":[{"message":{"role":"assistant","content":"hi"}}],
-            "usage":{"prompt_tokens":3,"completion_tokens":2}
+            "usage":{"prompt_tokens":3,"completion_tokens":2,"prompt_tokens_details":{"cached_tokens":1}}
         }))
         .into_response();
     }
@@ -257,6 +257,17 @@ async fn chat_roundtrip_metered_and_logged() {
     assert_eq!((pt, ct), (3, 2));
     assert_eq!(src, "upstream");
     assert_eq!(model, "m");
+    let served = |table: &'static str, cached: &'static str| {
+        ctx.db.call(move |c| {
+            let sql = format!(
+                "SELECT b.name, t.upstream_name, t.{cached} FROM {table} t JOIN backends b ON b.id = t.backend_id"
+            );
+            Ok(c.query_row(&sql, [], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)))?)
+        })
+    };
+    let want = ("mock".to_string(), "m-upstream".to_string(), 1);
+    assert_eq!(served("requests", "cached_tokens").await.unwrap(), want);
+    assert_eq!(served("usage_hourly", "cmp_cached_tokens").await.unwrap(), want);
 }
 
 #[tokio::test]

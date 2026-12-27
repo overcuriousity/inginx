@@ -7,10 +7,11 @@
 //! touches the request bodies, which is why a year of statistics survives a
 //! retention policy that keeps only a week of payloads.
 
-use crate::cost::Rates;
+use crate::cost::{Costs, Pricing, Rates};
 use crate::db::{now, Db};
 use anyhow::Result;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
 /// A window of time and the bucket the series is drawn at. Hours are the
 /// storage granularity, so every bucket is a whole number of them.
@@ -113,7 +114,7 @@ impl Filter {
 }
 
 /// GPU time and speed, summed: the columns of `usage_hourly` by the same
-/// names. Prices use `split_` and `cmp_` sums only, where time and tokens
+/// names. Electricity prices use `split_` and `cmp_` sums only, where time and tokens
 /// belong to the same requests.
 #[derive(Debug, Clone, Copy, Default, serde::Serialize)]
 pub struct Perf {
@@ -129,13 +130,15 @@ pub struct Perf {
     pub first_token_n: i64,
     pub gen_sum_ms: i64,
     pub gen_tokens: i64,
+    pub cmp_cached_tokens: i64,
 }
 
 /// Selects the sums `Perf::from_row` reads.
 const PERF_SUMS: &str = "COALESCE(SUM(gpu_ms), 0), COALESCE(SUM(cmp_gpu_ms), 0), COALESCE(SUM(cmp_prompt_tokens), 0),
     COALESCE(SUM(cmp_completion_tokens), 0), COALESCE(SUM(split_prompt_ms), 0), COALESCE(SUM(split_output_ms), 0),
     COALESCE(SUM(split_prompt_tokens), 0), COALESCE(SUM(split_completion_tokens), 0), COALESCE(SUM(first_token_sum_ms), 0),
-    COALESCE(SUM(first_token_n), 0), COALESCE(SUM(gen_sum_ms), 0), COALESCE(SUM(gen_tokens), 0)";
+    COALESCE(SUM(first_token_n), 0), COALESCE(SUM(gen_sum_ms), 0), COALESCE(SUM(gen_tokens), 0),
+    COALESCE(SUM(cmp_cached_tokens), 0)";
 
 impl Perf {
     /// Reads `PERF_SUMS`, which start at column `at`.
@@ -153,6 +156,7 @@ impl Perf {
             first_token_n: r.get(at + 9)?,
             gen_sum_ms: r.get(at + 10)?,
             gen_tokens: r.get(at + 11)?,
+            cmp_cached_tokens: r.get(at + 12)?,
         })
     }
 
@@ -165,19 +169,111 @@ impl Perf {
         (self.first_token_n > 0).then(|| self.first_token_sum_ms / self.first_token_n)
     }
 
+    fn add(&mut self, o: &Perf) {
+        self.gpu_ms += o.gpu_ms;
+        self.cmp_gpu_ms += o.cmp_gpu_ms;
+        self.cmp_prompt_tokens += o.cmp_prompt_tokens;
+        self.cmp_completion_tokens += o.cmp_completion_tokens;
+        self.split_prompt_ms += o.split_prompt_ms;
+        self.split_output_ms += o.split_output_ms;
+        self.split_prompt_tokens += o.split_prompt_tokens;
+        self.split_completion_tokens += o.split_completion_tokens;
+        self.first_token_sum_ms += o.first_token_sum_ms;
+        self.first_token_n += o.first_token_n;
+        self.gen_sum_ms += o.gen_sum_ms;
+        self.gen_tokens += o.gen_tokens;
+        self.cmp_cached_tokens += o.cmp_cached_tokens;
+    }
+}
+
+/// A cost and the tokens it was paid for.
+#[derive(Debug, Clone, Copy, Default)]
+struct Share {
+    cost: f64,
+    tokens: i64,
+}
+
+impl Share {
+    fn add(&mut self, o: Share) {
+        self.cost += o.cost;
+        self.tokens += o.tokens;
+    }
+
+    fn per_million(&self) -> Option<f64> {
+        (self.tokens > 0).then(|| self.cost / self.tokens as f64 * 1e6)
+    }
+}
+
+/// What requests cost, each charged the way of its backend.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Spend {
+    /// GPU time on backends charged by electricity.
+    pub gpu_ms: i64,
+    cost: f64,
+    /// Whether any request could be charged.
+    known: bool,
+    input: Share,
+    output: Share,
+    mixed: Share,
+}
+
+impl Spend {
+    /// `perf` must be of one backend and model.
+    fn new(perf: &Perf, pricing: Pricing, rates: &Rates) -> Spend {
+        let p = perf;
+        let (prompt, completion) = (p.cmp_prompt_tokens, p.cmp_completion_tokens);
+        match pricing {
+            Pricing::Electricity => {
+                let share = |ms: i64, tokens: i64| match ms > 0 && tokens > 0 {
+                    true => Share { cost: rates.cost(ms), tokens },
+                    false => Share::default(),
+                };
+                Spend {
+                    gpu_ms: p.gpu_ms,
+                    cost: rates.cost(p.gpu_ms),
+                    known: p.gpu_ms > 0,
+                    input: share(p.split_prompt_ms, p.split_prompt_tokens),
+                    output: share(p.split_output_ms, p.split_completion_tokens),
+                    mixed: share(p.cmp_gpu_ms, prompt + completion),
+                }
+            }
+            Pricing::Tokens(t) => {
+                let input = Share { cost: t.cost(prompt, p.cmp_cached_tokens, 0), tokens: prompt };
+                let output = Share { cost: t.cost(0, 0, completion), tokens: completion };
+                let mut mixed = input;
+                mixed.add(output);
+                Spend { gpu_ms: 0, cost: mixed.cost, known: mixed.tokens > 0, input, output, mixed }
+            }
+            Pricing::Flat => Spend { known: p.gpu_ms > 0, ..Spend::default() },
+        }
+    }
+
+    fn add(&mut self, o: &Spend) {
+        self.gpu_ms += o.gpu_ms;
+        self.cost += o.cost;
+        self.known |= o.known;
+        self.input.add(o.input);
+        self.output.add(o.output);
+        self.mixed.add(o.mixed);
+    }
+
+    pub fn cost(&self) -> Option<f64> {
+        self.known.then_some(self.cost)
+    }
+
     /// Cost per million input tokens.
-    pub fn price_in(&self, r: &Rates) -> Option<f64> {
-        r.per_million(self.split_prompt_ms, self.split_prompt_tokens)
+    pub fn price_in(&self) -> Option<f64> {
+        self.input.per_million()
     }
 
     /// Cost per million output tokens.
-    pub fn price_out(&self, r: &Rates) -> Option<f64> {
-        r.per_million(self.split_output_ms, self.split_completion_tokens)
+    pub fn price_out(&self) -> Option<f64> {
+        self.output.per_million()
     }
 
     /// Cost per million tokens of either kind.
-    pub fn price_combined(&self, r: &Rates) -> Option<f64> {
-        r.per_million(self.cmp_gpu_ms, self.cmp_prompt_tokens + self.cmp_completion_tokens)
+    pub fn price_combined(&self) -> Option<f64> {
+        self.mixed.per_million()
     }
 }
 
@@ -196,52 +292,80 @@ pub struct Series {
     pub bucket_secs: i64,
 }
 
-/// Buckets with no traffic are emitted as zeroes rather than skipped: a gap in
-/// a line chart reads as missing data, and "nobody called" is not missing.
-pub async fn series(db: &Db, r: Range, filter: &Filter, rates: &Rates) -> Result<Series> {
-    let since = r.since(db).await?;
-    let bucket = r.bucket_secs;
-    let where_extra = filter.sql("");
+/// What a group of the rollup is called, and its number: a key's id or an hour.
+type Group = (Option<String>, Option<i64>);
+
+/// Totals and cost per group. `group` is SQL for the two columns of `Group`,
+/// over `usage_hourly u` and its key `k`. The sums are taken per backend and
+/// model first, because each can be charged differently.
+async fn grouped(
+    db: &Db,
+    since: i64,
+    filter: &Filter,
+    costs: &Costs,
+    group: &str,
+) -> Result<BTreeMap<Group, (Totals, Spend)>> {
     let binds = filter.bind(since);
     let sql = format!(
-        "SELECT hour - (hour % :bucket) AS b, SUM(n_requests), SUM(prompt_tokens),
-                SUM(completion_tokens), SUM(n_errors), SUM(gpu_ms)
-         FROM usage_hourly WHERE hour >= :since{where_extra}
-         GROUP BY b ORDER BY b"
+        "SELECT {group}, COALESCE(u.backend_id, m.backend_id), COALESCE(u.upstream_name, m.upstream_name),
+                SUM(u.n_requests), SUM(u.prompt_tokens), SUM(u.completion_tokens), SUM(u.n_errors), {PERF_SUMS}
+         FROM usage_hourly u
+         LEFT JOIN models m ON m.alias = u.model
+         LEFT JOIN api_keys k ON k.id = u.key_id
+         WHERE u.hour >= :since{} GROUP BY 1, 2, 3, 4",
+        filter.sql("u.")
     );
-    let rows: Vec<(i64, [i64; 5])> = db
+    let rows: Vec<(Group, Option<i64>, Option<String>, Totals)> = db
         .call(move |c| {
             let mut stmt = c.prepare(&sql)?;
-            let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = vec![(":bucket", &bucket)];
-            for (name, value) in binds.iter() {
-                params.push((name, value.as_ref()));
-            }
+            let params: Vec<(&str, &dyn rusqlite::ToSql)> =
+                binds.iter().map(|(name, value)| (*name, value.as_ref() as &dyn rusqlite::ToSql)).collect();
             let rows = stmt.query_map(params.as_slice(), |r| {
-                Ok((r.get(0)?, [r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?]))
+                let totals = Totals {
+                    requests: r.get(4)?,
+                    prompt_tokens: r.get(5)?,
+                    completion_tokens: r.get(6)?,
+                    errors: r.get(7)?,
+                    perf: Perf::from_row(r, 8)?,
+                };
+                Ok(((r.get(0)?, r.get(1)?), r.get(2)?, r.get(3)?, totals))
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
         .await?;
+    let mut out: BTreeMap<Group, (Totals, Spend)> = BTreeMap::new();
+    for (group, backend, model, totals) in rows {
+        let (sum, spend) = out.entry(group).or_default();
+        sum.add(&totals);
+        spend.add(&Spend::new(&totals.perf, costs.pricing(backend, model.as_deref()), &costs.rates));
+    }
+    Ok(out)
+}
 
-    let map: std::collections::HashMap<i64, [i64; 5]> = rows.into_iter().collect();
+/// Buckets with no traffic are emitted as zeroes rather than skipped: a gap in
+/// a line chart reads as missing data, and "nobody called" is not missing.
+pub async fn series(db: &Db, r: Range, filter: &Filter, costs: &Costs) -> Result<Series> {
+    let since = r.since(db).await?;
+    let bucket = r.bucket_secs;
+    let groups = grouped(db, since, filter, costs, &format!("NULL, u.hour - (u.hour % {bucket})")).await?;
     let mut s = Series { bucket_secs: bucket, ..Default::default() };
     let end = now();
     let mut b = since;
     while b <= end {
-        let [r, p, c, e, gpu_ms] = map.get(&b).copied().unwrap_or_default();
+        let (t, spend) = groups.get(&(None, Some(b))).copied().unwrap_or_default();
         s.buckets.push(b);
-        s.requests.push(r);
-        s.prompt_tokens.push(p);
-        s.completion_tokens.push(c);
-        s.errors.push(e);
-        s.cost.push(rates.cost(gpu_ms));
+        s.requests.push(t.requests);
+        s.prompt_tokens.push(t.prompt_tokens);
+        s.completion_tokens.push(t.completion_tokens);
+        s.errors.push(t.errors);
+        s.cost.push(spend.cost().unwrap_or(0.0));
         b += bucket;
     }
     Ok(s)
 }
 
 /// One row of a leaderboard: a model, or a key, with its totals.
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone)]
 pub struct Row {
     /// Model alias or key name.
     pub name: String,
@@ -252,6 +376,7 @@ pub struct Row {
     pub completion_tokens: i64,
     pub errors: i64,
     pub perf: Perf,
+    pub spend: Spend,
 }
 
 impl Row {
@@ -269,62 +394,36 @@ pub enum By {
 
 /// Totals per model or per key over the window, busiest first. `limit` of 0
 /// means every row.
-pub async fn breakdown(db: &Db, r: Range, filter: &Filter, by: By, limit: i64) -> Result<Vec<Row>> {
-    let since = r.since(db).await?;
-    let binds = filter.bind(since);
-    let select = match by {
-        By::Model => format!(
-            "SELECT COALESCE(NULLIF(model, ''), '(none)'), NULL, SUM(n_requests),
-                    SUM(prompt_tokens), SUM(completion_tokens), SUM(n_errors), {PERF_SUMS}
-             FROM usage_hourly u"
-        ),
-        By::Key => {
-            // `key_id = -1` is the rollup's placeholder for traffic that
-            // carried no valid key — a rejected request. It has no page to
-            // link to, which `id` being NULL says.
-            format!(
-                "SELECT COALESCE(k.name, CASE WHEN u.key_id < 0 THEN '(no key)' ELSE '(deleted key)' END),
-                    CASE WHEN u.key_id < 0 THEN NULL ELSE u.key_id END, SUM(u.n_requests),
-                    SUM(u.prompt_tokens), SUM(u.completion_tokens), SUM(u.n_errors), {PERF_SUMS}
-             FROM usage_hourly u LEFT JOIN api_keys k ON k.id = u.key_id"
-            )
-        }
-    };
-    // The key breakdown joins, so its columns need the table alias.
-    let where_extra = match by {
-        By::Model => filter.sql(""),
-        By::Key => filter.sql("u."),
-    };
+pub async fn breakdown(db: &Db, r: Range, filter: &Filter, by: By, limit: usize, costs: &Costs) -> Result<Vec<Row>> {
     let group = match by {
-        By::Model => "GROUP BY model",
-        By::Key => "GROUP BY u.key_id",
-    };
-    let hour_col = match by {
-        By::Model => "hour",
-        By::Key => "u.hour",
-    };
-    let limit_clause = if limit > 0 { format!(" LIMIT {limit}") } else { String::new() };
-    let sql = format!("{select} WHERE {hour_col} >= :since{where_extra} {group} ORDER BY 3 DESC{limit_clause}");
-    db.call(move |c| {
-        let mut stmt = c.prepare(&sql)?;
-        let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::new();
-        for (name, value) in binds.iter() {
-            params.push((name, value.as_ref()));
+        By::Model => "COALESCE(NULLIF(u.model, ''), '(none)'), NULL",
+        // `key_id = -1` is the rollup's placeholder for traffic that carried
+        // no valid key — a rejected request. It has no page to link to, which
+        // `id` being NULL says.
+        By::Key => {
+            "COALESCE(k.name, CASE WHEN u.key_id < 0 THEN '(no key)' ELSE '(deleted key)' END),
+             CASE WHEN u.key_id < 0 THEN NULL ELSE u.key_id END"
         }
-        let rows = stmt.query_map(params.as_slice(), |r| {
-            Ok(Row {
-                name: r.get(0)?,
-                id: r.get(1)?,
-                requests: r.get(2)?,
-                prompt_tokens: r.get(3)?,
-                completion_tokens: r.get(4)?,
-                errors: r.get(5)?,
-                perf: Perf::from_row(r, 6)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    })
-    .await
+    };
+    let groups = grouped(db, r.since(db).await?, filter, costs, group).await?;
+    let mut rows: Vec<Row> = groups
+        .into_iter()
+        .map(|((name, id), (t, spend))| Row {
+            name: name.unwrap_or_default(),
+            id,
+            requests: t.requests,
+            prompt_tokens: t.prompt_tokens,
+            completion_tokens: t.completion_tokens,
+            errors: t.errors,
+            perf: t.perf,
+            spend,
+        })
+        .collect();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.requests));
+    if limit > 0 {
+        rows.truncate(limit);
+    }
+    Ok(rows)
 }
 
 /// The single-number totals above a chart.
@@ -341,34 +440,19 @@ impl Totals {
     pub fn total_tokens(&self) -> i64 {
         self.prompt_tokens + self.completion_tokens
     }
+
+    fn add(&mut self, o: &Totals) {
+        self.requests += o.requests;
+        self.prompt_tokens += o.prompt_tokens;
+        self.completion_tokens += o.completion_tokens;
+        self.errors += o.errors;
+        self.perf.add(&o.perf);
+    }
 }
 
-pub async fn totals(db: &Db, r: Range, filter: &Filter) -> Result<Totals> {
-    let since = r.since(db).await?;
-    let where_extra = filter.sql("");
-    let binds = filter.bind(since);
-    let sql = format!(
-        "SELECT COALESCE(SUM(n_requests), 0), COALESCE(SUM(prompt_tokens), 0),
-                COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(n_errors), 0), {PERF_SUMS}
-         FROM usage_hourly WHERE hour >= :since{where_extra}"
-    );
-    db.call(move |c| {
-        let mut stmt = c.prepare(&sql)?;
-        let mut params: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::new();
-        for (name, value) in binds.iter() {
-            params.push((name, value.as_ref()));
-        }
-        Ok(stmt.query_row(params.as_slice(), |r| {
-            Ok(Totals {
-                requests: r.get(0)?,
-                prompt_tokens: r.get(1)?,
-                completion_tokens: r.get(2)?,
-                errors: r.get(3)?,
-                perf: Perf::from_row(r, 4)?,
-            })
-        })?)
-    })
-    .await
+pub async fn totals(db: &Db, r: Range, filter: &Filter, costs: &Costs) -> Result<(Totals, Spend)> {
+    let groups = grouped(db, r.since(db).await?, filter, costs, "NULL, NULL").await?;
+    Ok(groups.into_values().next().unwrap_or_default())
 }
 
 /// Per-key totals for the keys table, all of history, in one query rather
@@ -460,7 +544,7 @@ mod tests {
     async fn series_fills_empty_buckets() {
         let db = testdb().await;
         seed(&db, 1, "m", this_hour(), 10, 5).await;
-        let s = series(&db, range(Some("24h")), &Filter::default(), &Rates::default()).await.unwrap();
+        let s = series(&db, range(Some("24h")), &Filter::default(), &Costs::default()).await.unwrap();
         assert_eq!(s.bucket_secs, 3600);
         // 24 hours of hourly buckets, whether or not anything happened in them.
         assert!(s.buckets.len() >= 24, "got {}", s.buckets.len());
@@ -475,7 +559,7 @@ mod tests {
         let h = this_hour();
         seed(&db, 1, "m", h, 10, 0).await;
         seed(&db, 1, "m", h - 3600, 7, 0).await;
-        let s = series(&db, range(Some("30d")), &Filter::default(), &Rates::default()).await.unwrap();
+        let s = series(&db, range(Some("30d")), &Filter::default(), &Costs::default()).await.unwrap();
         assert_eq!(s.bucket_secs, 86_400);
         assert_eq!(s.prompt_tokens.iter().sum::<i64>(), 17);
     }
@@ -489,11 +573,11 @@ mod tests {
         seed(&db, 1, "b", h, 1000, 1).await;
 
         let only_key = Filter { key_id: Some(1), model: None };
-        let t = totals(&db, range(Some("24h")), &only_key).await.unwrap();
+        let (t, _) = totals(&db, range(Some("24h")), &only_key, &Costs::default()).await.unwrap();
         assert_eq!(t.prompt_tokens, 1010);
 
         let key_and_model = Filter { key_id: Some(1), model: Some("a".into()) };
-        let t = totals(&db, range(Some("24h")), &key_and_model).await.unwrap();
+        let (t, _) = totals(&db, range(Some("24h")), &key_and_model, &Costs::default()).await.unwrap();
         assert_eq!(t.prompt_tokens, 10);
     }
 
@@ -505,13 +589,16 @@ mod tests {
         seed(&db, 1, "a", h, 10, 1).await;
         seed(&db, 1, "b", h, 1, 1).await;
 
-        let rows = breakdown(&db, range(Some("24h")), &Filter::default(), By::Model, 0).await.unwrap();
+        let rows =
+            breakdown(&db, range(Some("24h")), &Filter::default(), By::Model, 0, &Costs::default()).await.unwrap();
         assert_eq!(rows[0].name, "a");
         assert_eq!(rows[0].requests, 2);
         assert_eq!(rows[0].total_tokens(), 22);
 
         let per_key =
-            breakdown(&db, range(Some("24h")), &Filter { key_id: Some(1), model: None }, By::Key, 0).await.unwrap();
+            breakdown(&db, range(Some("24h")), &Filter { key_id: Some(1), model: None }, By::Key, 0, &Costs::default())
+                .await
+                .unwrap();
         assert_eq!(per_key.len(), 1);
         assert_eq!(per_key[0].requests, 3);
     }
@@ -551,14 +638,17 @@ mod tests {
             ..Default::default()
         };
         let near = |got: Option<f64>, want: f64| assert!((got.unwrap() - want).abs() < 1e-9, "{got:?} {want}");
-        near(p.price_in(&r), 0.0925);
-        near(p.price_out(&r), 0.185);
-        near(p.price_combined(&r), 0.185);
+        let s = Spend::new(&p, Pricing::Electricity, &r);
+        near(s.price_in(), 0.0925);
+        near(s.price_out(), 0.185);
+        near(s.price_combined(), 0.185);
         near(p.tokens_per_sec(), 40.0);
         assert_eq!(p.first_token_ms(), Some(300));
 
         let none = Perf::default();
-        assert!(none.price_in(&r).is_none() && none.price_out(&r).is_none() && none.price_combined(&r).is_none());
+        let s = Spend::new(&none, Pricing::Electricity, &r);
+        assert!(s.price_in().is_none() && s.price_out().is_none() && s.price_combined().is_none());
+        assert!(s.cost().is_none());
         assert!(none.tokens_per_sec().is_none() && none.first_token_ms().is_none());
     }
 
@@ -567,16 +657,80 @@ mod tests {
         let db = testdb().await;
         seed(&db, 1, "a", this_hour(), 10, 1).await;
         set_gpu(&db, "a", 3_600_000).await;
-        let (r, f) = (range(Some("24h")), Filter::default());
-        assert_eq!(totals(&db, r, &f).await.unwrap().perf.gpu_ms, 3_600_000);
+        let (r, f, costs) = (range(Some("24h")), Filter::default(), Costs::default());
+        assert_eq!(totals(&db, r, &f, &costs).await.unwrap().1.gpu_ms, 3_600_000);
         for by in [By::Model, By::Key] {
-            assert_eq!(breakdown(&db, r, &f, by, 0).await.unwrap()[0].perf.gpu_ms, 3_600_000);
+            assert_eq!(breakdown(&db, r, &f, by, 0, &costs).await.unwrap()[0].spend.gpu_ms, 3_600_000);
         }
         assert_eq!(totals_by_key(&db).await.unwrap()[&1].perf.gpu_ms, 3_600_000);
-        let s = series(&db, r, &f, &Rates::default()).await.unwrap();
+        let s = series(&db, r, &f, &costs).await.unwrap();
         assert_eq!(s.cost.len(), s.buckets.len());
         assert!((s.cost.iter().sum::<f64>() - 0.0925).abs() < 1e-9);
         assert_eq!(s.cost.iter().filter(|c| **c > 0.0).count(), 1);
+    }
+
+    #[tokio::test]
+    async fn each_backend_is_charged_its_own_way() {
+        use crate::cost::{save_pricing, TokenPrices};
+        let db = testdb().await;
+        let add = |name: &'static str| crate::registry::add_backend(&db, name, "http://x", None, false);
+        let (local, api, plan) = (add("local").await.unwrap(), add("api").await.unwrap(), add("plan").await.unwrap());
+        for (model, backend) in [("own", Some(local)), ("cheap", Some(api)), ("big", Some(api)), ("sub", Some(plan))] {
+            seed(&db, 1, model, this_hour(), 1_000_000, 500_000).await;
+            db.call(move |c| {
+                Ok(c.execute(
+                    "UPDATE usage_hourly SET backend_id = ?1, upstream_name = 'up/' || model, gpu_ms = 3600000,
+                        cmp_gpu_ms = 3600000, cmp_prompt_tokens = 1000000, cmp_completion_tokens = 500000,
+                        cmp_cached_tokens = 400000 WHERE model = ?2",
+                    rusqlite::params![backend, model],
+                )?)
+            })
+            .await
+            .unwrap();
+        }
+        let default = TokenPrices { input: 1.0, cached: Some(0.5), output: 2.0 };
+        let big = TokenPrices { input: 10.0, cached: None, output: 20.0 };
+        save_pricing(&db, api, Pricing::Tokens(default), [("up/big".to_string(), big)].into()).await.unwrap();
+        save_pricing(&db, plan, Pricing::Flat, Default::default()).await.unwrap();
+
+        let costs = Costs::load(&db).await.unwrap();
+        let (r, f) = (range(Some("24h")), Filter::default());
+        let rows = breakdown(&db, r, &f, By::Model, 0, &costs).await.unwrap();
+        let spend = |name: &str| rows.iter().find(|r| r.name == name).unwrap().spend;
+        let near = |got: Option<f64>, want: f64| assert!((got.unwrap() - want).abs() < 1e-9, "{got:?} {want}");
+        near(spend("own").cost(), 0.0925);
+        near(spend("cheap").cost(), 0.6 + 0.2 + 1.0);
+        near(spend("cheap").price_in(), 0.8);
+        near(spend("cheap").price_out(), 2.0);
+        near(spend("cheap").price_combined(), 1.2);
+        near(spend("big").cost(), 20.0);
+        near(spend("sub").cost(), 0.0);
+        assert!(spend("sub").price_in().is_none());
+        assert_eq!((spend("own").gpu_ms, spend("cheap").gpu_ms, spend("sub").gpu_ms), (3_600_000, 0, 0));
+
+        let total = 0.0925 + 1.8 + 20.0;
+        let (t, s) = totals(&db, r, &f, &costs).await.unwrap();
+        assert_eq!((t.requests, s.gpu_ms), (4, 3_600_000));
+        near(s.cost(), total);
+        let by_key = breakdown(&db, r, &f, By::Key, 0, &costs).await.unwrap();
+        assert_eq!(by_key.len(), 1);
+        near(by_key[0].spend.cost(), total);
+        near(Some(series(&db, r, &f, &costs).await.unwrap().cost.iter().sum()), total);
+    }
+
+    #[tokio::test]
+    async fn usage_without_a_backend_goes_by_its_alias() {
+        let db = testdb().await;
+        let b = crate::registry::add_backend(&db, "plan", "http://x", None, false).await.unwrap();
+        crate::registry::add_model(&db, b, "up/a", "a").await.unwrap();
+        crate::cost::save_pricing(&db, b, Pricing::Flat, Default::default()).await.unwrap();
+        for model in ["a", "gone"] {
+            seed(&db, 1, model, this_hour(), 10, 1).await;
+            set_gpu(&db, model, 3_600_000).await;
+        }
+        let costs = Costs::load(&db).await.unwrap();
+        let (_, s) = totals(&db, range(Some("24h")), &Filter::default(), &costs).await.unwrap();
+        assert_eq!(s.gpu_ms, 3_600_000, "only the alias that no longer exists counts as electricity");
     }
 
     #[test]

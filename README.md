@@ -352,12 +352,22 @@ so a year of statistics survives a week of payload retention.
 
 ### Speed and cost
 
-inginx measures how long the backend works on each request and turns that into
-an electricity cost: GPU time × rated power × price per kWh. The defaults are
+Each backend has a cost type, set under *Backends* → *Cost*:
+
+- **Electricity**, the default, for hardware of your own.
+- **Price per token** for paid APIs: a price per million input, cached input and
+  output tokens for the whole backend, and other prices for single models.
+- **Flat fee** for subscriptions: a request adds no cost. The fee itself is not
+  counted anywhere.
+
+For electricity, inginx measures how long the backend works on each request: GPU time × rated power × price per kWh. The defaults are
 250 W (an RX 6800 XT) and 0.37 per kWh (the BDEW average for German households
-in 2026). Change them under *Settings* → *Inference cost*; the new values also
-apply to earlier requests. No currency is shown: costs are in whatever the price
-per kWh is in.
+in 2026). Change them under *Settings* → *Inference cost*.
+
+Changed prices, rates and cost types also apply to earlier requests. No currency
+is shown, and costs of all backends are added up without conversion. So enter
+token prices in the currency of your price per kWh, even if the provider bills
+in another one.
 
 - The dashboard and key pages show cost and GPU time, and for each model
   tokens/s, time to first token, and the cost per million input, output and mixed
@@ -369,6 +379,11 @@ per kWh is in.
 - Input and output are told apart by llama-server's `timings`, otherwise by the
   first token of a streamed reply. A reply with neither has only a mixed price.
   Without `timings`, input includes the time it takes to load a model.
+- Token prices need exact token counts from the backend. A request without them,
+  such as a stream the client broke off, shows no cost although the provider may
+  bill it. Cached input is known from requests made since this feature exists;
+  a surcharge for writing to the cache is not modelled.
+- Backends with token prices or a flat fee have no GPU time.
 - Prices and tokens/s use only requests with exact token counts. Failed requests
   cost nothing; requests from before this feature have no GPU time.
 - Idle power, the rest of the machine and hardware are not included.

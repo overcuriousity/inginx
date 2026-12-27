@@ -4,13 +4,26 @@ use serde_json::Value;
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+    /// The part of `prompt_tokens` the backend read from its prompt cache.
+    pub cached_tokens: u32,
 }
 
 /// The OpenAI-style `usage` object.
 fn usage_from_object(u: &Value) -> Option<Usage> {
     let prompt = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64);
     let completion = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
-    usage_from_counts(prompt, completion)
+    let mut usage = usage_from_counts(prompt, completion)?;
+    usage.cached_tokens = cached_from_object(u).min(usage.prompt_tokens);
+    Some(usage)
+}
+
+/// OpenAI's two APIs nest the count under `*_tokens_details`; other providers
+/// put it beside the token counts.
+fn cached_from_object(u: &Value) -> u32 {
+    let nested = ["prompt_tokens_details", "input_tokens_details"].map(|k| &u[k]["cached_tokens"]);
+    let flat = ["cached_tokens", "prompt_cache_hit_tokens"].map(|k| &u[k]);
+    let count = nested.into_iter().chain(flat).find_map(Value::as_u64).unwrap_or(0);
+    u32::try_from(count).unwrap_or(u32::MAX)
 }
 
 /// llama-server's native counts. The top-level pair comes first: `prompt_n`
@@ -27,7 +40,11 @@ fn usage_from_counts(prompt: Option<u64>, completion: Option<u64>) -> Option<Usa
     if prompt.is_none() && completion.is_none() {
         return None;
     }
-    Some(Usage { prompt_tokens: prompt.unwrap_or(0) as u32, completion_tokens: completion.unwrap_or(0) as u32 })
+    Some(Usage {
+        prompt_tokens: prompt.unwrap_or(0) as u32,
+        completion_tokens: completion.unwrap_or(0) as u32,
+        cached_tokens: 0,
+    })
 }
 
 pub fn extract_usage_json(body: &[u8]) -> Option<Usage> {
@@ -243,6 +260,20 @@ mod tests {
         let b = br#"{"choices":[],"usage":{"prompt_tokens":12,"completion_tokens":34}}"#;
         let u = extract_usage_json(b).unwrap();
         assert_eq!((u.prompt_tokens, u.completion_tokens), (12, 34));
+    }
+
+    #[test]
+    fn cached_prompt_tokens_in_every_spelling() {
+        let cached = |extra: &str| {
+            let b = format!(r#"{{"usage":{{"prompt_tokens":10,"completion_tokens":1,{extra}}}}}"#);
+            extract_usage_json(b.as_bytes()).unwrap().cached_tokens
+        };
+        assert_eq!(cached(r#""prompt_tokens_details":{"cached_tokens":7}"#), 7);
+        assert_eq!(cached(r#""input_tokens_details":{"cached_tokens":6}"#), 6);
+        assert_eq!(cached(r#""cached_tokens":5"#), 5);
+        assert_eq!(cached(r#""prompt_cache_hit_tokens":4"#), 4);
+        assert_eq!(cached(r#""prompt_tokens_details":null"#), 0);
+        assert_eq!(cached(r#""cached_tokens":99"#), 10, "never more than the prompt");
     }
 
     #[test]

@@ -131,9 +131,10 @@ pub async fn rotate_key(State(st): State<AppState>, Path(id): Path<i64>) -> Resp
 // ---------------------------------------------------------------------------
 
 use super::pages::backends_area;
+use crate::cost::{self, Pricing, TokenPrices};
 use crate::queue::{BackendQueues, ModelQueue};
 use crate::registry;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 async fn render_backends(st: &AppState, notice: Option<String>) -> Response {
@@ -306,6 +307,56 @@ pub async fn add_queue(State(st): State<AppState>, Path(id): Path<i64>, RawForm(
 pub async fn delete_queue(State(st): State<AppState>, Path((id, queue_id)): Path<(i64, i64)>) -> Response {
     match registry::delete_queue(&st.db, id, queue_id).await {
         Ok(()) => queues_changed(&st, id, None).await,
+        Err(e) => err500(e),
+    }
+}
+
+/// The prices in the fields `price_input`, `price_cached` and `price_output`
+/// with this suffix; `None` if all three are empty or missing.
+fn token_prices(fields: &[(String, String)], suffix: &str, incomplete: &str) -> Result<Option<TokenPrices>, String> {
+    let read = |field: &str| {
+        let name = format!("{field}{suffix}");
+        match fields.iter().find(|(k, _)| *k == name).map_or("", |(_, v)| v.trim()) {
+            "" => Ok(None),
+            raw => cost::parse_number(raw).map(Some).ok_or("Prices must be numbers of zero or more."),
+        }
+    };
+    match (read("price_input")?, read("price_cached")?, read("price_output")?) {
+        (None, None, None) => Ok(None),
+        (Some(input), cached, Some(output)) => Ok(Some(TokenPrices { input, cached, output })),
+        _ => Err(incomplete.into()),
+    }
+}
+
+/// The submitted pricing, and the prices of single models.
+fn read_pricing(fields: &[(String, String)]) -> Result<(Pricing, HashMap<String, TokenPrices>), String> {
+    let mut models = HashMap::new();
+    let pricing = match fields.iter().find(|(k, _)| k == "cost_type").map(|(_, v)| v.as_str()) {
+        Some(cost::ELECTRICITY) => Pricing::Electricity,
+        Some(cost::FLAT) => Pricing::Flat,
+        Some(cost::TOKENS) => {
+            let incomplete = "All models need an input and an output price.";
+            let default = token_prices(fields, "", incomplete)?.ok_or(incomplete)?;
+            for model in fields.iter().filter_map(|(k, _)| Some(k.split_once('.')?.1)) {
+                let incomplete = format!("{model} needs an input and an output price, or none.");
+                if let Some(p) = token_prices(fields, &format!(".{model}"), &incomplete)? {
+                    models.insert(model.to_string(), p);
+                }
+            }
+            Pricing::Tokens(default)
+        }
+        _ => return Err("Unknown cost type.".into()),
+    };
+    Ok((pricing, models))
+}
+
+pub async fn save_backend_cost(State(st): State<AppState>, Path(id): Path<i64>, RawForm(body): RawForm) -> Response {
+    let (pricing, models) = match read_pricing(&form_fields(&body)) {
+        Ok(p) => p,
+        Err(e) => return render_backends(&st, Some(format!("Cost type not saved. {e}"))).await,
+    };
+    match cost::save_pricing(&st.db, id, pricing, models).await {
+        Ok(()) => render_backends(&st, None).await,
         Err(e) => err500(e),
     }
 }
