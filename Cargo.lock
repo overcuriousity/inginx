@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "inginx"
-version = "2026.12.10"
+version = "2026.12.11"
 dependencies = [
  "anyhow",
  "argon2",
