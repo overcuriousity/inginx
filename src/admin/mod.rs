@@ -607,6 +607,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backend_api_is_chosen() {
+        let (st, app, cookie) = logged_in().await;
+        let add = |name: &str, api: &str| format!("name={name}&base_url=https://api.example.com&api={api}");
+        let (status, page) = post_form(&app, "/admin/backends", &add("c", "anthropic"), &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Anthropic-compatible"), "{page}");
+        let b = &crate::registry::list_backends(&st.db).await.unwrap()[0];
+        assert_eq!((b.api, b.base_url.as_str()), (crate::registry::Api::Anthropic, "https://api.example.com/v1"));
+        let (status, _) = post_form(&app, "/admin/backends", &add("d", "other"), &cookie).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn backend_limit_is_set_and_cleared() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();
@@ -999,11 +1012,18 @@ mod tests {
         let costs = || async { Costs::load(&st.db).await.unwrap() };
 
         let form = "cost_type=tokens&price_input=0,5&price_cached=&price_output=2\
-            &price_input.org%2Fbig.v1=3&price_cached.org%2Fbig.v1=0.3&price_output.org%2Fbig.v1=15";
+            &price_input.org%2Fbig.v1=3&price_cached.org%2Fbig.v1=0.3\
+            &price_cache_write.org%2Fbig.v1=3.75&price_cache_write_1h.org%2Fbig.v1=6&price_output.org%2Fbig.v1=15";
         let (_, page) = post_form(&app, &url, form, &cookie).await;
         assert!(page.contains("Cost: Price per token"), "{page}");
-        let default = Pricing::Tokens(TokenPrices { input: 0.5, cached: None, output: 2.0 });
-        let own = Pricing::Tokens(TokenPrices { input: 3.0, cached: Some(0.3), output: 15.0 });
+        let default = Pricing::Tokens(TokenPrices { input: 0.5, output: 2.0, ..Default::default() });
+        let own = Pricing::Tokens(TokenPrices {
+            input: 3.0,
+            cached: Some(0.3),
+            cache_write: Some(3.75),
+            cache_write_1h: Some(6.0),
+            output: 15.0,
+        });
         assert_eq!(costs().await.pricing(Some(b), Some("other")), default);
         assert_eq!(costs().await.pricing(Some(b), Some("org/big.v1")), own);
 
@@ -1039,7 +1059,7 @@ mod tests {
         let page = |path: &'static str| get_page(&app, path, &cookie);
         assert!(page("/admin/logs/01A").await.1.contains("electricity cost · GPU time"));
 
-        let prices = TokenPrices { input: 1000.0, cached: None, output: 5000.0 };
+        let prices = TokenPrices { input: 1000.0, output: 5000.0, ..Default::default() };
         save_pricing(&st.db, b, Pricing::Tokens(prices), Default::default()).await.unwrap();
         let (_, html) = page("/admin/logs/01A").await;
         assert!(html.contains(">0.11<") && html.contains("token cost") && !html.contains("GPU time"), "{html}");

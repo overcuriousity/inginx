@@ -6,15 +6,46 @@ pub struct Usage {
     pub completion_tokens: u32,
     /// The part of `prompt_tokens` the backend read from its prompt cache.
     pub cached_tokens: u32,
+    /// The part of `prompt_tokens` it wrote to that cache.
+    pub cache_write_tokens: u32,
+    /// The part of `cache_write_tokens` that is kept for an hour, which
+    /// Anthropic charges more for than its usual five minutes.
+    pub cache_write_1h_tokens: u32,
 }
 
-/// The OpenAI-style `usage` object.
-fn usage_from_object(u: &Value) -> Option<Usage> {
+/// The `usage` object of OpenAI's APIs or Anthropic's.
+pub(crate) fn usage_from_object(u: &Value) -> Option<Usage> {
     let prompt = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64);
     let completion = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
     let mut usage = usage_from_counts(prompt, completion)?;
-    usage.cached_tokens = cached_from_object(u).min(usage.prompt_tokens);
+    let anthropic = ["cache_read_input_tokens", "cache_creation_input_tokens"].map(|k| &u[k]);
+    // Some gateways put these beside `prompt_tokens`, which includes them.
+    if u.get("prompt_tokens").is_none() && anthropic.iter().any(|n| n.is_u64()) {
+        let [read, written] = anthropic.map(count);
+        usage.prompt_tokens = usage.prompt_tokens.saturating_add(read).saturating_add(written);
+        usage.cached_tokens = read;
+        usage.cache_write_tokens = written;
+    } else {
+        usage.cached_tokens = cached_from_object(u).min(usage.prompt_tokens);
+        usage.cache_write_tokens = written_from_object(u).min(usage.prompt_tokens - usage.cached_tokens);
+    }
+    let hour = count(&u["cache_creation"]["ephemeral_1h_input_tokens"]);
+    usage.cache_write_1h_tokens = hour.min(usage.cache_write_tokens);
     Some(usage)
+}
+
+/// Anthropic streams `usage` twice: the later one has the final counts, but
+/// may leave out those that did not change.
+pub(crate) fn merge_usage(usage: &mut Value, later: &Value) {
+    for (key, value) in later.as_object().into_iter().flatten().filter(|(_, v)| !v.is_null()) {
+        usage[key] = value.clone();
+    }
+}
+
+fn message_start_usage(text: &str) -> Option<Value> {
+    let payload = text.lines().filter_map(|l| l.strip_prefix("data:")).find(|p| p.contains("\"message_start\""))?;
+    let v: Value = serde_json::from_str(payload.trim()).ok()?;
+    v["message"].get("usage").filter(|u| u.is_object()).cloned()
 }
 
 /// OpenAI's two APIs nest the count under `*_tokens_details`; other providers
@@ -22,8 +53,17 @@ fn usage_from_object(u: &Value) -> Option<Usage> {
 fn cached_from_object(u: &Value) -> u32 {
     let nested = ["prompt_tokens_details", "input_tokens_details"].map(|k| &u[k]["cached_tokens"]);
     let flat = ["cached_tokens", "prompt_cache_hit_tokens"].map(|k| &u[k]);
-    let count = nested.into_iter().chain(flat).find_map(Value::as_u64).unwrap_or(0);
-    u32::try_from(count).unwrap_or(u32::MAX)
+    nested.into_iter().chain(flat).find(|n| n.is_u64()).map_or(0, count)
+}
+
+fn written_from_object(u: &Value) -> u32 {
+    let nested = ["prompt_tokens_details", "input_tokens_details"].map(|k| &u[k]["cache_write_tokens"]);
+    let flat = &u["cache_creation_input_tokens"];
+    nested.into_iter().chain([flat]).find(|n| n.is_u64()).map_or(0, count)
+}
+
+fn count(n: &Value) -> u32 {
+    u32::try_from(n.as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
 /// llama-server's native counts. The top-level pair comes first: `prompt_n`
@@ -43,7 +83,7 @@ fn usage_from_counts(prompt: Option<u64>, completion: Option<u64>) -> Option<Usa
     Some(Usage {
         prompt_tokens: prompt.unwrap_or(0) as u32,
         completion_tokens: completion.unwrap_or(0) as u32,
-        cached_tokens: 0,
+        ..Default::default()
     })
 }
 
@@ -71,7 +111,12 @@ pub fn extract_usage_sse(raw: &[u8]) -> Option<Usage> {
         if let Ok(v) = serde_json::from_str::<Value>(payload) {
             match v.get("usage").filter(|u| u.is_object()) {
                 Some(u) => {
-                    if let Some(u) = usage_from_object(u) {
+                    let mut whole = Value::Null;
+                    if v["type"] == "message_delta" {
+                        whole = message_start_usage(text).unwrap_or_default();
+                    }
+                    merge_usage(&mut whole, u);
+                    if let Some(u) = usage_from_object(&whole) {
                         return Some(u);
                     }
                 }
@@ -121,6 +166,8 @@ pub fn event_has_token(event: &[u8]) -> bool {
         v["choices"].as_array().is_some_and(|a| a.iter().any(in_choice))
             || filled(&v["content"])
             || (v["type"].as_str().is_some_and(|t| t.ends_with(".delta")) && filled(&v["delta"]))
+            || (v["type"] == "content_block_delta"
+                && ["text", "thinking", "partial_json"].iter().any(|k| filled(&v["delta"][*k])))
     })
 }
 
@@ -277,6 +324,40 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_input_includes_the_cached_part() {
+        let b = br#"{"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":300,"output_tokens":4,
+            "cache_creation":{"ephemeral_5m_input_tokens":15,"ephemeral_1h_input_tokens":5}}}"#;
+        let want = Usage {
+            prompt_tokens: 330,
+            completion_tokens: 4,
+            cached_tokens: 300,
+            cache_write_tokens: 20,
+            cache_write_1h_tokens: 5,
+        };
+        assert_eq!(extract_usage_json(b), Some(want));
+
+        // A gateway that reports both ways has them in `prompt_tokens`.
+        let b = br#"{"usage":{"prompt_tokens":330,"completion_tokens":4,"cache_read_input_tokens":300}}"#;
+        assert_eq!(extract_usage_json(b).unwrap().prompt_tokens, 330);
+
+        let b =
+            br#"{"usage":{"prompt_tokens":330,"prompt_tokens_details":{"cached_tokens":300,"cache_write_tokens":20}}}"#;
+        assert_eq!(extract_usage_json(b).unwrap().cache_write_tokens, 20);
+    }
+
+    #[test]
+    fn anthropic_stream_usage_is_put_together() {
+        let start = r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":300,"output_tokens":1}}}"#;
+        let stream = |delta: &str| {
+            format!("event: message_start\ndata: {start}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{delta}}}\n\n")
+        };
+        let want = Some(Usage { prompt_tokens: 310, completion_tokens: 15, cached_tokens: 300, ..Default::default() });
+        assert_eq!(extract_usage_sse(stream(r#"{"output_tokens":15}"#).as_bytes()), want);
+        let full = r#"{"input_tokens":10,"cache_read_input_tokens":300,"output_tokens":15,"server_tool_use":null}"#;
+        assert_eq!(extract_usage_sse(stream(full).as_bytes()), want);
+    }
+
+    #[test]
     fn usage_from_embeddings_json() {
         let b = br#"{"data":[],"usage":{"prompt_tokens":7,"total_tokens":7}}"#;
         assert_eq!(extract_usage_json(b).unwrap().prompt_tokens, 7);
@@ -410,6 +491,8 @@ mod tests {
             r#"{"choices":[{"text":"H"}]}"#,
             r#"{"content":"H","stop":false}"#,
             r#"{"type":"response.output_text.delta","delta":"H"}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"H"}}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"H"}}"#,
         ] {
             assert!(event_has_token(format!("data: {e}\n\n").as_bytes()), "{e}");
         }
@@ -418,6 +501,7 @@ mod tests {
             r#"{"choices":[{"delta":{"content":"","tool_calls":[]}}]}"#,
             r#"{"choices":[],"usage":{"prompt_tokens":1}}"#,
             r#"{"type":"response.created","delta":"H"}"#,
+            r#"{"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"x"}}"#,
             "[DONE]",
             "{broken",
         ] {

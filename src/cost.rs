@@ -36,19 +36,41 @@ impl Rates {
 }
 
 /// Prices per million tokens.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TokenPrices {
     pub input: f64,
     /// Input from the provider's prompt cache. `None`: as other input.
     pub cached: Option<f64>,
+    /// Input written to that cache. `None`: as other input.
+    pub cache_write: Option<f64>,
+    /// Input written to be kept for an hour. `None`: as `cache_write`.
+    pub cache_write_1h: Option<f64>,
     pub output: f64,
 }
 
+/// What token prices are charged for.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Tokens {
+    pub input: i64,
+    /// The parts of `input` read from and written to the prompt cache.
+    pub cached: i64,
+    pub written: i64,
+    /// The part of `written` kept for an hour.
+    pub written_1h: i64,
+    pub output: i64,
+}
+
 impl TokenPrices {
-    /// `cached` is the part of `input` that came from the cache.
-    pub fn cost(&self, input: i64, cached: i64, output: i64) -> f64 {
-        let cached_price = self.cached.unwrap_or(self.input);
-        ((input - cached) as f64 * self.input + cached as f64 * cached_price + output as f64 * self.output) / 1e6
+    pub fn cost(&self, t: Tokens) -> f64 {
+        let write = self.cache_write.unwrap_or(self.input);
+        let parts = [
+            (t.input - t.cached - t.written, self.input),
+            (t.cached, self.cached.unwrap_or(self.input)),
+            (t.written - t.written_1h, write),
+            (t.written_1h, self.cache_write_1h.unwrap_or(write)),
+            (t.output, self.output),
+        ];
+        parts.iter().map(|(n, price)| *n as f64 * price).sum::<f64>() / 1e6
     }
 }
 
@@ -83,12 +105,18 @@ impl Costs {
         db.call(move |c| {
             let prices = |r: &rusqlite::Row| -> rusqlite::Result<Option<TokenPrices>> {
                 Ok(match (r.get("price_input")?, r.get("price_output")?) {
-                    (Some(input), Some(output)) => Some(TokenPrices { input, cached: r.get("price_cached")?, output }),
+                    (Some(input), Some(output)) => Some(TokenPrices {
+                        input,
+                        cached: r.get("price_cached")?,
+                        cache_write: r.get("price_cache_write")?,
+                        cache_write_1h: r.get("price_cache_write_1h")?,
+                        output,
+                    }),
                     _ => None,
                 })
             };
             let backends = c
-                .prepare("SELECT id, cost_type, price_input, price_cached, price_output FROM backends")?
+                .prepare("SELECT * FROM backends")?
                 .query_map([], |r| {
                     let saved = prices(r)?;
                     let pricing = match (r.get::<_, String>("cost_type")?.as_str(), saved) {
@@ -161,15 +189,25 @@ pub async fn save_pricing(
                 tx.execute("DELETE FROM model_prices WHERE backend_id = ?1", [backend_id])?;
                 for (model, p) in &models {
                     tx.execute(
-                        "INSERT INTO model_prices (backend_id, upstream_name, price_input, price_cached, price_output)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        rusqlite::params![backend_id, model, p.input, p.cached, p.output],
+                        "INSERT INTO model_prices (backend_id, upstream_name, price_input, price_cached,
+                            price_cache_write, price_cache_write_1h, price_output)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        rusqlite::params![
+                            backend_id,
+                            model,
+                            p.input,
+                            p.cached,
+                            p.cache_write,
+                            p.cache_write_1h,
+                            p.output
+                        ],
                     )?;
                 }
                 tx.execute(
-                    "UPDATE backends SET cost_type = ?1, price_input = ?2, price_cached = ?3, price_output = ?4
-                     WHERE id = ?5",
-                    rusqlite::params![TOKENS, p.input, p.cached, p.output, backend_id],
+                    "UPDATE backends SET cost_type = ?1, price_input = ?2, price_cached = ?3, price_cache_write = ?4,
+                        price_cache_write_1h = ?5, price_output = ?6
+                     WHERE id = ?7",
+                    rusqlite::params![TOKENS, p.input, p.cached, p.cache_write, p.cache_write_1h, p.output, backend_id],
                 )?
             }
         };
@@ -220,10 +258,19 @@ mod tests {
     }
 
     #[test]
-    fn cached_input_has_its_own_price() {
-        let p = TokenPrices { input: 2.0, cached: Some(0.5), output: 10.0 };
-        assert_eq!(p.cost(1_000_000, 400_000, 100_000), 1.2 + 0.2 + 1.0);
-        assert_eq!(TokenPrices { cached: None, ..p }.cost(1_000_000, 400_000, 0), 2.0);
+    fn each_part_of_the_input_has_its_own_price() {
+        let near = |got: f64, want: f64| assert!((got - want).abs() < 1e-9, "{got} {want}");
+        let p = TokenPrices {
+            input: 2.0,
+            cached: Some(0.5),
+            cache_write: Some(2.5),
+            cache_write_1h: Some(4.0),
+            output: 10.0,
+        };
+        let t = Tokens { input: 1_000_000, cached: 400_000, written: 300_000, written_1h: 100_000, output: 100_000 };
+        near(p.cost(t), 0.6 + 0.2 + 0.5 + 0.4 + 1.0);
+        near(TokenPrices { cache_write_1h: None, ..p }.cost(t), 0.6 + 0.2 + 0.75 + 1.0);
+        near(TokenPrices { cached: None, cache_write: None, cache_write_1h: None, ..p }.cost(t), 2.0 + 1.0);
     }
 
     #[tokio::test]
@@ -234,8 +281,14 @@ mod tests {
         assert_eq!(load().await.pricing(Some(b), Some("m")), Pricing::Electricity);
         assert!(load().await.only_electricity());
 
-        let default = TokenPrices { input: 1.0, cached: None, output: 2.0 };
-        let own = TokenPrices { input: 3.0, cached: Some(0.0), output: 4.0 };
+        let default = TokenPrices { input: 1.0, output: 2.0, ..Default::default() };
+        let own = TokenPrices {
+            input: 3.0,
+            cached: Some(0.0),
+            cache_write: Some(5.0),
+            cache_write_1h: Some(6.0),
+            output: 4.0,
+        };
         save_pricing(&db, b, Pricing::Tokens(default), [("big".to_string(), own)].into()).await.unwrap();
         let costs = load().await;
         assert_eq!(costs.pricing(Some(b), Some("big")), Pricing::Tokens(own));

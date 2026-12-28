@@ -5,7 +5,7 @@ use crate::queue::QueueId;
 use crate::ratelimit::{client_ip, LoginThrottle, PeerAddr};
 use crate::routes::{self, Plan, PlanInput};
 use crate::tunnel::Peers;
-use crate::{keys, metering, registry, route};
+use crate::{anthropic, keys, metering, registry, route};
 use axum::{
     body::Bytes,
     extract::{DefaultBodyLimit, Extension, Request, State},
@@ -173,7 +173,7 @@ async fn require_api_key(State(st): State<AppState>, mut req: Request, next: Nex
     let endpoint = req.uri().path().to_string();
     let req_headers = headers_json(req.headers());
     let request_id = req.extensions().get::<RequestId>().map(|r| r.0.clone()).unwrap_or_default();
-    let Some(token) = bearer(req.headers()) else {
+    let Some(token) = client_key(req.headers()) else {
         st.api_throttle.on_failure(ip);
         log_auth_failure(&st, request_id, endpoint, req_headers, "missing API key");
         return openai_error(StatusCode::UNAUTHORIZED, "Missing API key", "invalid_api_key");
@@ -250,6 +250,13 @@ pub fn openai_error(status: StatusCode, msg: &str, code: &str) -> Response {
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers.get(header::AUTHORIZATION)?.to_str().ok()?.strip_prefix("Bearer ")
+}
+
+const X_API_KEY: &str = "x-api-key";
+
+/// The client's inginx key. Anthropic's clients may send it as `x-api-key`.
+fn client_key(headers: &HeaderMap) -> Option<&str> {
+    bearer(headers).or_else(|| headers.get(X_API_KEY)?.to_str().ok())
 }
 
 /// True for a header whose value is a secret we must never write to the log
@@ -467,8 +474,9 @@ pub(crate) fn rewrite_model_json(body: &[u8], upstream: &str, alias: &str) -> Op
     serde_json::to_vec(&v).ok()
 }
 
-/// Replaces `model` at the top level and one level into a `data` array (where
-/// embeddings and image responses put theirs). Reports whether anything
+/// Replaces `model` at the top level, in `message` (the start of an Anthropic
+/// stream) and one level into a `data` array (where embeddings and image
+/// responses put theirs). Reports whether anything
 /// changed.
 fn replace_model_value(v: &mut serde_json::Value, upstream: &str, alias: &str) -> bool {
     let mut changed = false;
@@ -479,6 +487,9 @@ fn replace_model_value(v: &mut serde_json::Value, upstream: &str, alias: &str) -
         }
     };
     set(v);
+    if let Some(message) = v.get_mut("message") {
+        set(message);
+    }
     if let Some(items) = v.get_mut("data").and_then(|d| d.as_array_mut()) {
         for item in items {
             if item.get("model").and_then(|m| m.as_str()) == Some(upstream) {
@@ -541,6 +552,9 @@ pub(crate) fn path_is_safe(path: &str) -> bool {
 /// Whether the route only converts text: no model evaluates a token, so the
 /// request's size says nothing about usage.
 fn is_text_only_route(endpoint: &str, upstream_rest: Option<&str>) -> bool {
+    if upstream_rest.is_none() && endpoint == "/v1/messages/count_tokens" {
+        return true;
+    }
     let served = upstream_rest.is_some() || endpoint.starts_with("/v1/") || routes::BUILTIN_ROOT.contains(&endpoint);
     let last = upstream_rest.unwrap_or(endpoint).rsplit('/').next();
     served && matches!(last, Some("tokenize" | "detokenize" | "apply-template"))
@@ -625,7 +639,11 @@ pub async fn proxy_handler(
             upstream_rest = Some(rest);
             route::route_named(&st.db, &key, alias, &body).await
         }
-        (None, None) => route::route(&st.db, &key, &content_type, &body, endpoint.starts_with("/v1/")).await,
+        (None, None) => {
+            // Anthropic's format always reports usage and has no option for it.
+            let inject_usage = endpoint.starts_with("/v1/") && endpoint != MESSAGES;
+            route::route(&st.db, &key, &content_type, &body, inject_usage).await
+        }
     };
     let target = match routed {
         Ok(Ok(t)) => t,
@@ -667,9 +685,11 @@ pub async fn proxy_handler(
             };
         }
     }
+    let speaks_anthropic = backend.api == registry::Api::Anthropic;
+    let translate = speaks_anthropic && !mapped && method == Method::POST && endpoint == "/v1/chat/completions";
     let plan = routes::plan(&PlanInput {
         base_url: &backend.base_url,
-        path: &endpoint,
+        path: if translate { MESSAGES } else { &endpoint },
         query: query.as_deref(),
         upstream_model: upstream_model.as_deref(),
         upstream_rest,
@@ -705,6 +725,17 @@ pub async fn proxy_handler(
         }
     }
 
+    let mut chat = None;
+    if translate {
+        match anthropic::request(&upstream_body, now()) {
+            Ok((converted, c)) => {
+                upstream_body = converted.into();
+                chat = Some(c);
+            }
+            Err(message) => return openai_error(StatusCode::BAD_REQUEST, &message, "invalid_body"),
+        }
+    }
+
     // 3. Forward
     let http = if on_upgrade.is_some() { &st.http_upgrade } else { &st.http };
     let mut req = http.request(method.clone(), &url).body(upstream_body.clone());
@@ -718,11 +749,22 @@ pub async fn proxy_handler(
         if is_hop_by_hop(name.as_str()) || name == REQUEST_ID {
             continue;
         }
+        // The client's inginx key, or one that would compete with the backend's.
+        if name == X_API_KEY
+            && (speaks_anthropic || client_key(&headers).is_some_and(|k| k.as_bytes() == value.as_bytes()))
+        {
+            continue;
+        }
+        // The version of the body inginx writes is not the client's to choose.
+        if translate && name == ANTHROPIC_VERSION {
+            continue;
+        }
         req = req.header(name, value);
     }
-    if let Some(k) = &backend.upstream_api_key {
-        req = req.bearer_auth(k);
+    if speaks_anthropic && (translate || !headers.contains_key(ANTHROPIC_VERSION)) {
+        req = req.header(ANTHROPIC_VERSION, anthropic::VERSION);
     }
+    req = backend.authorize(req);
     req = req.header(REQUEST_ID, &request_id.0);
     if on_upgrade.is_some() {
         req = req.header(header::CONNECTION, "Upgrade").header(header::UPGRADE, "websocket");
@@ -846,7 +888,14 @@ pub async fn proxy_handler(
             st,
             log_base,
             upstream_resp,
-            StreamCtx { status, resp_headers, resp_content_type, usage_injected, rename },
+            StreamCtx {
+                status,
+                resp_headers,
+                resp_content_type,
+                usage_injected,
+                rename,
+                translate: chat.map(anthropic::Chat::stream),
+            },
         );
     }
 
@@ -887,7 +936,11 @@ pub async fn proxy_handler(
     let gpu =
         shares.map(|s| crate::gpu::Measured::new(s, metering::extract_timings_json(&resp_body), usage, usage_source));
 
-    let converted = pending.filter(|_| status.is_success()).map(|p| p.response(&resp_body));
+    let converted = match (pending, chat) {
+        _ if !status.is_success() => None,
+        (Some(p), _) => Some(p.response(&resp_body)),
+        (None, chat) => chat.map(|c| c.response(&resp_body)),
+    };
     let unconvertible = matches!(converted, Some(None));
     let client_status = if unconvertible { StatusCode::BAD_GATEWAY } else { status };
 
@@ -949,6 +1002,9 @@ pub async fn proxy_handler(
         .body(axum::body::Body::from(client_body))
         .unwrap_or_else(|_| openai_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error", "internal"))
 }
+
+const MESSAGES: &str = "/v1/messages";
+const ANTHROPIC_VERSION: &str = "anthropic-version";
 
 const UNCONVERTIBLE: &str = "The backend's answer could not be converted to the format of this path.";
 
@@ -1071,10 +1127,12 @@ pub(crate) struct StreamCtx {
     pub usage_injected: bool,
     /// `(upstream name, alias)` when they differ.
     pub rename: Option<(String, String)>,
+    /// Turns the backend's events into those of the client's format.
+    pub translate: Option<anthropic::ChatStream>,
 }
 
 fn stream_response(st: AppState, base: LogBase, upstream: reqwest::Response, ctx: StreamCtx) -> Response {
-    let StreamCtx { status, resp_headers, resp_content_type, usage_injected, rename } = ctx;
+    let StreamCtx { status, resp_headers, resp_content_type, usage_injected, rename, translate } = ctx;
     use futures_util::StreamExt;
     let idle = st.upstream_stream_idle;
     let tee = StreamTee {
@@ -1087,6 +1145,7 @@ fn stream_response(st: AppState, base: LogBase, upstream: reqwest::Response, ctx
         resp_headers,
         filter: usage_injected,
         rename,
+        translate,
         pending: Vec::new(),
         capture: Vec::new(),
         token_scan: Some(0),
@@ -1115,6 +1174,7 @@ struct StreamTee {
     /// `(upstream name, alias)` when the two differ: every `data:` payload
     /// naming the backend's model is rewritten to the alias on its way out.
     rename: Option<(String, String)>,
+    translate: Option<anthropic::ChatStream>,
     pending: Vec<u8>,
     capture: Vec<u8>,
     /// Where in `capture` to go on looking for the first token; `None` once found.
@@ -1185,13 +1245,16 @@ impl futures_util::Stream for StreamTee {
                 }
                 Poll::Ready(None) => {
                     this.completed = true;
-                    if this.pending.is_empty() {
-                        this.finish();
-                        return Poll::Ready(None);
-                    }
                     // flush whatever incomplete tail remains
                     let tail = std::mem::take(&mut this.pending);
-                    this.finish();
+                    let tail = if this.translate.is_some() { this.client_events(tail) } else { tail };
+                    match this.translate.as_ref().and_then(anthropic::ChatStream::failure) {
+                        Some(error) => this.finish_with_error(error),
+                        None => this.finish(),
+                    }
+                    if tail.is_empty() {
+                        return Poll::Ready(None);
+                    }
                     return Poll::Ready(Some(Ok(Bytes::from(tail))));
                 }
                 Poll::Ready(Some(Err(e))) => {
@@ -1216,23 +1279,14 @@ impl futures_util::Stream for StreamTee {
                     this.watch_first_token();
                     // A chunk needs assembling into events only when
                     // something downstream inspects them.
-                    if !this.filter && this.rename.is_none() {
+                    if !this.filter && this.rename.is_none() && this.translate.is_none() {
                         return Poll::Ready(Some(Ok(chunk)));
                     }
                     this.pending.extend_from_slice(&chunk);
                     let mut out = Vec::new();
                     while let Some(end) = event_boundary(&this.pending) {
                         let event: Vec<u8> = this.pending.drain(..end).collect();
-                        if this.filter && is_usage_only_event(&event) {
-                            continue;
-                        }
-                        match &this.rename {
-                            Some((up, alias)) => match rewrite_model_sse(&event, up, alias) {
-                                Some(renamed) => out.extend_from_slice(&renamed),
-                                None => out.extend_from_slice(&event),
-                            },
-                            None => out.extend_from_slice(&event),
-                        }
+                        out.extend(this.client_events(event));
                     }
                     if !out.is_empty() {
                         return Poll::Ready(Some(Ok(Bytes::from(out))));
@@ -1245,6 +1299,23 @@ impl futures_util::Stream for StreamTee {
 }
 
 impl StreamTee {
+    /// What the client gets for one event of the backend.
+    fn client_events(&mut self, event: Vec<u8>) -> Vec<u8> {
+        let events = match &mut self.translate {
+            Some(t) => t.event(&event),
+            None => vec![event],
+        };
+        let mut out = Vec::new();
+        for event in events {
+            if self.filter && is_usage_only_event(&event) {
+                continue;
+            }
+            let renamed = self.rename.as_ref().and_then(|(up, alias)| rewrite_model_sse(&event, up, alias));
+            out.extend(renamed.unwrap_or(event));
+        }
+        out
+    }
+
     /// Tells the meter when the first event with generated output is in.
     fn watch_first_token(&mut self) {
         let Some(gpu) = self.base.as_mut().and_then(|b| b.gpu.as_mut()) else { return };
@@ -1269,7 +1340,7 @@ impl StreamTee {
                 metering::Usage {
                     prompt_tokens: metering::estimate_body_tokens(&base.req_body),
                     completion_tokens: metering::estimate_body_tokens(&self.capture),
-                    cached_tokens: 0,
+                    ..Default::default()
                 },
                 "estimated",
             ),
@@ -1362,6 +1433,7 @@ mod tests {
             ("/detokenize", None),
             ("/apply-template", None),
             ("/v1/tokenize", None),
+            ("/v1/messages/count_tokens", None),
             ("/upstream/m/tokenize", Some("tokenize")),
             ("/upstream/m/v1/detokenize", Some("v1/detokenize")),
         ] {

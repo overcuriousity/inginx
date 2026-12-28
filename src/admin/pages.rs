@@ -3,6 +3,7 @@ use crate::cost::{self, Costs, Pricing, TokenPrices};
 use crate::db::Db;
 use crate::proxy::AppState;
 use crate::queue::{BackendQueues, QueueId, QueueLoad, Reason, COLOURS};
+use crate::registry::Api;
 use anyhow::Result;
 use axum::response::sse::{Event, Sse};
 use axum::{
@@ -477,10 +478,7 @@ pub async fn keys_page(State(st): State<AppState>) -> Response {
 
 /// Pings `{base_url}/models` with a short timeout; used for the health dot.
 pub async fn backend_up(http: &reqwest::Client, b: &crate::registry::Backend) -> bool {
-    let mut req = http.get(format!("{}/models", b.base_url)).timeout(std::time::Duration::from_millis(1500));
-    if let Some(k) = &b.upstream_api_key {
-        req = req.bearer_auth(k);
-    }
+    let req = b.list_models(http).timeout(std::time::Duration::from_millis(1500));
     matches!(req.send().await, Ok(r) if r.status().is_success())
 }
 
@@ -828,21 +826,27 @@ fn cost_form(backend_id: i64, costs: &Costs, models: &BTreeSet<&str>) -> Markup 
     };
     let types = [(cost::ELECTRICITY, "Electricity"), (cost::TOKENS, "Price per token"), (cost::FLAT, "Flat fee")];
     let own = costs.model_prices(backend_id);
-    let inputs = |suffix: &str, of: &str, p: Option<TokenPrices>, cached_hint: &str, hint: &str| {
-        let fields = [
-            ("price_input", "Input", p.map(|p| p.input), hint),
-            ("price_cached", "Cached input", p.and_then(|p| p.cached), cached_hint),
-            ("price_output", "Output", p.map(|p| p.output), hint),
-        ];
-        html! {
-            @for (name, label, value, placeholder) in fields {
-                td {
-                    input type="text" inputmode="decimal" name=(format!("{name}{suffix}")) class="alias-input"
-                        aria-label=(format!("{label} price, {of}")) placeholder=(placeholder) value=[value];
+    const AS: [&str; 2] = ["as input", "as write"];
+    // `optional`: what an empty field means where `hint` does not say it.
+    let inputs =
+        |suffix: &str, of: &str, p: Option<TokenPrices>, optional: Option<[&'static str; 2]>, hint: &'static str| {
+            let [as_input, as_write] = optional.unwrap_or([hint; 2]);
+            let fields = [
+                ("price_input", "Input", p.map(|p| p.input), hint),
+                ("price_cached", "Cached input", p.and_then(|p| p.cached), as_input),
+                ("price_cache_write", "Cache write", p.and_then(|p| p.cache_write), as_input),
+                ("price_cache_write_1h", "Cache write, 1 hour", p.and_then(|p| p.cache_write_1h), as_write),
+                ("price_output", "Output", p.map(|p| p.output), hint),
+            ];
+            html! {
+                @for (name, label, value, placeholder) in fields {
+                    td {
+                        input type="text" inputmode="decimal" name=(format!("{name}{suffix}")) class="alias-input"
+                            aria-label=(format!("{label} price, {of}")) placeholder=(placeholder) value=[value];
+                    }
                 }
             }
-        }
-    };
+        };
     html! {
         details class="advanced" data-keep-open=(format!("cost-{backend_id}")) {
             summary { "Cost: " (types.iter().find(|(v, _)| *v == kind).map_or("", |(_, l)| l)) }
@@ -859,17 +863,18 @@ fn cost_form(backend_id: i64, costs: &Costs, models: &BTreeSet<&str>) -> Markup 
                 div class="cost-prices" {
                     p class="hint" {
                         "Prices per million tokens, in the currency of your electricity price: costs of all backends are "
-                        "added up without conversion. An empty cached price means the input price. A model without prices "
+                        "added up without conversion. An empty price for cached input or cache writes means the input price, an empty one for writes kept "
+                        "for an hour that of other writes. A model without prices "
                         "of its own has those of the backend." }
                     table class="grid" {
-                        thead { tr { th { "Model" } th { "Input" } th { "Cached input" } th { "Output" } } }
+                        thead { tr { th { "Model" } th { "Input" } th { "Cached input" } th { "Cache write" } th { "Cache write, 1 h" } th { "Output" } } }
                         tbody {
-                            tr { td { "All models" } (inputs("", "all models", costs.saved_prices(backend_id), "as input", "")) }
+                            tr { td { "All models" } (inputs("", "all models", costs.saved_prices(backend_id), Some(AS), "")) }
                             @for m in models {
                                 tr {
                                     td class="mono" { (m) }
                                     @let p = own.get(*m).copied();
-                                    (inputs(&format!(".{m}"), m, p, if p.is_some() { "as input" } else { "as above" }, "as above"))
+                                    (inputs(&format!(".{m}"), m, p, p.map(|_| AS), "as above"))
                                 }
                             }
                         }
@@ -901,6 +906,7 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                         span class=(if *up { "health-dot up" } else { "health-dot down" }) {}
                         (b.name) " "
                         span class="muted mono backend-url" { (b.base_url) }
+                        @if b.api != Api::OpenAi { " " span class="badge badge-muted" { (b.api.label()) } }
                         @if b.is_default { " " span class="badge badge-muted" { "default" } }
                         @if !b.enabled { " " span class="badge badge-danger" { "disabled" } }
                     }
@@ -948,7 +954,14 @@ pub async fn backends_page(State(st): State<AppState>) -> Response {
             form hx-post="/admin/backends" hx-target="#backends-area" hx-swap="outerHTML" {
                 label { "Name" }
                 input type="text" name="name" required placeholder="gpu1";
-                label { "Base URL (OpenAI-compatible, including /v1)" }
+                label for="backend-api" { "API" }
+                select id="backend-api" name="api" {
+                    @for api in Api::ALL { option value=(api.id()) { (api.label()) } }
+                }
+                p class="hint" {
+                    "Clients can use /v1/chat/completions with both. Anthropic-compatible is for backends that offer "
+                    "/v1/messages, such as https://api.anthropic.com/v1. Set the price of a paid API under Cost afterwards." }
+                label { "Base URL (including /v1)" }
                 input type="text" name="base_url" required placeholder="http://10.0.0.5:8080/v1";
                 label { "Upstream API key (optional)" }
                 input type="password" name="upstream_api_key";

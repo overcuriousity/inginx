@@ -169,7 +169,14 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
     }
     let is_default = fields.iter().any(|(k, _)| k == "is_default");
     let key = (!api_key.is_empty()).then_some(api_key);
-    match registry::add_backend(&st.db, &name, &base_url, key, is_default).await {
+    let api = match get("api").as_str() {
+        "" => registry::Api::default(),
+        id => match registry::Api::from_id(id) {
+            Some(api) => api,
+            None => return (axum::http::StatusCode::BAD_REQUEST, "unknown API").into_response(),
+        },
+    };
+    match registry::add_backend_as(&st.db, api, &name, &base_url, key, is_default).await {
         Ok(_) => render_backends(&st, None).await,
         Err(e) => err500(e),
     }
@@ -311,8 +318,8 @@ pub async fn delete_queue(State(st): State<AppState>, Path((id, queue_id)): Path
     }
 }
 
-/// The prices in the fields `price_input`, `price_cached` and `price_output`
-/// with this suffix; `None` if all three are empty or missing.
+/// The prices in the `price_` fields with this suffix; `None` if all are empty
+/// or missing.
 fn token_prices(fields: &[(String, String)], suffix: &str, incomplete: &str) -> Result<Option<TokenPrices>, String> {
     let read = |field: &str| {
         let name = format!("{field}{suffix}");
@@ -321,9 +328,11 @@ fn token_prices(fields: &[(String, String)], suffix: &str, incomplete: &str) -> 
             raw => cost::parse_number(raw).map(Some).ok_or("Prices must be numbers of zero or more."),
         }
     };
-    match (read("price_input")?, read("price_cached")?, read("price_output")?) {
-        (None, None, None) => Ok(None),
-        (Some(input), cached, Some(output)) => Ok(Some(TokenPrices { input, cached, output })),
+    let (cached, cache_write) = (read("price_cached")?, read("price_cache_write")?);
+    let cache_write_1h = read("price_cache_write_1h")?;
+    match (read("price_input")?, read("price_output")?) {
+        (None, None) if [cached, cache_write, cache_write_1h].iter().all(Option::is_none) => Ok(None),
+        (Some(input), Some(output)) => Ok(Some(TokenPrices { input, cached, cache_write, cache_write_1h, output })),
         _ => Err(incomplete.into()),
     }
 }

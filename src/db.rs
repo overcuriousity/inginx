@@ -214,6 +214,18 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("usage_hourly", "backend_id", "INTEGER"),
     ("usage_hourly", "upstream_name", "TEXT"),
     ("usage_hourly", "cmp_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    // What is written to a prompt cache. The part kept for an hour is in both
+    // counts. NULL prices: a write costs as much as input, an hour as a write.
+    ("requests", "cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("requests", "cache_write_1h_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "cmp_cache_write_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("usage_hourly", "cmp_cache_write_1h_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("backends", "price_cache_write", "REAL"),
+    ("backends", "price_cache_write_1h", "REAL"),
+    ("model_prices", "price_cache_write", "REAL"),
+    ("model_prices", "price_cache_write_1h", "REAL"),
+    // `registry::Api::id`.
+    ("backends", "api", "TEXT NOT NULL DEFAULT 'openai'"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {

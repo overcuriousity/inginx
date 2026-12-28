@@ -2473,3 +2473,163 @@ async fn decisions_converted_to_systemone() {
         .unwrap();
     assert_eq!(failed, 1);
 }
+
+/// Speaks the Messages API like Anthropic's: refuses what that refuses and
+/// records each request with its headers.
+async fn spawn_anthropic(
+) -> (SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<(axum::http::HeaderMap, serde_json::Value)>>>) {
+    use axum::{extract::Query, http::HeaderMap, response::IntoResponse, routing::get, routing::post, Json};
+    use serde_json::{json, Value};
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = seen.clone();
+    let messages = move |headers: HeaderMap, Json(b): Json<Value>| async move {
+        let fail = |status: u16, kind: &str, message: &str| {
+            let error = json!({"type": "error", "error": {"type": kind, "message": message}, "request_id": "req_1"});
+            (axum::http::StatusCode::from_u16(status).unwrap(), Json(error)).into_response()
+        };
+        if headers.get("x-api-key").is_none_or(|k| k != "sk-ant") || headers.contains_key("authorization") {
+            return fail(401, "authentication_error", "invalid x-api-key");
+        }
+        if !headers.contains_key("anthropic-version") || !b["max_tokens"].is_u64() || !b["stream_options"].is_null() {
+            return fail(400, "invalid_request_error", "malformed");
+        }
+        record.lock().unwrap().push((headers, b.clone()));
+        if b["messages"][0]["content"][0]["text"] == "overload" {
+            return fail(529, "overloaded_error", "Overloaded");
+        }
+        let start = json!({"input_tokens": 10, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 5,
+            "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 2}, "output_tokens": 1});
+        let message = |content: Value, usage: Value| {
+            json!({"id": "msg_1", "type": "message", "role": "assistant", "model": b["model"], "content": content,
+                   "stop_reason": "end_turn", "usage": usage})
+        };
+        if b["stream"] != true {
+            let usage = json!({"input_tokens": 10, "cache_read_input_tokens": 300, "output_tokens": 4});
+            return Json(message(json!([{"type": "text", "text": "Hello"}]), usage)).into_response();
+        }
+        let events = [
+            json!({"type": "message_start", "message": message(json!([]), start)}),
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hel"}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "lo"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 4}}),
+            json!({"type": "message_stop"}),
+        ];
+        let body: String =
+            events.iter().map(|e| format!("event: {}\ndata: {e}\n\n", e["type"].as_str().unwrap())).collect();
+        ([("content-type", "text/event-stream; charset=utf-8")], body).into_response()
+    };
+    let models = |headers: HeaderMap, Query(q): Query<std::collections::HashMap<String, String>>| async move {
+        if headers.get("x-api-key").is_none_or(|k| k != "sk-ant") || !headers.contains_key("anthropic-version") {
+            return axum::http::StatusCode::UNAUTHORIZED.into_response();
+        }
+        let all = (0..30).map(|i| json!({"type": "model", "id": format!("claude-{i}")}));
+        let limit = q.get("limit").and_then(|l| l.parse().ok()).unwrap_or(20);
+        Json(json!({"data": all.take(limit).collect::<Vec<_>>(), "has_more": limit < 30})).into_response()
+    };
+    let app = axum::Router::new()
+        .route("/v1/messages", post(messages))
+        .route("/v1/messages/count_tokens", post(|| async { Json(json!({"input_tokens": 99})) }))
+        .route("/v1/models", get(models));
+    (spawn_app(app).await, seen)
+}
+
+#[tokio::test]
+async fn anthropic_backend_serves_both_formats() {
+    use serde_json::{json, Value};
+    let ctx = setup().await;
+    let (upstream, seen) = spawn_anthropic().await;
+    let url = format!("http://{upstream}");
+    let api = registry::Api::Anthropic;
+    let b = registry::add_backend_as(&ctx.db, api, "claude", &url, Some("sk-ant".into()), false).await.unwrap();
+    assert_eq!(registry::sync_models(&ctx.db, b).await.unwrap().added.len(), 30);
+    let model = registry::resolve(&ctx.db, "claude-3").await.unwrap().unwrap().0;
+    registry::set_model_alias(&ctx.db, model.id, "smart").await.unwrap();
+    let key = scoped_key(&ctx, &["smart"]).await;
+
+    // Translated, buffered.
+    let ask = |text: &str| json!({"model": "smart", "cache_control": {"type": "ephemeral"}, "messages": [{"role": "user", "content": text}]});
+    let chat = "/v1/chat/completions";
+    let (status, v) = raw_request(ctx.inginx, "POST", chat, Some(&key), &ask("hi").to_string()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!((&v["model"], &v["choices"][0]["message"]["content"]), (&json!("smart"), &json!("Hello")));
+    let (headers, body) = seen.lock().unwrap().remove(0);
+    assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
+    assert_eq!((&body["model"], headers["anthropic-version"].to_str().unwrap()), (&json!("claude-3"), "2026-10-21"));
+
+    // The backend's error reaches the client; a request that can't be translated doesn't reach the backend.
+    let (status, v) = raw_request(ctx.inginx, "POST", chat, Some(&key), &ask("overload").to_string()).await;
+    assert_eq!((status, &v["error"]["message"]), (529, &json!("Overloaded")));
+    let mut two = ask("hi");
+    two["n"] = 2.into();
+    expect(&ctx, "POST", chat, Some(&key), &two.to_string(), 400, "invalid_body").await;
+    seen.lock().unwrap().clear();
+
+    // Translated, streamed. The usage chunk comes only if asked for.
+    let client = reqwest::Client::new();
+    for (options, usage_events) in [(json!(null), 0), (json!({"include_usage": true}), 1)] {
+        let mut body = ask("hi");
+        body["stream"] = true.into();
+        body["stream_options"] = options;
+        let resp =
+            client.post(format!("http://{}{chat}", ctx.inginx)).bearer_auth(&key).json(&body).send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let text = resp.text().await.unwrap();
+        assert!(text.ends_with("data: [DONE]\n\n"), "{text}");
+        let events: Vec<Value> =
+            text.lines().filter_map(|l| serde_json::from_str(l.strip_prefix("data: ")?).ok()).collect();
+        assert!(events.iter().all(|e| e["object"] == "chat.completion.chunk" && e["model"] == "smart"), "{text}");
+        let said: String = events.iter().filter_map(|e| e["choices"][0]["delta"]["content"].as_str()).collect();
+        assert_eq!(said, "Hello");
+        assert_eq!(events.iter().filter(|e| e["usage"].is_object()).count(), usage_events, "{text}");
+    }
+
+    // Anthropic's own format, with the key where its clients put it.
+    let messages = format!("http://{}/v1/messages", ctx.inginx);
+    let native = json!({"model": "smart", "max_tokens": 9, "stream": true,
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}]}]});
+    let req = client.post(&messages).header("x-api-key", &key).header("anthropic-version", "2023-06-01").json(&native);
+    let resp = req.send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(text.starts_with("event: message_start\n") && text.contains(r#""model":"smart""#), "{text}");
+    let (headers, body) = seen.lock().unwrap().pop().unwrap();
+    assert_eq!(headers["anthropic-version"], "2023-06-01");
+    assert_eq!((&body["model"], &body["max_tokens"]), (&json!("claude-3"), &json!(9)));
+    let (status, v) =
+        raw_request(ctx.inginx, "POST", "/v1/messages/count_tokens", Some(&key), &native.to_string()).await;
+    assert_eq!((status, &v["input_tokens"]), (200, &json!(99)));
+
+    let up = |path: &str, input, output| (path.to_string(), "smart".to_string(), input, output, "upstream".to_string());
+    let rows = usage_rows(&ctx.db, 6).await;
+    assert_eq!(rows[0], up(chat, 310, 4));
+    assert_eq!(rows[2..5], [up(chat, 315, 4), up(chat, 315, 4), up("/v1/messages", 315, 4)]);
+    assert_eq!((rows[5].2, rows[5].4.as_str()), (0, "none"), "counting tokens uses none");
+    for (table, prefix) in [("requests", ""), ("usage_hourly", "cmp_")] {
+        let sql = format!("SELECT SUM({prefix}cache_write_tokens), SUM({prefix}cache_write_1h_tokens) FROM {table}");
+        let written: (i64, i64) =
+            ctx.db.call(move |c| Ok(c.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?)).await.unwrap();
+        assert_eq!(written, (15, 6), "{table}: three streams");
+    }
+}
+
+/// A key sent as `x-api-key` is inginx's own and stays here.
+#[tokio::test]
+async fn x_api_key_is_accepted_and_not_forwarded() {
+    let ctx = setup().await;
+    let url = format!("http://{}/v1/echo-headers", ctx.inginx);
+    let body = serde_json::json!({"model": "m"});
+    for both in [false, true] {
+        let mut req = reqwest::Client::new().post(&url).header("x-api-key", &ctx.key).json(&body);
+        if both {
+            req = req.bearer_auth(&ctx.key);
+        }
+        let resp = req.send().await.unwrap();
+        assert_eq!(resp.status(), 200);
+        let seen = resp.text().await.unwrap();
+        assert!(seen.starts_with('{') && !seen.contains(&ctx.key), "{seen}");
+    }
+    let resp = reqwest::Client::new().post(&url).header("x-api-key", "sk_wrong").json(&body).send().await.unwrap();
+    assert_eq!(resp.status(), 401);
+}

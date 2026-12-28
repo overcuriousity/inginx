@@ -1,7 +1,7 @@
 use super::dashboard::or_dash;
 use super::pages::{err500, fmt_ts, layout};
 use super::usage::{self, fmt_duration};
-use crate::cost::{self, Costs, Pricing};
+use crate::cost::{self, Costs, Pricing, Tokens};
 use crate::db::Db;
 use crate::metering::Usage;
 use crate::proxy::AppState;
@@ -29,7 +29,7 @@ pub struct LogQuery {
 
 /// Needs `requests r` joined with the alias's model as `m`.
 const COST_COLS: &str = "r.gpu_prompt_ms, r.gpu_output_ms, r.gpu_unsplit_ms, r.first_token_ms, r.gen_ms,
-    r.cached_tokens, COALESCE(r.backend_id, m.backend_id), COALESCE(r.upstream_name, m.upstream_name)";
+    r.cached_tokens, r.cache_write_tokens, r.cache_write_1h_tokens, COALESCE(r.backend_id, m.backend_id), COALESCE(r.upstream_name, m.upstream_name)";
 
 /// The measured times of one request, all `None` if it wasn't measured, and
 /// what else its cost depends on.
@@ -40,6 +40,8 @@ pub struct Times {
     first_token_ms: Option<i64>,
     gen_ms: Option<i64>,
     cached_tokens: u32,
+    cache_write_tokens: u32,
+    cache_write_1h_tokens: u32,
     backend_id: Option<i64>,
     upstream_name: Option<String>,
 }
@@ -54,8 +56,10 @@ impl Times {
             first_token_ms: r.get(at + 3)?,
             gen_ms: r.get(at + 4)?,
             cached_tokens: r.get(at + 5)?,
-            backend_id: r.get(at + 6)?,
-            upstream_name: r.get(at + 7)?,
+            cache_write_tokens: r.get(at + 6)?,
+            cache_write_1h_tokens: r.get(at + 7)?,
+            backend_id: r.get(at + 8)?,
+            upstream_name: r.get(at + 9)?,
         })
     }
 
@@ -69,11 +73,17 @@ impl Times {
 
     /// By the same rules as `usage::Spend`.
     fn cost(&self, costs: &Costs, prompt_tokens: u32, completion_tokens: u32, source: &str) -> String {
-        let usage = Usage { prompt_tokens, completion_tokens, cached_tokens: self.cached_tokens };
+        let usage = Usage { prompt_tokens, completion_tokens, ..Default::default() };
+        let tokens = Tokens {
+            input: prompt_tokens.into(),
+            cached: self.cached_tokens.into(),
+            written: self.cache_write_tokens.into(),
+            written_1h: self.cache_write_1h_tokens.into(),
+            output: completion_tokens.into(),
+        };
         let cost = self.gpu_ms().and_then(|ms| match self.pricing(costs) {
             Pricing::Electricity => Some(costs.rates.cost(ms)),
-            Pricing::Tokens(p) => crate::gpu::comparable(usage, source)
-                .then(|| p.cost(prompt_tokens.into(), self.cached_tokens.into(), completion_tokens.into())),
+            Pricing::Tokens(p) => crate::gpu::comparable(usage, source).then(|| p.cost(tokens)),
             Pricing::Flat => Some(0.0),
         });
         or_dash(cost.map(cost::fmt_cost))
@@ -527,7 +537,10 @@ pub async fn log_detail(State(st): State<AppState>, Path(id): Path<String>) -> R
                             @if p + o > 0 && u > 0 { ", " }
                             @if u > 0 || p + o == 0 { "other " (fmt_duration(u)) }
                         }
-                        Pricing::Tokens(_) => { "token cost · " (times.cached_tokens) " input tokens cached" }
+                        Pricing::Tokens(_) => {
+                            "token cost · " (times.cached_tokens) " input tokens cached"
+                            @if times.cache_write_tokens > 0 { ", " (times.cache_write_tokens) " written to the cache" }
+                        }
                         Pricing::Flat => "flat fee, no cost per request",
                     } } }
                 div class="measure" { div class="measure-figure" { (times.tokens_per_sec(ct, &src)) }
