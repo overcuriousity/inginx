@@ -5,7 +5,8 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 ## [Unreleased]
 
 ### Added
-- A backend can be Anthropic-compatible (*Backends* → *Add backend* → *API*), including Anthropic's own API. Chat completions from OpenAI clients are translated for it, with streaming, tools, images, PDFs, JSON schemas and prompt caching. Requests to `/v1/messages` pass through in Anthropic's format. Existing backends stay OpenAI-compatible.
+- A backend can be Anthropic-compatible (*Backends* → *Add backend* → *API*), including Anthropic's own API. Chat completions from OpenAI clients are translated for it, with streaming, tools, images, PDFs and JSON schemas. Prompt caching is up to the client, which asks for it with `cache_control`. Requests to `/v1/messages` pass through in Anthropic's format. Existing backends stay OpenAI-compatible.
+- Token prices can include writes to the provider's prompt cache (*Backends* → *Cost*), with a price of its own for those kept for an hour. The request log and the export have the number of tokens written. Without these prices a write costs as much as input, as before.
 - API keys are also accepted in the `x-api-key` header.
 
 ### Changed

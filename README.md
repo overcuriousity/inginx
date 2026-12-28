@@ -329,17 +329,39 @@ tools, JSON schemas, `reasoning_effort` and usage with cached tokens.
   `detail` are dropped.
 - Audio, `n` above 1, `json_object` and tools other than functions are refused
   with a 400.
-- Prompt caching is on: tools, system prompt and the conversation so far are
-  marked for it. A client that sets `cache_control` itself, on content parts or
-  tools, replaces these marks with its own. Writing to the cache costs more than
-  plain input at Anthropic, reading from it much less.
 - Thinking, if the backend returns it, arrives as `reasoning_content`. It is not
   sent back with the next request, so the model does not see its earlier
   thinking between tool calls. `/v1/messages` has no such limit.
-- System messages are moved to the start of the conversation. One that changes or
-  is added later makes the backend process the conversation again, uncached.
+- System messages are moved to the start of the conversation. With prompt
+  caching, one that changes or is added later makes the cached conversation useless.
 - The request log keeps what the client sent and what the backend answered, each
   in its own format.
+
+### Prompt caching
+
+Whether a prompt is cached is up to the client: inginx adds no marks of its own.
+In a chat completion the client asks for it with Anthropic's `cache_control`,
+which is not an OpenAI field. The simplest form is one at the top level. It caches
+the whole prompt, and the next request of the conversation reads it from there:
+
+```json
+{
+  "model": "claude-opus-5-6",
+  "cache_control": {"type": "ephemeral"},
+  "messages": [{"role": "user", "content": "Hello"}]
+}
+```
+
+With OpenAI's Python client that is `extra_body={"cache_control": {"type":
+"ephemeral"}}`. To cache up to a certain point, put `cache_control` on a content
+part of a message or on an entry of `tools` instead. `"ttl": "1h"` in it keeps the
+cache for an hour instead of five minutes. Short prompts are not cached; the
+minimum depends on the model. The answer's usage has
+`cached_tokens` and `cache_write_tokens` under `prompt_tokens_details`.
+
+Anthropic charges 1.25 times the input price for writing to the cache, twice the
+input price with `"ttl": "1h"`, and a fraction of it for reading. Enter these
+prices under *Cost*.
 
 A [route mapping](#route-mappings) row for `/v1/chat/completions` turns the
 translation off for its models. Other OpenAI routes, such as `/v1/responses`, are
@@ -399,7 +421,9 @@ Each backend has a cost type, set under *Backends* → *Cost*:
 
 - **Electricity**, the default, for hardware of your own.
 - **Price per token** for paid APIs: a price per million input, cached input and
-  output tokens for the whole backend, and other prices for single models.
+  output tokens for the whole backend, and other prices for single models. Writing
+  to the provider's prompt cache can have prices too, one for the usual duration
+  and one for an hour. Left empty, a write costs as much as input.
 - **Flat fee** for subscriptions: a request adds no cost. The fee itself is not
   counted anywhere.
 
@@ -424,9 +448,8 @@ in another one.
   Without `timings`, input includes the time it takes to load a model.
 - Token prices need exact token counts from the backend. A request without them,
   such as a stream the client broke off, shows no cost although the provider may
-  bill it. Cached input is known from requests made since this feature exists;
-  a surcharge for writing to the cache is not modelled, those tokens count as
-  uncached input.
+  bill it. Cached input and cache writes are known only from requests made since
+  inginx records them; earlier ones count as input.
 - Backends with token prices or a flat fee have no GPU time.
 - Prices and tokens/s use only requests with exact token counts. Failed requests
   cost nothing; requests from before this feature have no GPU time.

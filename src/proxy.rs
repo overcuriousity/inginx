@@ -1340,7 +1340,7 @@ impl StreamTee {
                 metering::Usage {
                     prompt_tokens: metering::estimate_body_tokens(&base.req_body),
                     completion_tokens: metering::estimate_body_tokens(&self.capture),
-                    cached_tokens: 0,
+                    ..Default::default()
                 },
                 "estimated",
             ),

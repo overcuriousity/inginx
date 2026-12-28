@@ -318,8 +318,8 @@ pub async fn delete_queue(State(st): State<AppState>, Path((id, queue_id)): Path
     }
 }
 
-/// The prices in the fields `price_input`, `price_cached` and `price_output`
-/// with this suffix; `None` if all three are empty or missing.
+/// The prices in the `price_` fields with this suffix; `None` if all are empty
+/// or missing.
 fn token_prices(fields: &[(String, String)], suffix: &str, incomplete: &str) -> Result<Option<TokenPrices>, String> {
     let read = |field: &str| {
         let name = format!("{field}{suffix}");
@@ -328,9 +328,11 @@ fn token_prices(fields: &[(String, String)], suffix: &str, incomplete: &str) -> 
             raw => cost::parse_number(raw).map(Some).ok_or("Prices must be numbers of zero or more."),
         }
     };
-    match (read("price_input")?, read("price_cached")?, read("price_output")?) {
-        (None, None, None) => Ok(None),
-        (Some(input), cached, Some(output)) => Ok(Some(TokenPrices { input, cached, output })),
+    let (cached, cache_write) = (read("price_cached")?, read("price_cache_write")?);
+    let cache_write_1h = read("price_cache_write_1h")?;
+    match (read("price_input")?, read("price_output")?) {
+        (None, None) if [cached, cache_write, cache_write_1h].iter().all(Option::is_none) => Ok(None),
+        (Some(input), Some(output)) => Ok(Some(TokenPrices { input, cached, cache_write, cache_write_1h, output })),
         _ => Err(incomplete.into()),
     }
 }

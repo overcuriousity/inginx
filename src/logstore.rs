@@ -250,8 +250,8 @@ fn insert_parts(
             prompt_tokens, completion_tokens, usage_source, error, req_headers, resp_headers,
             req_body, resp_body, bodies_dropped, queue_ms,
             gpu_prompt_ms, gpu_output_ms, gpu_unsplit_ms, first_token_ms, gen_ms,
-            backend_id, upstream_name, cached_tokens)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26)",
+            backend_id, upstream_name, cached_tokens, cache_write_tokens, cache_write_1h_tokens)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28)",
         rusqlite::params![
             rec.id,
             rec.ts,
@@ -279,6 +279,8 @@ fn insert_parts(
             rec.backend_id,
             rec.upstream_name,
             rec.usage.cached_tokens,
+            rec.usage.cache_write_tokens,
+            rec.usage.cache_write_1h_tokens,
         ],
     )?;
     let hour = rec.ts - rec.ts % 3600;
@@ -297,8 +299,9 @@ fn insert_parts(
         "INSERT INTO usage_hourly (key_id, model, hour, n_requests, prompt_tokens, completion_tokens, n_errors,
             gpu_ms, cmp_gpu_ms, cmp_prompt_tokens, cmp_completion_tokens, split_prompt_ms, split_output_ms,
             split_prompt_tokens, split_completion_tokens, first_token_sum_ms, first_token_n, gen_sum_ms, gen_tokens,
-            backend_id, upstream_name, cmp_cached_tokens)
-         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+            backend_id, upstream_name, cmp_cached_tokens, cmp_cache_write_tokens, cmp_cache_write_1h_tokens)
+         VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21,
+            ?22, ?23)
          ON CONFLICT(key_id, model, hour) DO UPDATE SET
             n_requests = n_requests + 1,
             prompt_tokens = prompt_tokens + excluded.prompt_tokens,
@@ -318,7 +321,9 @@ fn insert_parts(
             gen_tokens = gen_tokens + excluded.gen_tokens,
             backend_id = COALESCE(backend_id, excluded.backend_id),
             upstream_name = COALESCE(upstream_name, excluded.upstream_name),
-            cmp_cached_tokens = cmp_cached_tokens + excluded.cmp_cached_tokens",
+            cmp_cached_tokens = cmp_cached_tokens + excluded.cmp_cached_tokens,
+            cmp_cache_write_tokens = cmp_cache_write_tokens + excluded.cmp_cache_write_tokens,
+            cmp_cache_write_1h_tokens = cmp_cache_write_1h_tokens + excluded.cmp_cache_write_1h_tokens",
         rusqlite::params![
             rec.key_id.unwrap_or(-1),
             rec.model.as_deref().unwrap_or(""),
@@ -341,6 +346,8 @@ fn insert_parts(
             rec.backend_id,
             rec.upstream_name,
             only(exact, rec.usage.cached_tokens),
+            only(exact, rec.usage.cache_write_tokens),
+            only(exact, rec.usage.cache_write_1h_tokens),
         ],
     )?;
     // Under a savepoint so a tool-call failure rolls back only itself: the

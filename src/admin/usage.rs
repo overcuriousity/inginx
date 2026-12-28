@@ -7,7 +7,7 @@
 //! touches the request bodies, which is why a year of statistics survives a
 //! retention policy that keeps only a week of payloads.
 
-use crate::cost::{Costs, Pricing, Rates};
+use crate::cost::{Costs, Pricing, Rates, Tokens};
 use crate::db::{now, Db};
 use anyhow::Result;
 use serde::Deserialize;
@@ -131,6 +131,8 @@ pub struct Perf {
     pub gen_sum_ms: i64,
     pub gen_tokens: i64,
     pub cmp_cached_tokens: i64,
+    pub cmp_cache_write_tokens: i64,
+    pub cmp_cache_write_1h_tokens: i64,
 }
 
 /// Selects the sums `Perf::from_row` reads.
@@ -138,7 +140,8 @@ const PERF_SUMS: &str = "COALESCE(SUM(gpu_ms), 0), COALESCE(SUM(cmp_gpu_ms), 0),
     COALESCE(SUM(cmp_completion_tokens), 0), COALESCE(SUM(split_prompt_ms), 0), COALESCE(SUM(split_output_ms), 0),
     COALESCE(SUM(split_prompt_tokens), 0), COALESCE(SUM(split_completion_tokens), 0), COALESCE(SUM(first_token_sum_ms), 0),
     COALESCE(SUM(first_token_n), 0), COALESCE(SUM(gen_sum_ms), 0), COALESCE(SUM(gen_tokens), 0),
-    COALESCE(SUM(cmp_cached_tokens), 0)";
+    COALESCE(SUM(cmp_cached_tokens), 0), COALESCE(SUM(cmp_cache_write_tokens), 0),
+    COALESCE(SUM(cmp_cache_write_1h_tokens), 0)";
 
 impl Perf {
     /// Reads `PERF_SUMS`, which start at column `at`.
@@ -157,6 +160,8 @@ impl Perf {
             gen_sum_ms: r.get(at + 10)?,
             gen_tokens: r.get(at + 11)?,
             cmp_cached_tokens: r.get(at + 12)?,
+            cmp_cache_write_tokens: r.get(at + 13)?,
+            cmp_cache_write_1h_tokens: r.get(at + 14)?,
         })
     }
 
@@ -183,6 +188,8 @@ impl Perf {
         self.gen_sum_ms += o.gen_sum_ms;
         self.gen_tokens += o.gen_tokens;
         self.cmp_cached_tokens += o.cmp_cached_tokens;
+        self.cmp_cache_write_tokens += o.cmp_cache_write_tokens;
+        self.cmp_cache_write_1h_tokens += o.cmp_cache_write_1h_tokens;
     }
 }
 
@@ -238,8 +245,16 @@ impl Spend {
                 }
             }
             Pricing::Tokens(t) => {
-                let input = Share { cost: t.cost(prompt, p.cmp_cached_tokens, 0), tokens: prompt };
-                let output = Share { cost: t.cost(0, 0, completion), tokens: completion };
+                let all_input = Tokens {
+                    input: prompt,
+                    cached: p.cmp_cached_tokens,
+                    written: p.cmp_cache_write_tokens,
+                    written_1h: p.cmp_cache_write_1h_tokens,
+                    output: 0,
+                };
+                let input = Share { cost: t.cost(all_input), tokens: prompt };
+                let output =
+                    Share { cost: t.cost(Tokens { output: completion, ..Default::default() }), tokens: completion };
                 let mut mixed = input;
                 mixed.add(output);
                 Spend { gpu_ms: 0, cost: mixed.cost, known: mixed.tokens > 0, input, output, mixed }
@@ -681,15 +696,22 @@ mod tests {
                 Ok(c.execute(
                     "UPDATE usage_hourly SET backend_id = ?1, upstream_name = 'up/' || model, gpu_ms = 3600000,
                         cmp_gpu_ms = 3600000, cmp_prompt_tokens = 1000000, cmp_completion_tokens = 500000,
-                        cmp_cached_tokens = 400000 WHERE model = ?2",
+                        cmp_cached_tokens = 400000, cmp_cache_write_tokens = 200000,
+                        cmp_cache_write_1h_tokens = 100000 WHERE model = ?2",
                     rusqlite::params![backend, model],
                 )?)
             })
             .await
             .unwrap();
         }
-        let default = TokenPrices { input: 1.0, cached: Some(0.5), output: 2.0 };
-        let big = TokenPrices { input: 10.0, cached: None, output: 20.0 };
+        let default = TokenPrices {
+            input: 1.0,
+            cached: Some(0.5),
+            cache_write: Some(1.0),
+            cache_write_1h: Some(2.0),
+            output: 2.0,
+        };
+        let big = TokenPrices { input: 10.0, output: 20.0, ..Default::default() };
         save_pricing(&db, api, Pricing::Tokens(default), [("up/big".to_string(), big)].into()).await.unwrap();
         save_pricing(&db, plan, Pricing::Flat, Default::default()).await.unwrap();
 
@@ -699,16 +721,16 @@ mod tests {
         let spend = |name: &str| rows.iter().find(|r| r.name == name).unwrap().spend;
         let near = |got: Option<f64>, want: f64| assert!((got.unwrap() - want).abs() < 1e-9, "{got:?} {want}");
         near(spend("own").cost(), 0.0925);
-        near(spend("cheap").cost(), 0.6 + 0.2 + 1.0);
-        near(spend("cheap").price_in(), 0.8);
+        near(spend("cheap").cost(), 0.4 + 0.2 + 0.1 + 0.2 + 1.0);
+        near(spend("cheap").price_in(), 0.9);
         near(spend("cheap").price_out(), 2.0);
-        near(spend("cheap").price_combined(), 1.2);
+        near(spend("cheap").price_combined(), 1.9 / 1.5);
         near(spend("big").cost(), 20.0);
         near(spend("sub").cost(), 0.0);
         assert!(spend("sub").price_in().is_none());
         assert_eq!((spend("own").gpu_ms, spend("cheap").gpu_ms, spend("sub").gpu_ms), (3_600_000, 0, 0));
 
-        let total = 0.0925 + 1.8 + 20.0;
+        let total = 0.0925 + 1.9 + 20.0;
         let (t, s) = totals(&db, r, &f, &costs).await.unwrap();
         assert_eq!((t.requests, s.gpu_ms), (4, 3_600_000));
         near(s.cost(), total);

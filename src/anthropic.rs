@@ -36,13 +36,7 @@ pub fn request(body: &[u8], created: i64) -> Result<(Vec<u8>, Chat), String> {
         return Err("`functions` and `function_call` are not supported; use `tools` and `tool_choice`.".into());
     }
 
-    let (mut system, mut turns) = messages(&v["messages"])?;
-    let list = v["tools"].as_array().map(Vec::as_slice).unwrap_or_default();
-    let mut tools = list.iter().map(tool).collect::<Result<Vec<_>, _>>()?;
-    let blocks = || tools.iter().chain(&system).chain(turns.iter().flat_map(|(_, blocks)| blocks));
-    if !blocks().any(|b| b.get(CACHE).is_some()) {
-        mark_for_caching(&mut tools, &mut system, &mut turns);
-    }
+    let (system, turns) = messages(&v["messages"])?;
     let messages: Vec<Value> =
         turns.into_iter().map(|(role, blocks)| json!({"role": role, "content": blocks})).collect();
     let mut out = Map::new();
@@ -55,8 +49,8 @@ pub fn request(body: &[u8], created: i64) -> Result<(Vec<u8>, Chat), String> {
         out.insert("system".into(), system.into());
     }
     out.insert("messages".into(), messages.into());
-    if !tools.is_empty() {
-        out.insert("tools".into(), tools.into());
+    if let Some(tools) = v["tools"].as_array().filter(|t| !t.is_empty()) {
+        out.insert("tools".into(), tools.iter().map(tool).collect::<Result<Vec<_>, _>>()?.into());
         if let Some(choice) = tool_choice(&v["tool_choice"], &v["parallel_tool_calls"])? {
             out.insert("tool_choice".into(), choice);
         }
@@ -75,27 +69,17 @@ pub fn request(body: &[u8], created: i64) -> Result<(Vec<u8>, Chat), String> {
     if !output.is_empty() {
         out.insert("output_config".into(), output.into());
     }
-    // Not an OpenAI field: lets a client that knows the backend choose.
-    if v["thinking"].is_object() {
-        out.insert("thinking".into(), v["thinking"].clone());
+    // Not OpenAI fields: they let a client that knows the backend choose.
+    for field in ["thinking", CACHE] {
+        if v[field].is_object() {
+            out.insert(field.into(), v[field].clone());
+        }
     }
     if v["stream"] == true {
         out.insert("stream".into(), true.into());
     }
     let chat = Chat { model: v["model"].clone(), include_usage: v["stream_options"]["include_usage"] == true, created };
     Ok((Value::Object(out).to_string().into_bytes(), chat))
-}
-
-/// OpenAI caches prompts unasked, this API only up to a mark, of which it
-/// takes four. Tools and system get one each, so that one survives a change of
-/// what follows. The conversation has one at its end, for the next request,
-/// and one where the previous request ended: the API looks only 20 blocks back
-/// from a mark for what it has cached.
-fn mark_for_caching(tools: &mut [Value], system: &mut [Value], turns: &mut [Turn]) {
-    let ends = turns.iter_mut().rev().step_by(2).take(2).map(|(_, blocks)| blocks.last_mut());
-    for block in [tools.last_mut(), system.last_mut()].into_iter().chain(ends).flatten() {
-        block[CACHE] = json!({"type": "ephemeral"});
-    }
 }
 
 /// The system blocks and the turns.
@@ -184,7 +168,7 @@ fn content(content: &Value) -> Result<Vec<Value>, String> {
     Ok(blocks)
 }
 
-/// Not an OpenAI field: a client that knows the backend sets its own marks.
+/// Not an OpenAI field: a client that knows the backend asks for caching with it.
 fn keep_mark(from: &Value, to: &mut Value) {
     if from[CACHE].is_object() {
         to[CACHE] = from[CACHE].clone();
@@ -289,7 +273,7 @@ fn usage(u: &Value) -> Value {
         "prompt_tokens": u.prompt_tokens,
         "completion_tokens": u.completion_tokens,
         "total_tokens": u.prompt_tokens.saturating_add(u.completion_tokens),
-        "prompt_tokens_details": {"cached_tokens": u.cached_tokens},
+        "prompt_tokens_details": {"cached_tokens": u.cached_tokens, "cache_write_tokens": u.cache_write_tokens},
     })
 }
 
@@ -541,16 +525,15 @@ mod tests {
             ],
         }))
         .unwrap();
-        let mark = json!({"type": "ephemeral"});
         assert_eq!(
             sent,
             json!({
                 "model": "claude-up", "max_tokens": 500, "stream": true, "stop_sequences": ["END"],
-                "system": [{"type": "text", "text": "Be brief.", "cache_control": mark}],
+                "system": [{"type": "text", "text": "Be brief."}],
                 "tools": [
                     {"name": "weather", "description": "Looks it up",
                      "input_schema": {"type": "object", "properties": {"city": {"type": "string"}}}},
-                    {"name": "now", "input_schema": {"type": "object"}, "cache_control": mark},
+                    {"name": "now", "input_schema": {"type": "object"}},
                 ],
                 "tool_choice": {"type": "any", "disable_parallel_tool_use": true},
                 "output_config": {"effort": "low", "format": {"type": "json_schema", "schema": {"type": "object"}}},
@@ -560,8 +543,7 @@ mod tests {
                         {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AA=="}},
                         {"type": "image", "source": {"type": "url", "url": "https://example.com/a.png"}},
                         {"type": "document",
-                         "source": {"type": "base64", "media_type": "application/pdf", "data": "BB=="},
-                         "cache_control": mark},
+                         "source": {"type": "base64", "media_type": "application/pdf", "data": "BB=="}},
                     ]},
                     {"role": "assistant", "content": [
                         {"type": "tool_use", "id": "functions_weather_0", "name": "weather", "input": {"city": "Ulm"}},
@@ -571,7 +553,7 @@ mod tests {
                         {"type": "tool_result", "tool_use_id": "functions_weather_0",
                          "content": [{"type": "text", "text": "sunny"}]},
                         {"type": "tool_result", "tool_use_id": "call_2", "content": []},
-                        {"type": "text", "text": "And?", "cache_control": mark},
+                        {"type": "text", "text": "And?"},
                     ]},
                 ],
             })
@@ -584,19 +566,22 @@ mod tests {
             "response_format": {"type": "text"}, "messages": [
             {"role": "user", "content": "hi"}, {"role": "assistant", "content": " "}]}))
         .unwrap();
-        let text = json!({"type": "text", "text": "hi", "cache_control": {"type": "ephemeral"}});
+        let text = json!({"type": "text", "text": "hi"});
         assert_eq!(sent, json!({"model": "m", "max_tokens": 32000, "messages": [{"role": "user", "content": [text]}]}));
     }
 
     #[test]
-    fn marks_of_the_client_replace_the_automatic_ones() {
+    fn caching_is_what_the_client_asks_for() {
         let mark = json!({"type": "ephemeral", "ttl": "1h"});
-        let sent = convert(json!({"model": "m", "messages": [
+        let sent = convert(json!({"model": "m", "cache_control": {"type": "ephemeral"},
+            "tools": [{"type": "function", "function": {"name": "f"}, "cache_control": mark}], "messages": [
             {"role": "system", "content": [{"type": "text", "text": "Long", "cache_control": mark}]},
             {"role": "user", "content": "hi"},
             {"role": "tool", "tool_call_id": "c", "content": [{"type": "text", "text": "r", "cache_control": mark}]},
         ]}))
         .unwrap();
+        assert_eq!(sent["cache_control"], json!({"type": "ephemeral"}));
+        assert_eq!(sent["tools"][0]["cache_control"], mark);
         assert_eq!(sent["system"][0]["cache_control"], mark);
         assert_eq!(
             sent["messages"][0]["content"],
@@ -606,18 +591,6 @@ mod tests {
                  "cache_control": mark},
             ])
         );
-    }
-
-    #[test]
-    fn the_end_of_the_previous_request_is_marked_too() {
-        let turn = |role: &str, text: &str| json!({"role": role, "content": text});
-        let sent = convert(json!({"model": "m", "messages": [
-            turn("user", "1"), turn("assistant", "2"), turn("user", "3"), turn("assistant", "4"), turn("user", "5"),
-        ]}))
-        .unwrap();
-        let marked = |m: &Value| m["content"][0]["cache_control"].is_object();
-        let marked: Vec<bool> = sent["messages"].as_array().unwrap().iter().map(marked).collect();
-        assert_eq!(marked, [false, false, true, false, true]);
     }
 
     #[test]
@@ -661,7 +634,7 @@ mod tests {
                 {"type": "text", "text": "One moment."},
                 {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Ulm"}},
             ],
-            "usage": {"input_tokens": 10, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 0,
+            "usage": {"input_tokens": 10, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 40,
                       "output_tokens": 5},
         });
         let out = chat(false).response(body.to_string().as_bytes()).unwrap();
@@ -674,8 +647,8 @@ mod tests {
                     "tool_calls": [{"id": "toolu_1", "type": "function",
                                     "function": {"name": "weather", "arguments": "{\"city\":\"Ulm\"}"}}],
                 }}],
-                "usage": {"prompt_tokens": 310, "completion_tokens": 5, "total_tokens": 315,
-                          "prompt_tokens_details": {"cached_tokens": 300}},
+                "usage": {"prompt_tokens": 350, "completion_tokens": 5, "total_tokens": 355,
+                          "prompt_tokens_details": {"cached_tokens": 300, "cache_write_tokens": 40}},
             })
         );
         assert!(chat(false).response(b"{}").is_none());

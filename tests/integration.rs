@@ -2497,7 +2497,8 @@ async fn spawn_anthropic(
         if b["messages"][0]["content"][0]["text"] == "overload" {
             return fail(529, "overloaded_error", "Overloaded");
         }
-        let start = json!({"input_tokens": 10, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 5, "output_tokens": 1});
+        let start = json!({"input_tokens": 10, "cache_read_input_tokens": 300, "cache_creation_input_tokens": 5,
+            "cache_creation": {"ephemeral_5m_input_tokens": 3, "ephemeral_1h_input_tokens": 2}, "output_tokens": 1});
         let message = |content: Value, usage: Value| {
             json!({"id": "msg_1", "type": "message", "role": "assistant", "model": b["model"], "content": content,
                    "stop_reason": "end_turn", "usage": usage})
@@ -2548,12 +2549,13 @@ async fn anthropic_backend_serves_both_formats() {
     let key = scoped_key(&ctx, &["smart"]).await;
 
     // Translated, buffered.
-    let ask = |text: &str| json!({"model": "smart", "messages": [{"role": "user", "content": text}]});
+    let ask = |text: &str| json!({"model": "smart", "cache_control": {"type": "ephemeral"}, "messages": [{"role": "user", "content": text}]});
     let chat = "/v1/chat/completions";
     let (status, v) = raw_request(ctx.inginx, "POST", chat, Some(&key), &ask("hi").to_string()).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!((&v["model"], &v["choices"][0]["message"]["content"]), (&json!("smart"), &json!("Hello")));
     let (headers, body) = seen.lock().unwrap().remove(0);
+    assert_eq!(body["cache_control"], json!({"type": "ephemeral"}));
     assert_eq!((&body["model"], headers["anthropic-version"].to_str().unwrap()), (&json!("claude-3"), "2026-10-21"));
 
     // The backend's error reaches the client; a request that can't be translated doesn't reach the backend.
@@ -2604,6 +2606,12 @@ async fn anthropic_backend_serves_both_formats() {
     assert_eq!(rows[0], up(chat, 310, 4));
     assert_eq!(rows[2..5], [up(chat, 315, 4), up(chat, 315, 4), up("/v1/messages", 315, 4)]);
     assert_eq!((rows[5].2, rows[5].4.as_str()), (0, "none"), "counting tokens uses none");
+    for (table, prefix) in [("requests", ""), ("usage_hourly", "cmp_")] {
+        let sql = format!("SELECT SUM({prefix}cache_write_tokens), SUM({prefix}cache_write_1h_tokens) FROM {table}");
+        let written: (i64, i64) =
+            ctx.db.call(move |c| Ok(c.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))?)).await.unwrap();
+        assert_eq!(written, (15, 6), "{table}: three streams");
+    }
 }
 
 /// A key sent as `x-api-key` is inginx's own and stays here.

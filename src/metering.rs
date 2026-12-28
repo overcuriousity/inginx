@@ -6,6 +6,11 @@ pub struct Usage {
     pub completion_tokens: u32,
     /// The part of `prompt_tokens` the backend read from its prompt cache.
     pub cached_tokens: u32,
+    /// The part of `prompt_tokens` it wrote to that cache.
+    pub cache_write_tokens: u32,
+    /// The part of `cache_write_tokens` that is kept for an hour, which
+    /// Anthropic charges more for than its usual five minutes.
+    pub cache_write_1h_tokens: u32,
 }
 
 /// The `usage` object of OpenAI's APIs or Anthropic's.
@@ -13,15 +18,19 @@ pub(crate) fn usage_from_object(u: &Value) -> Option<Usage> {
     let prompt = u.get("prompt_tokens").or_else(|| u.get("input_tokens")).and_then(Value::as_u64);
     let completion = u.get("completion_tokens").or_else(|| u.get("output_tokens")).and_then(Value::as_u64);
     let mut usage = usage_from_counts(prompt, completion)?;
-    let anthropic = ["cache_read_input_tokens", "cache_creation_input_tokens"].map(|k| u[k].as_u64());
+    let anthropic = ["cache_read_input_tokens", "cache_creation_input_tokens"].map(|k| &u[k]);
     // Some gateways put these beside `prompt_tokens`, which includes them.
-    if u.get("prompt_tokens").is_none() && anthropic.iter().any(Option::is_some) {
-        let [read, written] = anthropic.map(|n| u32::try_from(n.unwrap_or(0)).unwrap_or(u32::MAX));
+    if u.get("prompt_tokens").is_none() && anthropic.iter().any(|n| n.is_u64()) {
+        let [read, written] = anthropic.map(count);
         usage.prompt_tokens = usage.prompt_tokens.saturating_add(read).saturating_add(written);
         usage.cached_tokens = read;
-        return Some(usage);
+        usage.cache_write_tokens = written;
+    } else {
+        usage.cached_tokens = cached_from_object(u).min(usage.prompt_tokens);
+        usage.cache_write_tokens = written_from_object(u).min(usage.prompt_tokens - usage.cached_tokens);
     }
-    usage.cached_tokens = cached_from_object(u).min(usage.prompt_tokens);
+    let hour = count(&u["cache_creation"]["ephemeral_1h_input_tokens"]);
+    usage.cache_write_1h_tokens = hour.min(usage.cache_write_tokens);
     Some(usage)
 }
 
@@ -44,8 +53,17 @@ fn message_start_usage(text: &str) -> Option<Value> {
 fn cached_from_object(u: &Value) -> u32 {
     let nested = ["prompt_tokens_details", "input_tokens_details"].map(|k| &u[k]["cached_tokens"]);
     let flat = ["cached_tokens", "prompt_cache_hit_tokens"].map(|k| &u[k]);
-    let count = nested.into_iter().chain(flat).find_map(Value::as_u64).unwrap_or(0);
-    u32::try_from(count).unwrap_or(u32::MAX)
+    nested.into_iter().chain(flat).find(|n| n.is_u64()).map_or(0, count)
+}
+
+fn written_from_object(u: &Value) -> u32 {
+    let nested = ["prompt_tokens_details", "input_tokens_details"].map(|k| &u[k]["cache_write_tokens"]);
+    let flat = &u["cache_creation_input_tokens"];
+    nested.into_iter().chain([flat]).find(|n| n.is_u64()).map_or(0, count)
+}
+
+fn count(n: &Value) -> u32 {
+    u32::try_from(n.as_u64().unwrap_or(0)).unwrap_or(u32::MAX)
 }
 
 /// llama-server's native counts. The top-level pair comes first: `prompt_n`
@@ -65,7 +83,7 @@ fn usage_from_counts(prompt: Option<u64>, completion: Option<u64>) -> Option<Usa
     Some(Usage {
         prompt_tokens: prompt.unwrap_or(0) as u32,
         completion_tokens: completion.unwrap_or(0) as u32,
-        cached_tokens: 0,
+        ..Default::default()
     })
 }
 
@@ -307,13 +325,24 @@ mod tests {
 
     #[test]
     fn anthropic_input_includes_the_cached_part() {
-        let b = br#"{"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":300,"output_tokens":4}}"#;
-        let want = Usage { prompt_tokens: 330, completion_tokens: 4, cached_tokens: 300 };
+        let b = br#"{"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":300,"output_tokens":4,
+            "cache_creation":{"ephemeral_5m_input_tokens":15,"ephemeral_1h_input_tokens":5}}}"#;
+        let want = Usage {
+            prompt_tokens: 330,
+            completion_tokens: 4,
+            cached_tokens: 300,
+            cache_write_tokens: 20,
+            cache_write_1h_tokens: 5,
+        };
         assert_eq!(extract_usage_json(b), Some(want));
 
         // A gateway that reports both ways has them in `prompt_tokens`.
         let b = br#"{"usage":{"prompt_tokens":330,"completion_tokens":4,"cache_read_input_tokens":300}}"#;
         assert_eq!(extract_usage_json(b).unwrap().prompt_tokens, 330);
+
+        let b =
+            br#"{"usage":{"prompt_tokens":330,"prompt_tokens_details":{"cached_tokens":300,"cache_write_tokens":20}}}"#;
+        assert_eq!(extract_usage_json(b).unwrap().cache_write_tokens, 20);
     }
 
     #[test]
@@ -322,7 +351,7 @@ mod tests {
         let stream = |delta: &str| {
             format!("event: message_start\ndata: {start}\n\nevent: message_delta\ndata: {{\"type\":\"message_delta\",\"usage\":{delta}}}\n\n")
         };
-        let want = Some(Usage { prompt_tokens: 310, completion_tokens: 15, cached_tokens: 300 });
+        let want = Some(Usage { prompt_tokens: 310, completion_tokens: 15, cached_tokens: 300, ..Default::default() });
         assert_eq!(extract_usage_sse(stream(r#"{"output_tokens":15}"#).as_bytes()), want);
         let full = r#"{"input_tokens":10,"cache_read_input_tokens":300,"output_tokens":15,"server_tool_use":null}"#;
         assert_eq!(extract_usage_sse(stream(full).as_bytes()), want);
