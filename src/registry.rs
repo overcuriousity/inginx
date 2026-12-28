@@ -13,6 +13,38 @@ fn not_listed(upstream_name: &str) -> String {
     format!("backend no longer lists `{upstream_name}`")
 }
 
+/// The API a backend speaks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Api {
+    #[default]
+    OpenAi,
+    /// The Messages API, as served by Anthropic and others.
+    Anthropic,
+}
+
+impl Api {
+    pub const ALL: [Api; 2] = [Api::OpenAi, Api::Anthropic];
+
+    /// Stored in `backends.api` and sent by the admin form.
+    pub fn id(self) -> &'static str {
+        match self {
+            Api::OpenAi => "openai",
+            Api::Anthropic => "anthropic",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Api::OpenAi => "OpenAI-compatible",
+            Api::Anthropic => "Anthropic-compatible",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Api> {
+        Self::ALL.into_iter().find(|a| a.id() == id)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Backend {
     pub id: i64,
@@ -30,6 +62,30 @@ pub struct Backend {
     pub max_concurrent: Option<u32>,
     /// Model names the backend listed at its last successful sync.
     pub listed_models: Vec<String>,
+    pub api: Api,
+}
+
+impl Backend {
+    /// Adds the backend's own key, if it has one, the way its API expects it.
+    pub fn authorize(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        match (&self.upstream_api_key, self.api) {
+            (None, _) => req,
+            (Some(k), Api::OpenAi) => req.bearer_auth(k),
+            (Some(k), Api::Anthropic) => req.header("x-api-key", k),
+        }
+    }
+
+    /// The request for the backend's model list.
+    pub fn list_models(&self, http: &reqwest::Client) -> reqwest::RequestBuilder {
+        let url = format!("{}/models", self.base_url);
+        self.authorize(match self.api {
+            Api::OpenAi => http.get(url),
+            // Without a limit it lists only the first 20.
+            Api::Anthropic => {
+                http.get(format!("{url}?limit=1000")).header("anthropic-version", crate::anthropic::VERSION)
+            }
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -64,11 +120,12 @@ pub(crate) fn backend_from_row(r: &rusqlite::Row) -> rusqlite::Result<Backend> {
             .get::<_, Option<String>>(9)?
             .and_then(|json| serde_json::from_str(&json).ok())
             .unwrap_or_default(),
+        api: Api::from_id(&r.get::<_, String>(10)?).unwrap_or_default(),
     })
 }
 
 pub(crate) const BACKEND_COLS: &str = "id, name, base_url, upstream_api_key, enabled, is_default, last_sync_at, \
-     last_sync_error, max_concurrent, listed_models";
+     last_sync_error, max_concurrent, listed_models, api";
 
 pub(crate) fn model_from_row(r: &rusqlite::Row) -> rusqlite::Result<Model> {
     Ok(Model {
@@ -94,8 +151,24 @@ pub async fn add_backend(
     upstream_api_key: Option<String>,
     is_default: bool,
 ) -> Result<i64> {
+    add_backend_as(db, Api::OpenAi, name, base_url, upstream_api_key, is_default).await
+}
+
+pub async fn add_backend_as(
+    db: &Db,
+    api: Api,
+    name: &str,
+    base_url: &str,
+    upstream_api_key: Option<String>,
+    is_default: bool,
+) -> Result<i64> {
     let name = name.to_string();
-    let base_url = base_url.trim_end_matches('/').to_string();
+    let mut base_url = base_url.trim_end_matches('/').to_string();
+    // Anthropic's clients take the URL without it, so that is what providers
+    // write in their instructions.
+    if api == Api::Anthropic && !base_url.ends_with("/v1") {
+        base_url.push_str("/v1");
+    }
     // The admin who sets a backend is trusted — the proxy is meant to reach
     // internal GPU hosts, so we cannot block private addresses without
     // defeating the point. But a `file://` or a URL carrying credentials is
@@ -118,8 +191,8 @@ pub async fn add_backend(
             tx.execute("UPDATE backends SET is_default = 0", [])?;
         }
         tx.execute(
-            "INSERT INTO backends (name, base_url, upstream_api_key, is_default) VALUES (?1, ?2, ?3, ?4)",
-            rusqlite::params![name, base_url, upstream_api_key, is_default as i64],
+            "INSERT INTO backends (name, base_url, upstream_api_key, is_default, api) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![name, base_url, upstream_api_key, is_default as i64, api.id()],
         )?;
         let id = tx.last_insert_rowid();
         tx.commit()?;
@@ -439,10 +512,7 @@ pub async fn sync_models(db: &Db, backend_id: i64) -> Result<ModelSync> {
 
 /// The names the backend lists, sorted and without duplicates.
 async fn fetch_model_names(backend: &Backend) -> Result<Vec<String>> {
-    let mut req = reqwest::Client::new().get(format!("{}/models", backend.base_url)).timeout(SYNC_TIMEOUT);
-    if let Some(k) = &backend.upstream_api_key {
-        req = req.bearer_auth(k);
-    }
+    let req = backend.list_models(&reqwest::Client::new()).timeout(SYNC_TIMEOUT);
     let body: serde_json::Value = req.send().await?.error_for_status()?.json().await?;
     let mut names: Vec<String> = body["data"]
         .as_array()

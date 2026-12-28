@@ -3,6 +3,7 @@ use crate::cost::{self, Costs, Pricing, TokenPrices};
 use crate::db::Db;
 use crate::proxy::AppState;
 use crate::queue::{BackendQueues, QueueId, QueueLoad, Reason, COLOURS};
+use crate::registry::Api;
 use anyhow::Result;
 use axum::response::sse::{Event, Sse};
 use axum::{
@@ -477,10 +478,7 @@ pub async fn keys_page(State(st): State<AppState>) -> Response {
 
 /// Pings `{base_url}/models` with a short timeout; used for the health dot.
 pub async fn backend_up(http: &reqwest::Client, b: &crate::registry::Backend) -> bool {
-    let mut req = http.get(format!("{}/models", b.base_url)).timeout(std::time::Duration::from_millis(1500));
-    if let Some(k) = &b.upstream_api_key {
-        req = req.bearer_auth(k);
-    }
+    let req = b.list_models(http).timeout(std::time::Duration::from_millis(1500));
     matches!(req.send().await, Ok(r) if r.status().is_success())
 }
 
@@ -901,6 +899,7 @@ pub async fn backends_area(st: &AppState, notice: Option<String>) -> anyhow::Res
                         span class=(if *up { "health-dot up" } else { "health-dot down" }) {}
                         (b.name) " "
                         span class="muted mono backend-url" { (b.base_url) }
+                        @if b.api != Api::OpenAi { " " span class="badge badge-muted" { (b.api.label()) } }
                         @if b.is_default { " " span class="badge badge-muted" { "default" } }
                         @if !b.enabled { " " span class="badge badge-danger" { "disabled" } }
                     }
@@ -948,7 +947,14 @@ pub async fn backends_page(State(st): State<AppState>) -> Response {
             form hx-post="/admin/backends" hx-target="#backends-area" hx-swap="outerHTML" {
                 label { "Name" }
                 input type="text" name="name" required placeholder="gpu1";
-                label { "Base URL (OpenAI-compatible, including /v1)" }
+                label for="backend-api" { "API" }
+                select id="backend-api" name="api" {
+                    @for api in Api::ALL { option value=(api.id()) { (api.label()) } }
+                }
+                p class="hint" {
+                    "Clients can use /v1/chat/completions with both. Anthropic-compatible is for backends that offer "
+                    "/v1/messages, such as https://api.anthropic.com/v1. Set the price of a paid API under Cost afterwards." }
+                label { "Base URL (including /v1)" }
                 input type="text" name="base_url" required placeholder="http://10.0.0.5:8080/v1";
                 label { "Upstream API key (optional)" }
                 input type="password" name="upstream_api_key";

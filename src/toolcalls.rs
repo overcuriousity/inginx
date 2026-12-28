@@ -1,7 +1,8 @@
-//! Tool calls and their results, read out of chat-completions traffic.
+//! Tool calls and their results, read out of chat traffic in OpenAI's format or
+//! Anthropic's.
 
 use crate::logstore::{compress, LogRecord};
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -35,6 +36,9 @@ pub struct Extracted {
 /// A missing or repeated id would make the call unmatchable at best and
 /// mismatched at worst, so it is replaced by `inginx-<request_id>-<n>`,
 /// which no client will ever send back.
+///
+/// Anthropic's `tool_use` blocks are read too. They have no choices, and the
+/// block's index takes the place of the call's.
 pub fn calls_from_response(resp_body: &[u8], request_id: &str) -> Vec<Call> {
     let mut parts: BTreeMap<(u64, u64), Call> = BTreeMap::new();
     let mut absorb = |choice: u64, tc_index: u64, tc: &Value| {
@@ -55,6 +59,25 @@ pub fn calls_from_response(resp_body: &[u8], request_id: &str) -> Vec<Call> {
         }
     };
     let mut visit = |v: &Value, field: &str| {
+        let call = |b: &Value, arguments: String| json!({"id": b["id"], "function": {"name": b["name"], "arguments": arguments}});
+        let index = v["index"].as_u64().unwrap_or(0);
+        match v["type"].as_str() {
+            Some("message") => {
+                for (i, b) in v["content"].as_array().into_iter().flatten().enumerate() {
+                    if b["type"] == "tool_use" {
+                        absorb(0, i as u64, &call(b, b["input"].to_string()));
+                    }
+                }
+            }
+            // The input follows in pieces.
+            Some("content_block_start") if v["content_block"]["type"] == "tool_use" => {
+                absorb(0, index, &call(&v["content_block"], String::new()));
+            }
+            Some("content_block_delta") if v["delta"]["type"] == "input_json_delta" => {
+                absorb(0, index, &json!({"function": {"arguments": v["delta"]["partial_json"]}}));
+            }
+            _ => {}
+        }
         for (ci, choice) in v.get("choices").and_then(Value::as_array).into_iter().flatten().enumerate() {
             let choice_index = choice.get("index").and_then(Value::as_u64).unwrap_or(ci as u64);
             let calls = choice.get(field).and_then(|m| m.get("tool_calls")).and_then(Value::as_array);
@@ -121,13 +144,22 @@ pub fn results_from_request(req_body: &[u8]) -> Vec<ToolResult> {
             issued.insert(id, name);
         }
     }
+    for b in blocks(&messages[last], "tool_use") {
+        if let (Some(id), Some(name)) = (b["id"].as_str(), b["name"].as_str()) {
+            issued.insert(id, name);
+        }
+    }
+    let in_blocks = messages[last + 1..].iter().flat_map(|m| blocks(m, "tool_result"));
+    let in_blocks = in_blocks.map(|b| (b["tool_use_id"].as_str(), b.get("content")));
     messages[last + 1..]
         .iter()
         .filter(|m| m.get("role").and_then(Value::as_str) == Some("tool"))
-        .filter_map(|m| {
-            let id = m.get("tool_call_id").and_then(Value::as_str)?;
+        .map(|m| (m["tool_call_id"].as_str(), m.get("content")))
+        .chain(in_blocks)
+        .filter_map(|(id, content)| {
+            let id = id?;
             let tool = issued.get(id)?;
-            let content = match m.get("content") {
+            let content = match content {
                 Some(Value::String(s)) => s.clone(),
                 None | Some(Value::Null) => String::new(),
                 Some(other) => other.to_string(),
@@ -135,6 +167,11 @@ pub fn results_from_request(req_body: &[u8]) -> Vec<ToolResult> {
             Some(ToolResult { call_id: id.to_string(), tool: tool.to_string(), content })
         })
         .collect()
+}
+
+/// The blocks of one type in an Anthropic message.
+fn blocks<'a>(message: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Value> {
+    message["content"].as_array().into_iter().flatten().filter(move |b| b["type"] == kind)
 }
 
 /// Writes one request's calls and fills in the results it carries.
@@ -187,12 +224,12 @@ pub fn store(c: &rusqlite::Connection, rec: &LogRecord, x: &Extracted) -> anyhow
     Ok(())
 }
 
-/// What one logged request contributes. Only chat completions carry tool
-/// calls. Calls are taken from successful responses only, but results are
+/// What one logged request contributes. Only chat completions and Anthropic
+/// messages carry tool calls. Calls are taken from successful responses only, but results are
 /// read from any request: a tool output that made the next turn fail is the
 /// most interesting result of all.
 pub fn extract(rec: &LogRecord) -> Extracted {
-    if !rec.endpoint.ends_with("/chat/completions") {
+    if !["/chat/completions", "/v1/messages"].iter().any(|path| rec.endpoint.ends_with(path)) {
         return Extracted::default();
     }
     let calls =
@@ -204,7 +241,39 @@ pub fn extract(rec: &LogRecord) -> Extracted {
 mod tests {
     use super::*;
     use crate::metering::Usage;
-    use serde_json::json;
+
+    #[test]
+    fn anthropic_calls_and_results() {
+        let body = json!({"type": "message", "content": [
+            {"type": "text", "text": "Let me look."},
+            {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {"city": "Ulm"}},
+        ]});
+        assert_eq!(
+            calls_from_response(body.to_string().as_bytes(), "r"),
+            [call("toolu_1", "weather", r#"{"city":"Ulm"}"#)]
+        );
+
+        let stream = sse(&[
+            json!({"type": "content_block_start", "index": 1,
+                   "content_block": {"type": "tool_use", "id": "toolu_1", "name": "weather", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 1,
+                   "delta": {"type": "input_json_delta", "partial_json": "{\"city\":"}}),
+            json!({"type": "content_block_delta", "index": 1,
+                   "delta": {"type": "input_json_delta", "partial_json": "\"Ulm\"}"}}),
+        ]);
+        assert_eq!(calls_from_response(&stream, "r"), [call("toolu_1", "weather", r#"{"city":"Ulm"}"#)]);
+
+        let request = json!({"messages": [
+            {"role": "user", "content": "Weather?"},
+            {"role": "assistant", "content": body["content"]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "sunny"},
+                {"type": "tool_result", "tool_use_id": "other", "content": "ignored"},
+            ]},
+        ]});
+        let want = ToolResult { call_id: "toolu_1".into(), tool: "weather".into(), content: "sunny".into() };
+        assert_eq!(results_from_request(request.to_string().as_bytes()), [want]);
+    }
 
     fn call(id: &str, tool: &str, args: &str) -> Call {
         Call { call_id: id.into(), tool: tool.into(), arguments: args.into() }

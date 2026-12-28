@@ -10,6 +10,9 @@ the common single-operator case:
   `/v1/systemone` (System One format). Other `/v1/*` routes are passed
   through to the model's backend, or to the default backend when the request
   names no model (keys with access to all models only; see below).
+- **Anthropic-compatible backends**, Anthropic's own API included: OpenAI
+  clients use their models through `/v1/chat/completions`, Anthropic clients
+  through `/v1/messages` (see [Anthropic backends](#anthropic-backends)).
 - **The backend's own routes too**: llama-server's `/completion`, `/infill`,
   `/tokenize`, `/rerank` and others, llama-swap's `/upstream/<model>/…`, and
   paths you map yourself (see [Routes](#routes)).
@@ -58,8 +61,8 @@ the common single-operator case:
   verbatim (zstd-compressed) in SQLite, browsable in the GUI, with
   age/size-based retention and export as **native JSONL** or **OpenTelemetry
   GenAI (OTLP/JSON) JSONL**.
-- **Tool-call insights**: every structured tool call in chat completions is
-  recorded with its arguments and, once the client sends it back, its
+- **Tool-call insights**: every structured tool call in chat completions and
+  Anthropic messages is recorded with its arguments and, once the client sends it back, its
   result. The Tools page counts calls by tool, key and model, and lists each
   tool's raw calls linked to the logged requests.
 - **Admin GUI** (dark, server-rendered, no Node anywhere) protected by an
@@ -303,6 +306,46 @@ clients that call `/v1/decisions` with a decision model that only answers
   each in its own format.
 - If the backend leaves a question unanswered, the client gets a 502.
 
+## Anthropic backends
+
+Add the backend under *Backends* with *API* set to *Anthropic-compatible*, for
+Anthropic itself `https://api.anthropic.com/v1` and your API key. Its models
+come from `/v1/models` as with any backend, so a server without that route
+shows none. Then set the prices under *Cost*: the default is electricity.
+
+inginx sends the key as `x-api-key`. Clients may send their inginx key that way
+too, instead of `Authorization: Bearer`.
+
+**`/v1/messages`** and `/v1/messages/count_tokens` pass through unchanged except
+for the model name, with every feature of the backend. Use them for clients that
+speak Anthropic's format.
+
+**`/v1/chat/completions`** is translated, streamed or not: text, images, PDFs,
+tools, JSON schemas, `reasoning_effort` and usage with cached tokens.
+
+- `max_tokens` is 32,000 if the client sets none, because Anthropic requires one.
+  For a model that allows less, the client has to set it.
+- `temperature`, `top_p`, `seed`, penalties, `user`, `strict` and an image's
+  `detail` are dropped.
+- Audio, `n` above 1, `json_object` and tools other than functions are refused
+  with a 400.
+- Prompt caching is on: tools, system prompt and the conversation so far are
+  marked for it. A client that sets `cache_control` itself, on content parts or
+  tools, replaces these marks with its own. Writing to the cache costs more than
+  plain input at Anthropic, reading from it much less.
+- Thinking, if the backend returns it, arrives as `reasoning_content`. It is not
+  sent back with the next request, so the model does not see its earlier
+  thinking between tool calls. `/v1/messages` has no such limit.
+- System messages are moved to the start of the conversation. One that changes or
+  is added later makes the backend process the conversation again, uncached.
+- The request log keeps what the client sent and what the backend answered, each
+  in its own format.
+
+A [route mapping](#route-mappings) row for `/v1/chat/completions` turns the
+translation off for its models. Other OpenAI routes, such as `/v1/responses`, are
+not translated. The other direction, Anthropic clients with models of an
+OpenAI-compatible backend, works only if that backend serves `/v1/messages` itself.
+
 ## Manual models
 
 *Routes* → *Add model* adds another public name for a backend model: alias,
@@ -382,7 +425,8 @@ in another one.
 - Token prices need exact token counts from the backend. A request without them,
   such as a stream the client broke off, shows no cost although the provider may
   bill it. Cached input is known from requests made since this feature exists;
-  a surcharge for writing to the cache is not modelled.
+  a surcharge for writing to the cache is not modelled, those tokens count as
+  uncached input.
 - Backends with token prices or a flat fee have no GPU time.
 - Prices and tokens/s use only requests with exact token counts. Failed requests
   cost nothing; requests from before this feature have no GPU time.

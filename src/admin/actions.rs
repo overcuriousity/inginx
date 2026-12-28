@@ -169,7 +169,14 @@ pub async fn add_backend(State(st): State<AppState>, RawForm(body): RawForm) -> 
     }
     let is_default = fields.iter().any(|(k, _)| k == "is_default");
     let key = (!api_key.is_empty()).then_some(api_key);
-    match registry::add_backend(&st.db, &name, &base_url, key, is_default).await {
+    let api = match get("api").as_str() {
+        "" => registry::Api::default(),
+        id => match registry::Api::from_id(id) {
+            Some(api) => api,
+            None => return (axum::http::StatusCode::BAD_REQUEST, "unknown API").into_response(),
+        },
+    };
+    match registry::add_backend_as(&st.db, api, &name, &base_url, key, is_default).await {
         Ok(_) => render_backends(&st, None).await,
         Err(e) => err500(e),
     }

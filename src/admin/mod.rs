@@ -607,6 +607,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn backend_api_is_chosen() {
+        let (st, app, cookie) = logged_in().await;
+        let add = |name: &str, api: &str| format!("name={name}&base_url=https://api.example.com&api={api}");
+        let (status, page) = post_form(&app, "/admin/backends", &add("c", "anthropic"), &cookie).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(page.contains("Anthropic-compatible"), "{page}");
+        let b = &crate::registry::list_backends(&st.db).await.unwrap()[0];
+        assert_eq!((b.api, b.base_url.as_str()), (crate::registry::Api::Anthropic, "https://api.example.com/v1"));
+        let (status, _) = post_form(&app, "/admin/backends", &add("d", "other"), &cookie).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn backend_limit_is_set_and_cleared() {
         let (st, app, cookie) = logged_in().await;
         let b = crate::registry::add_backend(&st.db, "gpu", "http://x", None, true).await.unwrap();

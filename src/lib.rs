@@ -1,4 +1,5 @@
 pub mod admin;
+pub mod anthropic;
 pub mod catalog;
 pub mod config;
 pub mod convert;

@@ -4,6 +4,13 @@ All notable changes are documented here. The format follows [Keep a Changelog](h
 
 ## [Unreleased]
 
+### Added
+- A backend can be Anthropic-compatible (*Backends* → *Add backend* → *API*), including Anthropic's own API. Chat completions from OpenAI clients are translated for it, with streaming, tools, images, PDFs, JSON schemas and prompt caching. Requests to `/v1/messages` pass through in Anthropic's format. Existing backends stay OpenAI-compatible.
+- API keys are also accepted in the `x-api-key` header.
+
+### Changed
+- Usage in Anthropic's format is counted fully: cached input is part of the input, and streams have exact counts. Tool calls in that format are listed under *Tools*.
+
 ## [2026.12.10] - 2026-12-27
 
 ### Added

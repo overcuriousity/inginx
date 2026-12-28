@@ -214,6 +214,8 @@ const ADDED_COLUMNS: &[(&str, &str, &str)] = &[
     ("usage_hourly", "backend_id", "INTEGER"),
     ("usage_hourly", "upstream_name", "TEXT"),
     ("usage_hourly", "cmp_cached_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    // `registry::Api::id`.
+    ("backends", "api", "TEXT NOT NULL DEFAULT 'openai'"),
 ];
 
 fn add_missing_columns(conn: &Connection) -> Result<()> {
